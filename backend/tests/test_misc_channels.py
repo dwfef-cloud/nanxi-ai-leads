@@ -10,11 +10,27 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 
 import pytest
 
 from app.api import ipc_bridge as bridge
+from app.execution.live_leadgen import evidence
+
+
+def test_live_evidence_replaces_lone_surrogates(tmp_path):
+    db = tmp_path / "evidence.db"
+    evidence(db, "task", action="search-video", title="标题\ud83d残缺",
+             author="作者\ud83d", status="candidate",
+             details={"caption": "说明\ud83d"})
+
+    with sqlite3.connect(db) as con:
+        row = con.execute("SELECT title, author_name FROM live_action_results").fetchone()
+        detail = con.execute("SELECT body FROM live_action_details").fetchone()
+
+    assert row == ("标题\ufffd残缺", "作者\ufffd")
+    assert json.loads(detail[0]) == {"caption": "说明\ufffd"}
 
 DDL = """
 CREATE TABLE leads (

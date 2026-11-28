@@ -107,6 +107,7 @@ def _emit_task(run: RunCtx, kind: str, **payload: Any) -> None:
 
 def _log(run: RunCtx, message: str, level: str = "normal") -> None:
     """写一条运行日志：落库 + 双通道推送（大屏账号日志 + 任务日志抽屉）。"""
+    message = event_bus.sanitize_unicode(message)
     stamp = int(time.time() * 1000)
     if run.db_path is not None:
         task_logs.append(run.db_path, run.task_id, run.leadgen_id,
@@ -117,6 +118,7 @@ def _log(run: RunCtx, message: str, level: str = "normal") -> None:
 
 
 def _action(run: RunCtx, text: str) -> None:
+    text = event_bus.sanitize_unicode(text)
     _emit("current-action", run.task_id, run.account_id,
           accountId=run.account_id, action=text)
 

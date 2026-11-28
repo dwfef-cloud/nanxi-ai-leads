@@ -31,6 +31,17 @@ MAX_ROWS = 2000
 _LOCK = threading.Lock()
 
 
+def sanitize_unicode(value: Any) -> Any:
+    """Replace lone UTF-16 surrogates before text reaches SQLite/UTF-8 boundaries."""
+    if isinstance(value, str):
+        return "".join("\ufffd" if 0xD800 <= ord(char) <= 0xDFFF else char for char in value)
+    if isinstance(value, dict):
+        return {sanitize_unicode(key): sanitize_unicode(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_unicode(item) for item in value]
+    return value
+
+
 def _connect() -> sqlite3.Connection:
     EVENTS_DB.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(EVENTS_DB), timeout=10)
@@ -45,6 +56,7 @@ def _connect() -> sqlite3.Connection:
 def publish(channel: str, payload: Any) -> None:
     """投递一条事件。写库失败只影响日志可见性，绝不影响业务动作本身。"""
     try:
+        payload = sanitize_unicode(payload)
         with _LOCK:
             con = _connect()
             try:

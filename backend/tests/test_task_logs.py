@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from app.api import task_logs, task_runner
+from app.api import event_bus, task_logs, task_runner
 
 
 @pytest.fixture()
@@ -114,6 +114,33 @@ def test_runner_log_survives_without_leadgen_id(db, monkeypatch):
                              payload={}, db_path=db)
     task_runner._log(ctx, "任务结束：0 条已发表")
     assert any("任务结束" in x["message"] for x in task_logs.list_for(db, "run-only"))
+
+
+def test_lone_surrogates_are_replaced_at_log_and_event_boundaries(db, monkeypatch):
+    events = []
+    monkeypatch.setattr(task_runner.event_bus, "publish",
+                        lambda channel, payload: events.append((channel, payload)))
+    ctx = task_runner.RunCtx(task_id="run-unicode", leadgen_id="task-unicode",
+                             account_id="acc-1", payload={}, db_path=db)
+
+    task_runner._log(ctx, "视频标题：\ud83d残缺")
+
+    expected = "视频标题：\ufffd残缺"
+    assert task_logs.list_for(db, "task-unicode")[0]["message"] == expected
+    assert all(expected in payload.get("message", "")
+               for channel, payload in events
+               if channel == "entity-leadgen-task-event" and payload.get("type") == "log")
+
+
+def test_event_bus_sanitizes_nested_lone_surrogates(tmp_path, monkeypatch):
+    events_db = tmp_path / "bridge-events.db"
+    monkeypatch.setattr(event_bus, "EVENTS_DB", events_db)
+
+    event_bus.publish("test", {"title": "视频\ud83d", "nested": ["作者\ud83d"]})
+
+    assert event_bus.drain() == [{
+        "channel": "test", "payload": {"title": "视频\ufffd", "nested": ["作者\ufffd"]},
+    }]
 
 
 # ---------------------------------------------------------------------------

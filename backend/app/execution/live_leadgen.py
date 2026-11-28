@@ -8,6 +8,7 @@ import time
 from urllib.error import HTTPError, URLError
 
 from app import ai_personas, leadgen_pools
+from app.api import event_bus
 from app.execution.live_scope import load_scope, signed_command
 from app.execution.persistent_gate import PersistentWriteSafetyGate
 from app.execution.write_safety import WriteResult, WriteStatus
@@ -58,17 +59,38 @@ def generation_error(exc: Exception) -> str:
 
 def evidence(db_path, task_id: str, *, action: str, keyword: str = "", title: str = "",
              url: str = "", text: str = "", status: str, code: str = "",
-             account_id: str = "", run_id: str = "", details: dict | None = None) -> None:
+             account_id: str = "", run_id: str = "", author: str = "",
+             published_at: str = "", published_text: str = "",
+             details: dict | None = None) -> None:
+    values = event_bus.sanitize_unicode({
+        "task_id": task_id, "action": action, "keyword": keyword, "title": title,
+        "url": url, "text": text, "status": status, "code": code,
+        "account_id": account_id, "run_id": run_id, "author": author,
+        "published_at": published_at, "published_text": published_text,
+        "details": details,
+    })
     with sqlite3.connect(str(db_path), timeout=15) as con:
         con.execute("""CREATE TABLE IF NOT EXISTS live_action_results (
             id INTEGER PRIMARY KEY, task_id TEXT, action TEXT, keyword TEXT,
             title TEXT, url TEXT, text TEXT, status TEXT, code TEXT, created_ms INTEGER,
-            account_id TEXT, run_id TEXT)""")
-        result = con.execute("INSERT INTO live_action_results(task_id,action,keyword,title,url,text,status,code,created_ms,account_id,run_id) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (task_id,action,keyword,title,url,text,status,code,int(time.time()*1000),account_id,run_id))
-        if details is not None:
+            account_id TEXT, run_id TEXT, author_name TEXT, published_at TEXT,
+            published_text TEXT)""")
+        columns = {row[1] for row in con.execute("PRAGMA table_info(live_action_results)")}
+        for name in ("author_name", "published_at", "published_text"):
+            if name not in columns:
+                con.execute(f"ALTER TABLE live_action_results ADD COLUMN {name} TEXT")
+        result = con.execute(
+            "INSERT INTO live_action_results(task_id,action,keyword,title,url,text,status,code,"
+            "created_ms,account_id,run_id,author_name,published_at,published_text) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (values["task_id"], values["action"], values["keyword"], values["title"],
+             values["url"], values["text"], values["status"], values["code"],
+             int(time.time() * 1000), values["account_id"], values["run_id"],
+             values["author"], values["published_at"], values["published_text"]))
+        if values["details"] is not None:
             con.execute("CREATE TABLE IF NOT EXISTS live_action_details (result_id INTEGER PRIMARY KEY,body TEXT NOT NULL)")
-            con.execute("INSERT INTO live_action_details VALUES (?,?)", (result.lastrowid, json.dumps(details, ensure_ascii=False)))
+            con.execute("INSERT INTO live_action_details VALUES (?,?)",
+                        (result.lastrowid, json.dumps(values["details"], ensure_ascii=False)))
 
 
 def perform(db_path, action: str, *, account_id: str, task_id: str, video_url: str,
