@@ -118,6 +118,7 @@ function claimAttempt(scope, action, command) {
     for(const name of fs.readdirSync(dir).filter(name=>name.endsWith('.claim'))){
       try {
         const item=JSON.parse(fs.readFileSync(path.join(dir,name),'utf8'));
+        if(item.scopeId!==scope.scopeId)continue;
         if(item.action){total++;if(item.action===action)byAction++;}
       } catch(_) {}
     }
@@ -133,7 +134,7 @@ function claimAttempt(scope, action, command) {
   const key = crypto.createHash("sha256").update(scope.scopeId + ":" + target).digest("hex");
   try {
     const fd = fs.openSync(path.join(dir, key + ".claim"), "wx");
-    fs.writeSync(fd, JSON.stringify({ action, createdAt: Date.now() }));
+    fs.writeSync(fd, JSON.stringify({ action, scopeId: scope.scopeId, createdAt: Date.now() }));
     fs.closeSync(fd);
     return true;
   } catch (error) {

@@ -181,6 +181,34 @@ def test_ai_rejected_main_comment_keeps_like_video(isolated, monkeypatch):
     assert "reply-comment" in skipped, skipped
 
 
+def test_ai_invalid_length_skips_main_comment_without_stopping_other_actions(isolated, monkeypatch):
+    from app.execution.leadgen_plan import build
+
+    db, payload, _, comments = isolated
+    logs = []
+    payload.update(enableMainVideoLike=True, mainVideoLikePercent=100,
+                   enableVideoComment=True, videoCommentMode="ai", aiReplyMode=True,
+                   enableLike=False, enableComment=False)
+    monkeypatch.setattr("app.execution.live_leadgen.generate", lambda *a, **k: {
+        "ok": False, "code": "invalid_length", "reason": "AI评论正文长度为61字，需要10到60字；未发送"})
+    account = {"id": "a", "nickname": "测试甲"}
+
+    class Check:
+        def __call__(self):
+            return None
+
+        def stopped(self):
+            return False
+
+    result = build(db, payload, account, check=Check(), progress=logs.append,
+                   comment_cache={VIDEO: {"ok": True, "comments": comments}})
+    assert [action["type"] for action in result["actions"]] == ["like-video", "like-video"]
+    assert not any(action["type"] == "post-comment" for action in result["actions"])
+    assert any("主评正文长度" in item and "已跳过该动作并继续" in item for item in logs)
+    with sqlite3.connect(db) as con:
+        assert con.execute("SELECT COUNT(*) FROM live_action_results WHERE action='generate-comment' AND status='skipped'").fetchone()[0] == 2
+
+
 def test_stream_comment_read_can_be_reused_by_planner(isolated):
     from app.execution.leadgen_plan import build
 

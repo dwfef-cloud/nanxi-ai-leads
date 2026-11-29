@@ -224,7 +224,9 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
                 **({"nickname": source["nickname"], "comment": source["text"]} if source else {})})
             check()
             if not generated.get("ok"):
-                record("generate-comment", candidate, "skipped" if generated.get("code") == "not_suitable" else "failed",
+                recoverable_codes = {"not_suitable", "invalid_length"}
+                record("generate-comment", candidate,
+                       "skipped" if generated.get("code") in recoverable_codes else "failed",
                        generated.get("reason") or "AI未生成有效正文")
                 if generated.get("code") == "not_suitable":
                     # 2026-11-20 真机：AI 对每条视频都判「话题不相关」→ 动作全部清空，
@@ -233,6 +235,11 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
                     label = {"post-comment": "评论", "reply-comment": "回复", "send-dm": "私信"}.get(kind, kind)
                     progress("AI 判断本视频不适合" + label + "：" + str(generated.get("reason") or "未给出原因")
                              + "；该视频的评论/回复/私信类动作已跳过")
+                    return None
+                if generated.get("code") == "invalid_length":
+                    label = {"post-comment": "主评", "reply-comment": "回复"}.get(kind, "评论")
+                    progress("AI生成的" + label + "正文长度不符合10到60字要求（" +
+                             str(generated.get("reason") or "长度不符合要求") + "）；已跳过该动作并继续")
                     return None
                 raise ValueError(generated.get("reason") or "AI未生成有效正文")
             text = generated["text"]
