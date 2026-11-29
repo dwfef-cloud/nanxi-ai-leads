@@ -48,6 +48,7 @@ from app.api import (account_data, account_pool, aggregate, app_settings, cookie
                      desktop_commands, event_bus, faq_content, faq_feedback, license_local,
                      live_dashboard, task_logs, task_runner, task_store, self_warmup,
                      self_warmup_engine)
+from app.api.task_runner import _aggregate_run_stats
 from app.paths import DATA_DIR, EXPORT_DIR
 from app.execution.touch_stats import (
     TOUCH_KINDS,
@@ -832,6 +833,48 @@ def _reconcile_leadgen_records(records: dict[str, dict]) -> dict[str, dict]:
             leadgen_pools.update_task_record(DB_PATH, rid, records[rid])
     return records
 
+def _fill_task_account_names(task: dict) -> None:
+    """Resolve configured account IDs so multi-account tasks do not render as "—"."""
+    existing = task.get("accountNames")
+    if isinstance(existing, list) and any(str(name or "").strip() for name in existing):
+        return
+
+    snapshot = task.get("configSnapshot")
+    configured = snapshot.get("selectedAccounts") if isinstance(snapshot, Mapping) else []
+    account_ids: list[str] = []
+    for item in configured if isinstance(configured, list) else []:
+        value = ((item.get("id") or item.get("accountId") or item.get("value"))
+                 if isinstance(item, Mapping) else item)
+        value = str(value or "").strip()
+        if value and value not in account_ids:
+            account_ids.append(value)
+    if not account_ids:
+        for run in task.get("runs") or []:
+            if isinstance(run, Mapping):
+                value = str(run.get("accountId") or "").strip()
+                if value and value not in account_ids:
+                    account_ids.append(value)
+    if not account_ids:
+        account_id = str(task.get("accountId") or "").strip()
+        if account_id:
+            account_ids.append(account_id)
+    if not account_ids:
+        return
+
+    names_by_id = {}
+    if _table_exists("accounts"):
+        marks = ",".join("?" for _ in account_ids)
+        names_by_id = {
+            str(row.get("id") or ""): str(row.get("nickname") or row.get("name") or "")
+            for row in _rows(
+                f"SELECT id, nickname, name FROM accounts WHERE id IN ({marks})",
+                tuple(account_ids),
+            )
+        }
+    task["accountNames"] = [names_by_id.get(account_id) or account_id
+                            for account_id in account_ids]
+
+
 
 def _tasks(kind: str) -> Callable[[dict], list[dict]]:
     def build(_: dict) -> list[dict]:
@@ -854,6 +897,12 @@ def _tasks(kind: str) -> Callable[[dict], list[dict]]:
                 rid: rec for rid, rec in records.items()
                 if (str(rec.get("entityKind") or "") == "entity") == want_entity
             }
+            for rec in records.values():
+                if rec.get("reviewedAccounts"):
+                    continue  # 该流程已按账号状态独立汇总
+                total_stats = _aggregate_run_stats(rec.get("runs") or [])
+                if total_stats:
+                    rec["stats"] = total_stats
             if want_entity:
                 # 评论获客任务（无 entityKind，leadgen 引擎执行）也要在「运行中」
                 # 出现在本列表：实况大屏刷新后按 运行id ∩ 本列表 生成卡片，
@@ -912,6 +961,7 @@ def _tasks(kind: str) -> Callable[[dict], list[dict]]:
             except Exception:  # noqa: BLE001
                 pass
             for _t in result:
+                _fill_task_account_names(_t)
                 if str(_t.get("status")) != "running":
                     continue
                 # 运行标识可能在记录 id 上，也可能在 runs[].automationTaskId 上

@@ -141,6 +141,26 @@ def _record_id(run: RunCtx) -> str:
     return next((c for c in candidates if c), "")
 
 
+def _aggregate_run_stats(runs: list[dict]) -> dict[str, int | float]:
+    """Aggregate final numeric stats, excluding preparation and active snapshots."""
+    totals: dict[str, int | float] = {}
+    for item in runs:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").lower()
+        if status in {"running", "prepared", "pending", "processing"}:
+            continue
+        if not status and not item.get("endedAt"):
+            continue
+        stats = item.get("stats")
+        if not isinstance(stats, dict):
+            continue
+        for field, value in stats.items():
+            if type(value) in (int, float):
+                totals[field] = totals.get(field, 0) + value
+    return totals
+
+
 def _persist_task_result(run: RunCtx, status: str, stats: dict, summary: str,
                          end_reason: str = "") -> None:
     """把这次执行的结果写回任务记录（runs 追加 + stats/status/endedAt）。
@@ -176,10 +196,11 @@ def _persist_task_result(run: RunCtx, status: str, stats: dict, summary: str,
         "stats": dict(stats),
         "message": summary,
     })
+    runs = runs[-20:]
     leadgen_pools.update_task_record(run.db_path, rid, {
         "status": status,
-        "runs": runs[-20:],
-        "stats": dict(stats),
+        "runs": runs,
+        "stats": _aggregate_run_stats(runs),
         "endedAt": int(time.time() * 1000),
         "endReason": end_reason or status,
         "lastMessage": summary,

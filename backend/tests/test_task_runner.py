@@ -180,6 +180,51 @@ def test_active_records_feed_dashboard(env):
     assert recs and recs[0]["taskId"] == "t_live"
     assert recs[0]["accountId"] == "acct-live"
 
+def test_multi_account_task_totals_and_account_names(env):
+    from app import leadgen_pools
+
+    con = sqlite3.connect(env)
+    con.execute("CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT, nickname TEXT)")
+    con.executemany(
+        "INSERT INTO accounts (id, name, nickname) VALUES (?, ?, ?)",
+        [("account-a", "账号甲", "甲"), ("account-b", "账号乙", "乙")],
+    )
+    con.commit()
+    con.close()
+    leadgen_pools.save_task_record(env, {
+        "id": "multi-task",
+        "name": "多账号任务",
+        "configSnapshot": {"selectedAccounts": ["account-a", "account-b"]},
+        "runs": [
+            {"accountId": "account-pending", "status": "running",
+             "stats": {"videos": 100, "published": 100}},
+            {"accountId": "account-unknown", "stats": {"videos": 80}},
+        ],
+    })
+
+    for account_id, stats in (
+        ("account-a", {"videos": 6, "follows": 2, "videoComments": 4}),
+        ("account-b", {"videos": 5, "likes": 3, "videoComments": 1}),
+    ):
+        run = task_runner.RunCtx(
+            task_id=f"run-{account_id}", leadgen_id="multi-task",
+            account_id=account_id, db_path=env,
+        )
+        task_runner._persist_task_result(run, "completed", stats, "完成")
+
+    record = leadgen_pools.load_records(env)["multi-task"]
+    assert record["stats"] == {
+        "videos": 11, "follows": 2, "likes": 3, "videoComments": 5,
+    }
+    leadgen_pools.update_task_record(env, "multi-task", {
+        "stats": {"videos": 5, "likes": 3, "videoComments": 1},
+    })
+    task = next(item for item in bridge._tasks("leadgen")({}) if item["id"] == "multi-task")
+    assert task["accountNames"] == ["甲", "乙"]
+    assert task["stats"] == {
+        "videos": 11, "follows": 2, "likes": 3, "videoComments": 5,
+    }
+
 
 def test_stale_running_record_is_reconciled_to_stopped(env):
     """幽灵 running 记录：没有活跃线程时必须归位 stopped，否则「重启」被拦死。"""
