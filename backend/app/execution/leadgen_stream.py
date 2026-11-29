@@ -490,7 +490,8 @@ def run(ctx, scope):
                     runner._action(ctx, "已读取本视频讨论，准备执行已配置的评论操作")
                 runner._action(ctx, f"正在执行视频互动：{action['type']}")
                 result = perform(ctx.db_path, action["type"], account_id=ctx.account_id,
-                    task_id=ctx.leadgen_id, video_url=url, text=action.get("text", ""),
+                    task_id=ctx.leadgen_id, video_url=action.get("videoUrl") or url,
+                    text=action.get("text", ""),
                     comment_id=action.get("commentId", ""), comment_author=action.get("commentAuthor", ""),
                     recipient_id=action.get("recipientId", ""),
                     extras={k: action[k] for k in EXTRA_FIELDS if k in action},
