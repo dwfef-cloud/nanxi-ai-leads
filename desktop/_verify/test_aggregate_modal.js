@@ -48,7 +48,7 @@ function nativeFixture() {
     section('function handleViewChannel(', 'const sourceWindows ='), context);
   return {views, activeKey, attached, created, events, sent,
     rect: callback => {rect = callback;},
-    invoke: (channel, payload = {}) => context.handleViewChannel(channel, JSON.stringify([payload])),
+    invoke: (channel, ...args) => context.handleViewChannel(channel, JSON.stringify(args.length ? args : [{}])),
     sync: () => context.syncBounds()};
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -107,7 +107,7 @@ test('global view hide detaches chat and creator views and polling keeps them hi
   await settle();
   assert.equal(f.attached.size, 2);
 
-  f.invoke('set-views-visible', false);
+  f.invoke('set-views-visible', false, ['douyin_account-a']);
   assert.equal(f.attached.size, 0);
   assert.equal(f.views.chat.get('douyin_account-a').visible, false);
   assert.equal(f.views.creator.get('douyin_account-b').visible, false);

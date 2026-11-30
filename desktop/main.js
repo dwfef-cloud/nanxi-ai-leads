@@ -866,7 +866,7 @@ function handleViewChannel(channel, argsJson) {
       const want = visible && (!keys || keys.some(key => key === k || resolveAutoView(key).entry === entry));
       if (want) attachAuto(entry); else detachAuto(entry);
     }
-    if (!keys) {
+    if (!keys || !visible) {
       for (const kind of Object.keys(views)) {
         for (const [k, entry] of views[kind]) {
           const shouldShow = visible && k === activeKey[kind];
