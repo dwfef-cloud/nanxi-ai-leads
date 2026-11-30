@@ -549,6 +549,23 @@ function showView(kind, viewKey) {
   syncBounds();
 }
 
+function installChatZoomWheel(entry, viewKey) {
+  entry.view.webContents.on("zoom-changed", (event, direction) => {
+    event.preventDefault();
+    const current = entry.view.webContents.getZoomFactor();
+    const delta = direction === "in" ? 0.1 : -0.1;
+    const zoomFactor = Math.max(0.5, Math.min(2,
+      Math.round((current + delta) * 10) / 10));
+    if (zoomFactor === current) return;
+    entry.view.webContents.setZoomFactor(zoomFactor);
+    if (win && !win.isDestroyed()) {
+      win.webContents.send("view-status", {
+        channel: "chat-view-zoom-changed", payload: { viewKey, zoomFactor },
+      });
+    }
+  });
+}
+
 function ensureView(kind, viewKey) {
   let entry = views[kind].get(viewKey);
   if (entry) return entry;
@@ -569,6 +586,7 @@ function ensureView(kind, viewKey) {
   protectRemoteView(view.webContents);
   view.webContents.loadURL(KIND_URL[kind]).catch(() => {});
   entry = { view, visible: false, attached: false, accountId: String(accountId || "") };
+  if (kind === "chat") installChatZoomWheel(entry, viewKey);
   views[kind].set(viewKey, entry);
   if (kind === "creator") attachProfileSync(entry, viewKey);
   return entry;
@@ -705,6 +723,23 @@ function handleViewChannel(channel, argsJson) {
         preview: false, contentMode:'native-worker', presentation:entry.surface.getPresentation(),webContentsId:entry.view.webContents.id,
         zoom: entry.view.webContents.getZoomFactor(),
       })) };
+  }
+  if (channel === "get-chat-view-zoom" || channel === "set-chat-view-zoom") {
+    const payload = parseArgs(argsJson);
+    const viewKey = String(payload.viewKey || activeKey.chat || "");
+    const entry = views.chat.get(viewKey);
+    if (!entry || entry.view.webContents.isDestroyed()) {
+      return { success: false, message: "消息窗口尚未打开", viewKey };
+    }
+    if (channel === "get-chat-view-zoom") {
+      return { success: true, viewKey, zoomFactor: entry.view.webContents.getZoomFactor() };
+    }
+    const zoomFactor = Number(payload.zoomFactor);
+    if (!Number.isFinite(zoomFactor) || zoomFactor < 0.5 || zoomFactor > 2) {
+      return { success: false, message: "聊天缩放范围为 50% 到 200%" };
+    }
+    entry.view.webContents.setZoomFactor(zoomFactor);
+    return { success: true, viewKey, zoomFactor };
   }
   if (channel === "open-url" || channel === "lead-comment-interact") {
     return openLeadSource(channel, argsJson);

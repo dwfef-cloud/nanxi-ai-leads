@@ -17,7 +17,11 @@ function nativeFixture() {
   const attached = new Set(), created = [], views = {chat: new Map(), creator: new Map()};
   const activeKey = {chat: null, creator: null};
   let rect = async () => ({x: 480, y: 135, width: 900, height: 660});
-  const win = {isDestroyed: () => false, webContents: {getZoomFactor: () => 1},
+  const events = [], sent = [];
+  const win = {isDestroyed: () => false, webContents: {
+    getZoomFactor: () => 1,
+    send: (channel, payload) => sent.push({channel, payload}),
+  },
     addBrowserView: view => attached.add(view), removeBrowserView: view => attached.delete(view)};
   const context = vm.createContext({win, views, activeKey, autoViews: new Map(),
     applyViewBounds() {}, cssToViewBounds: value => value, hostRect: kind => rect(kind),
@@ -25,15 +29,24 @@ function nativeFixture() {
     ensureView(kind, key) {
       if (!views[kind].has(key)) {
         created.push(key);
-        views[kind].set(key, {attached: false, visible: false,
-          view: {setBounds() {}, webContents: {reload() {}}}});
+        const entry = {attached: false, visible: false,
+          zoomFactor: 1,
+          view: {setBounds() {}, webContents: {
+            reload() {}, isDestroyed: () => false,
+            on: (name, callback) => events.push({key, name, callback}),
+            getZoomFactor() { return views.chat.get(key).zoomFactor; },
+            setZoomFactor(value) { views.chat.get(key).zoomFactor = value; },
+          }}};
+        views[kind].set(key, entry);
+        if (kind === 'chat') context.installChatZoomWheel(entry, key);
       }
       return views[kind].get(key);
     }});
   vm.runInContext(section('function viewKeyOf(', 'function hostRect(') +
     section('async function syncBounds()', 'function ensureView(') +
+    section('function installChatZoomWheel(', 'function ensureView(') +
     section('function handleViewChannel(', 'const sourceWindows ='), context);
-  return {views, activeKey, attached, created,
+  return {views, activeKey, attached, created, events, sent,
     rect: callback => {rect = callback;},
     invoke: (channel, payload = {}) => context.handleViewChannel(channel, JSON.stringify([payload])),
     sync: () => context.syncBounds()};
@@ -115,6 +128,32 @@ test('explicit account targeting and creator selection remain independent', asyn
   assert.equal(f.views.chat.get('douyin_account-a').attached, true);
 });
 
+test('chat zoom is isolated per account and rejects values outside the supported range', async () => {
+  const f = nativeFixture();
+  f.invoke('open-chat-view', {accountId: 'account-a'});
+  f.invoke('open-chat-view', {accountId: 'account-b'});
+  await settle();
+  assert.equal(f.invoke('set-chat-view-zoom', {zoomFactor: 1.5}).zoomFactor, 1.5);
+  assert.equal(f.invoke('get-chat-view-zoom').zoomFactor, 1.5);
+  assert.equal(f.invoke('get-chat-view-zoom', {viewKey: 'douyin_account-a'}).zoomFactor, 1);
+  assert.equal(f.invoke('set-chat-view-zoom', {zoomFactor: 2.1}).success, false);
+  assert.equal(f.views.chat.get('douyin_account-b').zoomFactor, 1.5);
+});
+
+test('mouse wheel zoom event updates the chat view', async () => {
+  const f = nativeFixture();
+  f.invoke('open-chat-view', {accountId: 'account-a'});
+  await settle();
+  const wheel = f.events.find(item => item.key === 'douyin_account-a' &&
+    item.name === 'zoom-changed');
+  assert.ok(wheel, 'chat BrowserView must install the wheel handler');
+  let prevented = false;
+  wheel.callback({preventDefault() { prevented = true; }}, 'in');
+  assert.equal(prevented, true);
+  assert.equal(f.views.chat.get('douyin_account-a').zoomFactor, 1.1);
+  assert.equal(f.sent.at(-1).payload.channel, 'chat-view-zoom-changed');
+});
+
 function bridgeFixture() {
   const calls = [];
   const window = {ipcRenderer: {invoke() {}}, location: {search: ''},
@@ -154,4 +193,13 @@ test('bridge tracks account switches and view kinds without overriding explicit 
   f.ipc.send('set-chat-view-attached', {attached: true});
   assert.deepEqual(f.calls.slice(3).map(call => call.payload.viewKey),
     ['douyin_account-b', 'douyin_creator', 'douyin_account-a', 'douyin_account-b']);
+});
+
+test('bridge sends chat zoom commands through the native view channel', async () => {
+  const f = bridgeFixture();
+  await f.ipc.invoke('open-chat-view', {accountId: 'account-a'});
+  await f.ipc.invoke('set-chat-view-zoom', {zoomFactor: 1.4});
+  assert.equal(f.calls[1].channel, 'set-chat-view-zoom');
+  assert.equal(f.calls[1].payload.zoomFactor, 1.4);
+  assert.equal(f.calls[1].payload.viewKey, undefined, 'main process resolves the selected view');
 });
