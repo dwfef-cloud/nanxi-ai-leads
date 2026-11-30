@@ -868,7 +868,14 @@ function handleViewChannel(channel, argsJson) {
     }
     if (!keys) {
       for (const kind of Object.keys(views)) {
-        for (const [k, entry] of views[kind]) entry.visible = visible && k === activeKey[kind];
+        for (const [k, entry] of views[kind]) {
+          const shouldShow = visible && k === activeKey[kind];
+          entry.visible = shouldShow;
+          if (!shouldShow && entry.attached && win && !win.isDestroyed()) {
+            win.removeBrowserView(entry.view);
+            entry.attached = false;
+          }
+        }
       }
       syncBounds();
     }

@@ -100,6 +100,25 @@ test('in-flight bounds cannot remount a chat page after the modal hides it', asy
   assert.equal(f.views.chat.get('douyin_account-a').attached, false);
 });
 
+test('global view hide detaches chat and creator views and polling keeps them hidden', async () => {
+  const f = nativeFixture();
+  f.invoke('open-chat-view', {accountId: 'account-a'});
+  f.invoke('open-creator-view', {accountId: 'account-b'});
+  await settle();
+  assert.equal(f.attached.size, 2);
+
+  f.invoke('set-views-visible', false);
+  assert.equal(f.attached.size, 0);
+  assert.equal(f.views.chat.get('douyin_account-a').visible, false);
+  assert.equal(f.views.creator.get('douyin_account-b').visible, false);
+  await f.sync();
+  assert.equal(f.attached.size, 0, 'bounds polling must not remount hidden views');
+
+  f.invoke('set-views-visible', true);
+  await settle();
+  assert.equal(f.attached.size, 2, 'active views can be restored when visibility returns');
+});
+
 test('an old account bounds response cannot cover the newly selected account', async () => {
   const f = nativeFixture();
   f.invoke('open-chat-view', {accountId: 'account-a'});
