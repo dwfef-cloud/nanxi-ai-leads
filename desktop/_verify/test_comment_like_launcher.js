@@ -2,17 +2,25 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const {createCommentLikeLauncher}=require('../comment-like-launcher');
 function fixture(overrides={}){
  const calls=[];
- const io={runtime:async()=>({taskIds:[]}),preview:async id=>({taskId:id,attempts:1,binding:'reviewed',target:{}}),
- confirm:async()=>true,prepare:async(id,binding)=>{calls.push(['prepare',id,binding]);return 'exact-approved-file';},
+ const targets=[{videoUrl:'video',authorName:'作者',content:'评论',commentId:'123456789'}];
+ const io={runtime:async()=>({taskIds:[]}),preview:async id=>({taskId:id,attempts:targets.length,targetCount:targets.length,binding:'reviewed',targets}),
+ confirm:async()=>{throw Error('confirmation dialog must not be called');},
+ prepare:async(id,binding)=>{calls.push(['prepare',id,binding]);return 'exact-approved-file';},
  activate:async file=>calls.push(['activate',file]),start:async id=>{calls.push(['start',id]);return {success:true,mode:'live'};},...overrides};
  return {run:createCommentLikeLauncher(io),calls};
 }
-test('native confirmation launches only the reviewed task through real path',async()=>{
+test('native preflight launches only the reviewed task without a confirmation dialog',async()=>{
  const {run,calls}=fixture();assert.deepEqual(await run('comment_like_one'),{success:true,mode:'live'});
  assert.deepEqual(calls,[['prepare','comment_like_one','reviewed'],['activate','exact-approved-file'],['start','comment_like_one']]);
 });
-test('cancel does not create scope or start a platform task',async()=>{
- const {run,calls}=fixture({confirm:async()=>false});assert.equal((await run('comment_like_one')).cancelled,true);assert.deepEqual(calls,[]);
+test('launcher rejects incomplete or oversized preflight manifests',async()=>{
+ for(const preview of [
+  {taskId:'comment_like_one',attempts:2,targetCount:2,binding:'x',targets:[{}]},
+  {taskId:'comment_like_one',attempts:101,targetCount:101,binding:'x',targets:Array.from({length:101},()=>({}))},
+ ]){
+  const {run,calls}=fixture({preview:async()=>preview});
+  assert.equal((await run('comment_like_one')).success,false);assert.deepEqual(calls,[]);
+ }
 });
 test('changed selection or blocked history never activates or starts',async()=>{
  for(const overrides of [{prepare:async()=>{throw Error('selection changed');}},
@@ -21,10 +29,12 @@ test('changed selection or blocked history never activates or starts',async()=>{
   const {run,calls}=fixture(overrides);assert.equal((await run('comment_like_one')).success,false);assert.deepEqual(calls,[]);
  }
 });
-test('second click cannot replace the scope while native review is open',async()=>{
- let release;const reviewed=new Promise(r=>release=r);
- const {run,calls}=fixture({confirm:()=>reviewed});const first=run('comment_like_one');
- assert.equal((await run('comment_like_two')).success,false);release(false);await first;assert.deepEqual(calls,[]);
+test('second click cannot replace the scope while preflight is pending',async()=>{
+ let release;const pending=new Promise(r=>release=r);
+ const {run,calls}=fixture({preview:async id=>{await pending;return {taskId:id,attempts:1,targetCount:1,binding:'reviewed',targets:[{}]};}});
+ const first=run('comment_like_one');
+ assert.equal((await run('comment_like_two')).success,false);release();await first;
+ assert.deepEqual(calls,[['prepare','comment_like_one','reviewed'],['activate','exact-approved-file'],['start','comment_like_one']]);
 });
 test('invalid task or substituted preview cannot start',async()=>{
  const {run,calls}=fixture({preview:async()=>({taskId:'other',attempts:1,binding:'x'})});

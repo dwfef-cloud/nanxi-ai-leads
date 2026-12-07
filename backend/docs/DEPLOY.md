@@ -287,3 +287,69 @@ cd /d ...\nanxi-ai-leads\backend
 ```
 
 三条全绿 = 部署完成。任一条红，先看 `logs/uvicorn.err.log`。
+
+---
+
+## 八、通过 Ubuntu 网关远程访问 Windows 执行端（私有网络）
+
+本系统的桌面壳、抖音 BrowserView 和本机桥接按 Windows 单机运行设计。要从域名远程访问，保留 Windows 作为执行端，Ubuntu 只做 HTTPS/Nginx 网关；两台机器先加入同一条 Tailscale 私网。**不要把 8899 公网放行，也不要把后端绑定到公网 IP。**
+
+### 1. Windows 执行端
+
+安装并登录 Tailscale，确认 Windows 与 Ubuntu 在同一 tailnet。以运行桌面应用的 Windows 用户打开 PowerShell，设置：
+
+```powershell
+[Environment]::SetEnvironmentVariable("LEADS_BRIDGE_HOST", "0.0.0.0", "User")
+[Environment]::SetEnvironmentVariable("LEADS_REMOTE_TOKEN", "<与 Ubuntu 网关配置相同的随机长令牌>", "User")
+```
+
+在 Ubuntu 上运行 `openssl rand -hex 32` 生成一次随机令牌，通过安全方式填入两台机器，不要提交到代码或发到聊天中。环境变量写入用户配置后，注销并重新登录 Windows（或重启 Windows），再启动桌面应用，确保 Electron 进程拿到新变量。管理员 PowerShell 中只允许 Ubuntu 的 Tailscale IP 访问 TCP 8899：
+
+```powershell
+New-NetFirewallRule -DisplayName "Nanxi bridge from private gateway" -Direction Inbound -Protocol TCP -LocalPort 8899 -RemoteAddress <UBUNTU_TAILSCALE_IP> -Action Allow
+```
+
+确认没有其它更宽泛的 8899 入站允许规则；云服务器公网安全组不要开放 8899。
+
+默认不设置这两个变量时，服务仍只监听 `127.0.0.1`，远程请求会被拒绝。设置监听地址后，所有非本机请求仍必须带有正确的 `X-Leads-Bridge-Token`；桌面壳本机请求不需要令牌。
+
+### 2. Ubuntu Nginx 网关
+
+将当前测试用的 `return 200 "domain ok";` 替换为反向代理。保留 Certbot 已生成的 HTTPS 证书配置，在 `443` 的 `server` 块中加入 Basic Auth，并将下面的 `<WINDOWS_TAILSCALE_IP>`、用户名及令牌替换成自己的值：
+
+```nginx
+auth_basic "Private";
+auth_basic_user_file /etc/nginx/.htpasswd;
+
+location / {
+    proxy_pass http://<WINDOWS_TAILSCALE_IP>:8899;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Authorization "";
+    proxy_set_header X-Leads-Bridge-Token "<与 Windows 相同的随机长令牌>";
+    proxy_buffering off;
+    proxy_read_timeout 300s;
+}
+```
+
+Basic Auth 用户口令在 Ubuntu 上创建并只保存在服务器：
+
+```bash
+sudo apt install apache2-utils
+sudo htpasswd -cB /etc/nginx/.htpasswd <登录用户名>
+sudo chown root:www-data /etc/nginx/.htpasswd
+sudo chmod 640 /etc/nginx/.htpasswd
+```
+
+保存 Nginx 配置后执行 `sudo nginx -t`，无报错再 `sudo systemctl reload nginx`。访问 `https://doudouai.top/ui/` 时浏览器会先要求输入 Basic Auth 用户名和口令。令牌只由 Nginx 转发给 Windows 后端，不应写入网页代码。
+
+包含令牌的 Nginx 配置文件应限制为 root 可读（例如对 `/etc/nginx/sites-available/doudouai.top` 执行 `sudo chmod 600 ...`）；Nginx 主进程以 root 读取配置后再启动 worker。
+
+### 3. 远程验收
+
+先从 Ubuntu 检查它能经 Tailscale 访问 Windows 的 8899，再通过域名打开 `/ui/`。若看到 502，通常是 Windows 服务未启动、Tailscale 地址填错或防火墙未允许 Ubuntu 的 Tailscale IP；若看到 401/403，检查令牌是否一致。外网只能访问 Ubuntu 的 80/443，不应能直连 Windows 的 8899。
+
+> 这是单用户远程入口的基础保护（HTTPS + 网关 Basic Auth + 私网 + 后端令牌），不是面向公众注册使用的多租户认证系统。开放给其他用户前还需设计账号、权限和审计隔离。

@@ -178,6 +178,17 @@ def test_remove_processed_videos_hides_from_list(tmp_db):
     assert all(not i["title"].endswith("/111") for i in page2["items"])
 
 
+def test_processed_videos_page_matches_history_tab_contract(tmp_db):
+    _seed_library(tmp_db)
+    page = bridge.dispatch("get-processed-videos-page", [{"page": 1, "pageSize": 1}])
+    assert page["success"] and page["total"] == 2
+    assert len(page["items"]) == 1
+    assert page["items"][0]["collectedAt"]
+    second = bridge.dispatch("get-processed-videos-page", [{"page": 2, "pageSize": 1}])
+    assert second["total"] == 2 and len(second["items"]) == 1
+    assert second["items"][0]["url"] != page["items"][0]["url"]
+
+
 def test_clear_collected_library_video_and_author(tmp_db):
     _seed_library(tmp_db)
     out = bridge.dispatch("clear-collected-library", [{"type": "video"}])
@@ -191,6 +202,148 @@ def test_clear_collected_library_video_and_author(tmp_db):
     assert out2["success"] and out2["cleared"] == 2
     authors = bridge.dispatch("get-collected-authors-page", [{"page": 1, "pageSize": 20}])
     assert authors["total"] == 0
+
+
+def test_collected_library_uses_video_identity_and_latest_author_fields(tmp_db):
+    conn = sqlite3.connect(tmp_db)
+    for row in (
+        ("EA1", "博主甲", "标题重复", "v101", "https://www.douyin.com/video/101", "acct", "2026-11-20T10:00:00+08:00"),
+        ("EA2", "博主甲", "标题重复", "v102", "https://www.douyin.com/video/102", "acct", "2026-11-21T10:00:00+08:00"),
+    ):
+        conn.execute(
+            "INSERT INTO leads(id,nickname,video,video_id,source_url,account,created_at,updated_at,source) "
+            "VALUES(?,?,?,?,?,?,?,?,'entity_author')", row + (row[6],))
+    conn.execute(
+        "INSERT INTO leads(id,nickname,comment,video_id,source_url,account,source,created_at,updated_at) "
+        "VALUES('EA0','博主甲','旧版实体视频标题','v100','https://www.douyin.com/video/100','acct','entity_author',"
+        "'2026-11-19T10:00:00+08:00','2026-11-19T10:00:00+08:00')")
+    conn.commit()
+    conn.close()
+
+    videos = bridge.dispatch("get-collected-videos-page", [{"page": 1, "pageSize": 20}])
+    assert videos["total"] == 3
+    assert {x["videoUrl"] for x in videos["items"]} == {
+        "https://www.douyin.com/video/100", "https://www.douyin.com/video/101",
+        "https://www.douyin.com/video/102"}
+    old_item = next(x for x in videos["items"] if x["videoUrl"].endswith("/100"))
+    assert old_item["title"] == "旧版实体视频标题"
+    assert old_item["author"] == "博主甲"
+    assert old_item["accountName"] == "acct"
+
+    authors = bridge.dispatch("get-collected-authors-page", [{"page": 1, "pageSize": 20}])
+    item = next(x for x in authors["items"] if x["nickname"] == "博主甲")
+    assert item["latestTitle"] == "标题重复"
+    assert item["latestVideoUrl"] == "https://www.douyin.com/video/102"
+    assert item["timestamp"]
+
+
+def test_processed_videos_return_available_author_account_and_latest_time(tmp_db):
+    conn = sqlite3.connect(tmp_db)
+    conn.execute(
+        "INSERT INTO leads(id,nickname,video,video_id,source_url,account,source,created_at,updated_at) "
+        "VALUES('EH1','博主乙','作品标题','v201','https://www.douyin.com/video/201','采集账号','entity_author',"
+        "'2026-11-20T10:00:00+08:00','2026-11-20T10:00:00+08:00')")
+    conn.commit()
+    conn.close()
+
+    out = bridge.dispatch("get-processed-videos", [{}])
+    item = out["items"][0]
+    assert item["title"] == "作品标题"
+    assert item["author"] == "博主乙"
+    assert item["account"] == "采集账号"
+    assert item["collectedAt"]
+
+
+def test_processed_videos_include_browsed_videos_without_saved_leads(tmp_db):
+    from app.execution.live_leadgen import evidence
+
+    url = "https://www.douyin.com/video/7400000000000000002"
+    evidence(tmp_db, "comment-task", action="search-video", status="candidate",
+             url=url, title="评论获客访问的视频", author="视频作者",
+             account_id="acct-1", published_at="2026-11-21T10:00:00+08:00",
+             published_text="昨天")
+
+    out = bridge.dispatch("get-processed-videos", [{}])
+
+    assert out["success"] and out["total"] == 1
+    item = out["items"][0]
+    assert item["url"] == url
+    assert item["title"] == "评论获客访问的视频"
+    assert item["author"] == "视频作者"
+    assert item["createTime"] == "2026-11-21T10:00:00+08:00"
+    assert item["publishedText"] == "昨天"
+    assert item["account"] == "acct-1"
+    assert item["state"] == "已浏览"
+    assert item["leadCount"] == 0
+    assert item["collectedAt"]
+
+    removed = bridge.dispatch("remove-processed-videos", [[item]])
+    assert removed["success"]
+    assert bridge.dispatch("get-processed-videos", [{}])["total"] == 0
+
+
+def test_collected_video_uses_saved_search_metadata(tmp_db):
+    conn = sqlite3.connect(tmp_db)
+    conn.execute(
+        "INSERT INTO leads(id,nickname,comment,video,video_id,source_url,account,source,created_at,updated_at) "
+        "VALUES('META1','评论用户','想了解','视频标题','v301','https://www.douyin.com/video/301',"
+        "'acct','keyword_comment','2026-11-22T10:00:00+08:00','2026-11-22T10:00:00+08:00')")
+    conn.commit()
+    conn.close()
+    evidence(tmp_db, "task", action="search-video", status="candidate",
+             url="https://www.douyin.com/video/301", title="视频标题",
+             author="视频作者", published_at="2026-11-22T09:30:00+08:00",
+             published_text="30分钟前")
+
+    collected = bridge.dispatch("get-collected-videos-page", [{"page": 1, "pageSize": 20}])
+    assert collected["items"][0]["author"] == "视频作者"
+    history = bridge.dispatch("get-processed-videos", [{}])
+    assert history["items"][0]["author"] == "视频作者"
+    assert history["items"][0]["createTime"] == "2026-11-22T09:30:00+08:00"
+    assert history["items"][0]["publishedText"] == "30分钟前"
+
+
+def test_manual_video_publish_time_refresh_reads_platform_and_updates_history(monkeypatch, tmp_db):
+    from app.runtime import browser
+
+    url = "https://www.douyin.com/video/7400000000000000001"
+    monkeypatch.setattr(bridge, "DB_PATH", tmp_db)
+    conn = sqlite3.connect(tmp_db)
+    conn.execute(
+        "INSERT INTO leads(id,nickname,comment,video,video_id,source_url,account,source,created_at,updated_at) "
+        "VALUES('PUBLISH_TIME_1','评论用户','想了解','原有视频','7400000000000000001',?,'acct',"
+        "'keyword_comment','2026-11-22T10:00:00+08:00','2026-11-22T10:00:00+08:00')", (url,))
+    conn.commit()
+    conn.close()
+    calls = []
+    monkeypatch.setattr(browser, "execute", lambda command, **kwargs: calls.append((command, kwargs)) or {
+        "ok": True, "item": {"title": "原有视频", "author": "作者",
+                             "publishedAt": "2026-11-21T10:30:00+08:00", "publishedText": "昨天"}})
+
+    refreshed = bridge.dispatch("refresh-video-publish-time", [{"url": url, "accountId": "acct"}])
+    assert refreshed["success"] is True
+    assert calls[0][0] == {"type": "inspect-video", "videoUrl": url}
+    assert calls[0][1]["account_id"] == "acct"
+    history = bridge.dispatch("get-processed-videos", [{}])
+    assert history["items"][0]["createTime"] == "2026-11-21T10:30:00+08:00"
+    assert history["items"][0]["publishedText"] == "昨天"
+
+
+def test_manual_video_publish_time_refresh_rejects_bad_urls_and_never_fakes_time(monkeypatch, tmp_db):
+    from app.runtime import browser
+
+    monkeypatch.setattr(bridge, "DB_PATH", tmp_db)
+    calls = []
+    monkeypatch.setattr(browser, "execute", lambda command, **kwargs: calls.append(command) or {
+        "ok": True, "item": {"title": "平台未显示时间"}})
+
+    invalid = bridge.dispatch("refresh-video-publish-time", [{"url": "https://example.com/video/1"}])
+    missing = bridge.dispatch("refresh-video-publish-time", [{
+        "url": "https://www.douyin.com/video/7400000000000000001"}])
+    assert invalid["success"] is False
+    assert calls == [{"type": "inspect-video", "videoUrl": "https://www.douyin.com/video/7400000000000000001"}]
+    assert missing["success"] is False
+    assert "未写入采集时间" in missing["error"]
 
 
 def test_clear_collected_library_requires_type(tmp_db):
@@ -224,8 +377,28 @@ def test_video_main_comments_read(tmp_db):
     assert out["success"] and out["total"] == 1
     item = out["items"][0]
     assert item["content"] == "主评内容A"
-    assert item["videoId"] == "111"
+    assert item["videoKey"] == hashlib.sha256(
+        b"acc1\0https://www.douyin.com/video/111\0").hexdigest()[:20]
+    assert "videoId" not in item
     assert item["accountId"] == "acc1"
+    assert item["time"] == "2026-11-16 11:33"
+    bridge.assert_public_safe(out)
+
+
+def test_video_main_comment_title_falls_back_to_search_result(tmp_db):
+    _seed_main_comments(tmp_db)
+    conn = sqlite3.connect(tmp_db)
+    conn.execute(
+        "INSERT INTO live_action_results(action,status,url,title,created_ms) "
+        "VALUES('search-video','selected','https://www.douyin.com/video/111','搜索结果标题',1794799999000)")
+    conn.commit()
+    conn.close()
+
+    item = bridge.dispatch("get-video-main-comments", [{"page": 1, "pageSize": 10}])["items"][0]
+    assert item["videoTitle"] == "搜索结果标题"
+    filtered = bridge.dispatch(
+        "get-video-main-comments", [{"page": 1, "pageSize": 10, "keyword": "搜索结果标题"}])
+    assert filtered["total"] == 1
 
 
 def test_video_main_comments_keyword_filter(tmp_db):

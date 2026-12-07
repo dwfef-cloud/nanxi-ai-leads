@@ -6,7 +6,9 @@ const {PLAYER_PROBE,focusGeometry}=require('./video-focus');
 function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferences}) {
   const parking = new BrowserWindow({show:false, width:1280, height:900,
     skipTaskbar:true, paintWhenInitiallyHidden:true,
+    title:'抖音执行页', autoHideMenuBar:true,
     webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}});
+  parking.setMenuBarVisibility(false);
   const page = new WebContentsView({webPreferences});
   const clip = new View();
   clip.setBackgroundColor('#000000');
@@ -121,6 +123,20 @@ function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferenc
     getContentBounds:()=>page.getBounds(),
     loadURL:url=>wc.loadURL(url),
     setSkipTaskbar:value=>{if(owner===parking)parking.setSkipTaskbar(value);},
+    showForVerification:()=>{
+      if(destroyed||wc.isDestroyed())return false;
+      try{
+        moveTo(parking,{x:0,y:0,width:1280,height:900});
+        parking.setContentSize(1280,900);
+        parking.setSkipTaskbar(false);
+        parking.setOpacity(1);
+        if(parking.isMinimized())parking.restore();
+        parking.show();
+        parking.focus();
+        wc.focus();
+        return parking.isVisible();
+      }catch(_){return false;}
+    },
     show:()=>{
       if(!owner||owner.isDestroyed())return;
       try{
@@ -163,6 +179,14 @@ function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferenc
       try{
         if(owner===parking){
           if(!parking.__homeBounds)parking.__homeBounds=parking.getBounds();
+          // The parked window can retain its original 1280×900 size while the
+          // clipped execution page is only the last embedded host rectangle.
+          // Match the native window to that page before briefly showing it;
+          // otherwise users see a small Douyin page in the corner of a black shell.
+          const width=Math.max(1,Math.round(hostBounds.width));
+          const height=Math.max(1,Math.round(hostBounds.height));
+          parking.setContentSize(width,height);
+          moveTo(parking,{x:0,y:0,width,height});
           parking.setPosition(0,0);
           parking.setOpacity(1);
         }
@@ -209,11 +233,11 @@ function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferenc
 
 // Dashboard also sends init-automation-view without a URL. That must preserve
 // an existing execution page, even when the command is between busy periods.
-async function initializeLoginPage(surface, state, requestedUrl) {
+async function initializeLoginPage(surface, state, requestedUrl, forceReload = false) {
   if(state?.busy)return false;
   const current=surface.webContents.getURL();
   const target=requestedUrl || (!current || current==='about:blank' ? 'https://www.douyin.com/' : '');
-  if(!target || current.startsWith(String(target).split('?')[0]))return false;
+  if(!target || (!forceReload && current.startsWith(String(target).split('?')[0])))return false;
   await surface.webContents.loadURL(String(target));
   return true;
 }

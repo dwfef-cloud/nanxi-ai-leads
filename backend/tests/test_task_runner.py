@@ -164,6 +164,37 @@ def test_events_carry_rejection_log(env):
         assert client.get("/ipc/events").json()["events"] == []
 
 
+def test_task_lifecycle_event_includes_run_identity(monkeypatch):
+    emitted = []
+    monkeypatch.setattr(event_bus, "publish", lambda channel, payload: emitted.append((channel, payload)))
+    run = task_runner.RunCtx(task_id="run-1", leadgen_id="task-1", account_id="account-1")
+
+    task_runner._emit_task(run, "started", status="running", startedAt=123456)
+
+    assert len(emitted) == 1
+    channel, payload = emitted[0]
+    assert channel == "entity-leadgen-task-event"
+    assert payload["type"] == "started"
+    assert payload["taskId"] == "task-1"
+    assert payload["runTaskId"] == "run-1"
+    assert payload["accountId"] == "account-1"
+    assert payload["status"] == "running"
+    assert payload["startedAt"] == 123456
+    assert isinstance(payload["ts"], int)
+
+
+def test_account_event_includes_emission_timestamp(monkeypatch):
+    emitted = []
+    monkeypatch.setattr(event_bus, "publish", lambda channel, payload: emitted.append((channel, payload)))
+
+    task_runner._emit("countdown", "run-1", "account-1", remainingSeconds=12)
+
+    channel, payload = emitted[0]
+    assert channel == "automation-data"
+    assert payload["ts"] > 0
+    assert payload["payload"]["remainingSeconds"] == 12
+
+
 # --------------------------------------------------------------------------
 # 活跃态与停止通道（大屏/重启清场依赖）
 # --------------------------------------------------------------------------
@@ -179,6 +210,41 @@ def test_active_records_feed_dashboard(env):
     recs = task_runner.active_records()
     assert recs and recs[0]["taskId"] == "t_live"
     assert recs[0]["accountId"] == "acct-live"
+    assert "runId" in recs[0] and "leadgenTaskId" in recs[0]
+
+
+def test_dashboard_logs_are_scoped_to_run_and_account(env, monkeypatch):
+    from app.api import live_dashboard, task_logs
+    from app.runtime import registry
+    from app import comment_likes
+
+    task_logs.append(env, "task-one", "task-one", "a", "旧运行", ts=100)
+    task_logs.append(env, "task-one", "task-one", "a", "账号甲", ts=200)
+    task_logs.append(env, "task-one", "task-one", "b", "账号乙", ts=210)
+    monkeypatch.setattr(registry, "active", lambda: [
+        {"kind": "entity", "taskId": "task-one", "runId": "run-a",
+         "accountId": "a", "startedAt": 150, "stats": {}},
+        {"kind": "entity", "taskId": "task-one", "runId": "run-b",
+         "accountId": "b", "startedAt": 150, "stats": {}},
+    ])
+    monkeypatch.setattr(task_runner, "active_records", lambda: [])
+    monkeypatch.setattr(comment_likes, "service", lambda _: type("Service", (), {"dashboard": lambda self: []})())
+    runs = live_dashboard.snapshot(env)["executions"]
+    assert [[line["message"] for line in run["logs"]] for run in runs] == [["账号甲"], ["账号乙"]]
+
+    task_logs.append(env, "task-one", "task-one", "a", "旧运行同一毫秒",
+                     ts=200, run_id="old-run")
+    task_logs.append(env, "task-one", "task-one", "a", "本次运行",
+                     ts=200, run_id="run-a")
+    runs = live_dashboard.snapshot(env)["executions"]
+    assert [line["message"] for line in runs[0]["logs"]] == ["本次运行"]
+
+    monkeypatch.setattr(registry, "active", lambda: [{
+        "kind": "entity", "taskId": "task-one", "runId": "new-run",
+        "accountId": "a", "startedAt": 150, "stats": {},
+    }])
+    assert live_dashboard.snapshot(env)["executions"][0]["logs"] == []
+
 
 def test_multi_account_task_totals_and_account_names(env):
     from app import leadgen_pools

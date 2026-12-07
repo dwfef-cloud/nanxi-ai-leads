@@ -23,6 +23,7 @@ def db(tmp_path):
             weight REAL, today_sent INTEGER, today_success INTEGER, profile_dir TEXT);
         CREATE TABLE leads (id TEXT PRIMARY KEY, nickname TEXT, account TEXT,
             comment TEXT, status TEXT, source_keyword TEXT, matched_keywords TEXT,
+            source TEXT, platform TEXT, external_id TEXT,
             score INTEGER, intent_level TEXT, tags TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -109,8 +110,36 @@ def test_sync_pool_adds_updates_and_removes(db):
     con.close()
 
 
+def test_sync_pool_preserves_existing_nickname_when_source_is_empty(db):
+    result = account_pool.sync_pool(db, [
+        {"id": "a3", "name": "南溪备注名", "nickname": "", "platform": "douyin", "status": "online"},
+    ])
+    assert result["success"] is True
+    con = sqlite3.connect(db)
+    nickname = con.execute("SELECT nickname FROM accounts WHERE id='a3'").fetchone()[0]
+    con.close()
+    assert nickname == "南溪"
+
+
 def test_sync_pool_refuses_bad_payload(db):
     assert account_pool.sync_pool(db, {"accounts": []})["success"] is False
+
+
+def test_login_status_check_persists_detected_nickname(db, monkeypatch):
+    from app.runtime import browser
+
+    monkeypatch.setattr(bridge, "DB_PATH", db)
+    monkeypatch.setattr(browser, "execute", lambda *args, **kwargs: {
+        "ok": True, "loggedIn": True, "nickname": "检测到的登录昵称",
+    })
+
+    result = bridge._check_account_pool_status([{"accountIds": ["a3"]}])
+
+    assert result["results"][0]["status"] == "online"
+    con = sqlite3.connect(db)
+    nickname = con.execute("SELECT nickname FROM accounts WHERE id='a3'").fetchone()[0]
+    con.close()
+    assert nickname == "检测到的登录昵称"
 
 
 # ── HTTP 接口 ──────────────────────────────────────────────
@@ -123,6 +152,29 @@ def test_http_list_delete(db, monkeypatch):
         assert res["success"] is True and res["removed"] == 1
         left = client.get("/accounts/api/list").json()["items"]
         assert "a2" not in {it["id"] for it in left}
+
+
+def test_bridge_startup_initializes_fresh_database_for_account_pool(tmp_path, monkeypatch):
+    db = tmp_path / "new-install" / "lead_system.db"
+    monkeypatch.setattr(bridge, "DB_PATH", db)
+    monkeypatch.setattr("app.paths.DB_PATH", db)
+
+    with TestClient(bridge_server.app) as client:
+        response = client.post("/ipc/save-account-pool", json={"args": [[
+            {"id": "fresh-account", "name": "新账号", "nickname": "新账号",
+             "platform": "douyin", "status": "offline"}
+        ]]})
+        accounts = client.get("/accounts/api/list").json()
+
+    assert response.json()["data"]["success"] is True
+    assert accounts["success"] is True
+    assert [item["id"] for item in accounts["items"]] == ["fresh-account"]
+    con = sqlite3.connect(db)
+    try:
+        row = con.execute("SELECT id, nickname FROM accounts").fetchone()
+    finally:
+        con.close()
+    assert row == ("fresh-account", "新账号")
 
 
 def test_accounts_page_is_served(db, monkeypatch):

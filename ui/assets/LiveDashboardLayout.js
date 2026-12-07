@@ -1,4 +1,8 @@
 // Every task uses the same complete-page layout as the nurture dashboard.
+export function defaultDashboardPreviewScope() {
+  return "all";
+}
+
 export function dashboardPageZoom(bounds) {
   return bounds ? Math.max(.25, Math.min(1, bounds.width / 1280, bounds.height / 800)) : 1;
 }

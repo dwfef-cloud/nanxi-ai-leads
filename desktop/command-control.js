@@ -31,4 +31,18 @@ function createCommandControl({ check, interrupt, intervalMs = 500 }) {
   };
 }
 
-module.exports = { createCommandControl };
+async function waitForManualVerification({ readState, wait, stopped, onRequired, intervalMs = 1200 }) {
+  let announced = false;
+  while (!stopped()) {
+    const state = await readState();
+    if (state && !state.verify && !state.unavailable) return { ok: true, state, waited: announced };
+    if ((state?.verify || state?.unavailable) && !announced) {
+      announced = true;
+      onRequired(state);
+    }
+    await wait(intervalMs);
+  }
+  return { ok: false, stopped: true };
+}
+
+module.exports = { createCommandControl, waitForManualVerification };

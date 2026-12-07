@@ -27,7 +27,7 @@
   function mount() {
     const button = document.createElement("button"); button.id = "offline-test-entry"; button.type = "button"; button.textContent = "离线测试";
     button.style.cssText = "position:fixed;left:145px;bottom:16px;z-index:2147482000;padding:8px 14px;background:#17253b;border:1px solid #496494;border-radius:999px;color:#d5e1fc;font:12.5px system-ui;cursor:pointer";
-    button.addEventListener("click", open); document.body.append(button);
+    button.addEventListener("click", open); button.hidden = true; button.style.display = "none"; document.body.append(button);
     if (new URLSearchParams(location.search).get("pane") === "offline") open();
   }
   window.__OFFLINE_ENTRY__ = { open, close };

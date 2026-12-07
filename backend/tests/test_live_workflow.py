@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,8 +33,8 @@ def stored_actions(db, proposal_id):
 def env(tmp_path, monkeypatch):
     db = tmp_path / "test.db"
     with sqlite3.connect(db) as con:
-        con.execute("CREATE TABLE accounts (id TEXT PRIMARY KEY,nickname TEXT,platform TEXT)")
-        con.execute("INSERT INTO accounts VALUES ('account','执行账号','douyin')")
+        con.execute("CREATE TABLE accounts (id TEXT PRIMARY KEY,name TEXT,nickname TEXT,platform TEXT,status TEXT)")
+        con.execute("INSERT INTO accounts VALUES ('account','执行账号','执行账号','douyin','active')")
     payload = {"taskId": "run-one", "leadgenTaskId": "task-one", "accountId": "account", "keywords": "工作流搭建",
                "enableVideoComment": True, "videoCommentMode": "custom", "videoCommentContent": "请问如何选择工作流的触发方式？",
                "enableComment": True, "commentReplyMode": "custom", "commentContent": "可以先整理输入输出，再拆分节点。",
@@ -66,6 +67,35 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(ipc_bridge, "DB_PATH", db)
     yield db, payload, calls
     registry.reset_for_tests()
+
+
+def test_account_uses_confirmed_account_name_when_platform_nickname_is_missing(env):
+    db, _, _ = env
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE accounts SET nickname='' WHERE id='account'")
+
+    account = flow._account(db, "account")
+
+    assert account["nickname"] == "执行账号"
+    assert account["status"] == "active"
+
+
+def test_account_rejects_account_not_confirmed_logged_in(env):
+    db, _, _ = env
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE accounts SET status='idle' WHERE id='account'")
+
+    with pytest.raises(ValueError, match="已登录的抖音账号"):
+        flow._account(db, "account")
+
+
+def test_account_rejects_active_row_without_any_identity(env):
+    db, _, _ = env
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE accounts SET name='',nickname='' WHERE id='account'")
+
+    with pytest.raises(ValueError, match="未读取到账号昵称"):
+        flow._account(db, "account")
 
 
 def test_preview_reads_keywords_comments_and_never_writes(env):
@@ -190,6 +220,7 @@ def test_stream_scope_binds_settings_and_signs_runtime_discovered_video(env, tmp
     prepared = prepare_stream_scope(db, payload, output)
     scope = json.loads(output.read_text(encoding="utf8"))
     assert scope["mode"] == "stream" and scope["videoUrls"] == ["*"]
+    assert scope["nickname"] == "执行账号"
     assert scope["actions"] == {"post-comment": 3}
     monkeypatch.setenv("LEADS_LEADGEN_SCOPE", str(output))
     assert live_scope.task_allowed(payload)
@@ -202,6 +233,67 @@ def test_stream_scope_binds_settings_and_signs_runtime_discovered_video(env, tmp
     registered = ipc_bridge._activate_leadgen_scope({"scope": scope, "taskPayload": payload})
     assert registered["success"] is True
     assert Path(registered["scopeFile"]).is_file()
+
+
+def test_stream_scope_authorizes_explicit_profile_first_work_actions(env, tmp_path):
+    db, payload, _ = env
+    payload.update(commentOnProfileFirstWork=True, profileFirstWorkLikePercent=10,
+                   profileFirstWorkCollectPercent=10, enableWarmup=False)
+    output = tmp_path / "profile-first-scope.json"
+
+    prepare_stream_scope(db, payload, output)
+
+    scope = json.loads(output.read_text(encoding="utf8"))
+    assert scope["actions"]["like-video"] == scope["interactionLimit"]
+    assert scope["actions"]["favorite-video"] == scope["interactionLimit"]
+
+    payload["profileFirstWorkCollectPercent"] = 0
+    no_collect_output = tmp_path / "profile-first-no-collect-scope.json"
+    prepare_stream_scope(db, payload, no_collect_output)
+    no_collect_scope = json.loads(no_collect_output.read_text(encoding="utf8"))
+    assert "favorite-video" not in no_collect_scope["actions"]
+
+
+def test_stream_scope_counts_specified_urls_and_waits_only_between_interactions(env, tmp_path, monkeypatch):
+    db, payload, _ = env
+    second_video = "https://www.douyin.com/video/7400000000000000002"
+    payload.update(videoSources=["specific"], specifiedUrls="\n".join([VIDEO, second_video, VIDEO]),
+                   videoMax=5, interactionLimit=1, stayMax=10, intervalMax=86400)
+    output = tmp_path / "stream.json"
+    monkeypatch.setattr(time, "time", lambda: 1800000000)
+
+    prepared = prepare_stream_scope(db, payload, output)
+
+    assert any("目标视频数：2" in line for line in prepared["configSummary"])
+    scope = json.loads(output.read_text(encoding="utf8"))
+    assert scope["expiresAt"] == 1800000000 + 600 + 2 * (10 + 240) + 210
+
+
+def test_oversized_keyword_run_reports_the_per_keyword_limit(env, tmp_path):
+    db, payload, _ = env
+    payload.update(keywords=[f"关键词{i}" for i in range(30)], videoMin=40, videoMax=40,
+                   interactionLimit=13, stayMax=50, intervalMax=30)
+    output = tmp_path / "stream.json"
+
+    with pytest.raises(ValueError, match=r"预计上限 97 小时 42 分钟.*30 个关键词.*1200 条.*每个关键词最多设为 9 条"):
+        prepare_stream_scope(db, payload, output)
+
+    assert not output.exists()
+    assert prepare_stream_scope(db, {**payload, "videoMin": 9, "videoMax": 9}, output)["success"]
+
+
+@pytest.mark.parametrize("interval_max, allowed", [(85140, True), (85141, False)])
+def test_stream_scope_keeps_the_24_hour_cap(env, tmp_path, interval_max, allowed):
+    db, payload, _ = env
+    payload.update(videoMax=1, stayMin=0, stayMax=0, interactionLimit=2, intervalMax=interval_max)
+    output = tmp_path / "stream.json"
+
+    if allowed:
+        assert prepare_stream_scope(db, payload, output)["success"]
+    else:
+        with pytest.raises(ValueError, match="24 小时"):
+            prepare_stream_scope(db, payload, output)
+        assert not output.exists()
 
 
 def test_desktop_activated_scope_is_visible_to_reused_backend(env, tmp_path, monkeypatch):
@@ -396,7 +488,7 @@ def test_no_intent_match_keeps_main_draft_and_explicitly_reports_skipped_interac
 
 
 @pytest.mark.parametrize("stop_after,expected", [(None, 3), ("uncertain", 1), ("stopped", 1), ("sent_fail", 1)])
-def test_reviewed_run_counts_only_confirmed_actions_and_stops(env, tmp_path, monkeypatch, stop_after, expected):
+def test_reviewed_run_counts_only_confirmed_actions_and_handles_failures(env, tmp_path, monkeypatch, stop_after, expected):
     db, payload, _ = env
     result = flow.preview(db, payload)
     prepared = prepare(db, result["proposalId"], result["binding"], tmp_path / "scope.json")
@@ -425,6 +517,10 @@ def test_reviewed_run_counts_only_confirmed_actions_and_stops(env, tmp_path, mon
     elif stop_after == "stopped":
         assert rec["status"] == "stopped"
         assert rec["stats"]["published"] == 1
+    elif stop_after == "sent_fail":
+        assert rec["status"] == "completed"
+        assert rec["stats"]["failed"] == 1
+        assert rec["stats"]["skipped"] == 2
     else:
         assert rec["status"] == "failed" and rec["stats"]["published"] == 0
         assert rec["stats"].get("uncertain", 0) == (1 if stop_after == "uncertain" else 0)
@@ -432,6 +528,61 @@ def test_reviewed_run_counts_only_confirmed_actions_and_stops(env, tmp_path, mon
     ipc_bridge._save_leadgen_task({"id": "task-one", "status": "running", "stats": {},
                                    "runs": [{"automationTaskId": "run-one"}]})
     assert leadgen_pools.load_records(db)["task-one"]["status"] == rec["status"]
+
+
+def test_comment_rejection_cooldown_automatically_resumes_after_five_minutes(monkeypatch):
+    now = [100.0]
+    logs = []
+    paused = {"value": False}
+    ctx = SimpleNamespace(
+        pause=SimpleNamespace(set=lambda: paused.update(value=True)),
+        stop=SimpleNamespace(is_set=lambda: False),
+    )
+    monkeypatch.setattr(flow.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(task_runner, "_log", lambda _ctx, message, *_a: logs.append(message))
+
+    deadline = now[0] + flow.COMMENT_REJECTION_COOLDOWN_SECONDS
+    assert flow._comment_rejection_write_gate(ctx, deadline) == ("cooldown", deadline)
+    assert paused["value"] is False
+
+    now[0] = deadline
+    assert flow._comment_rejection_write_gate(ctx, deadline) == ("allow", None)
+    assert paused["value"] is False
+    assert any("自动恢复" in message for message in logs)
+
+
+def test_reviewed_interval_is_between_interaction_actions_not_video_dwell(env, tmp_path, monkeypatch):
+    db, payload, _ = env
+    payload.update(intervalMin=30, intervalMax=30, stayMin=0, stayMax=0)
+    result = flow.preview(db, payload)
+    prepare(db, result["proposalId"], result["binding"], tmp_path / "scope.json")
+    scope = json.loads((tmp_path / "scope.json").read_text(encoding="utf8"))
+    events = []
+
+    def wait(_ctx, seconds, **_kwargs):
+        events.append(("wait", seconds))
+        return True
+
+    def perform(_db, action, **_kwargs):
+        events.append(("interaction", action))
+        return {"ok": True, "status": "sent_ok"}
+
+    monkeypatch.setattr(flow, "_wait_active", wait)
+    monkeypatch.setattr(live_leadgen, "perform", perform)
+    ctx = task_runner.RunCtx(task_id="run-interval", leadgen_id="task-interval", account_id="account",
+                             payload=payload, db_path=db)
+    ctx.run_id = store.run_begin(db, "leadgen", ctx.task_id, "互动间隔测试", "account")
+
+    flow.run_reviewed(ctx, scope)
+
+    expected = [
+        ("interaction", "post-comment"), ("wait", 30),
+        ("interaction", "reply-comment"), ("wait", 30),
+        ("interaction", "send-dm"),
+    ]
+    filtered = [event for event in events if event[0] == "interaction"
+                or event[0] == "wait" and event[1] > 0]
+    assert filtered == expected
 
 
 def test_reviewed_main_comment_reads_fresh_context_before_sending(env, tmp_path, monkeypatch):
@@ -545,6 +696,66 @@ def test_stream_searches_next_keyword_only_after_current_videos_are_processed(en
     assert all(events.index(e) < search2_index for e in processed)
     assert {e[2] for e in events if e[0] == "send"} == {first, second, third}
     assert ctx.stats["published"] == 3
+
+
+def test_stream_skips_only_video_that_cannot_be_verified(env, monkeypatch):
+    db, payload, _ = env
+    payload.update(taskId="stream-unverified", enableVideoComment=True, enableComment=False, enableDM=False,
+                   enableFollow=False, enableProfileShare=False, enableCommentShare=False,
+                   stayMin=1, stayMax=1, intervalMin=0, intervalMax=0, videoMax=2,
+                   interactionLimit=2, keywords="工作流")
+    config = __import__("app.execution.leadgen_config", fromlist=["normalize"]).normalize(payload, sample=False)
+    scope = {"mode": "stream", "runTaskId": "stream-unverified", "keywords": ["工作流"],
+             "effectiveConfig": config, "actions": {"post-comment": 2}}
+    bad = "https://www.douyin.com/video/7400000000000000005"
+    good = "https://www.douyin.com/video/7400000000000000006"
+    sent, watch_calls = [], []
+    def browser_call(cmd, **_):
+        if cmd["type"] == "search-videos":
+            return {"ok": True, "items": [{"url": bad, "title": "暂时无法打开的视频"},
+                                            {"url": good, "title": "可正常浏览的视频"}]}
+        if cmd["type"] == "open-video":
+            return {"ok": True, "mode": "clicked-card"}
+        if cmd["type"] == "inspect-video":
+            if cmd["videoUrl"] == bad:
+                return {"ok": False, "error": "未能核对目标视频"}
+            return {"ok": True, "item": {"title": "可正常浏览的视频", "publishedAt": "2026-11-26"}}
+        if cmd["type"] == "watch-video":
+            watch_calls.append(cmd["videoUrl"])
+            return {"ok": False, "error": "未能核对目标视频"} if cmd["videoUrl"] == bad else {"ok": True}
+        if cmd["type"] == "read-comments":
+            return {"ok": True, "comments": [{"commentId": "1", "text": "讨论内容"}]}
+        if cmd["type"] == "next-video":
+            return {"ok": True, "videoUrl": good, "title": "可正常浏览的视频"}
+        pytest.fail(f"unexpected browser command: {cmd['type']}")
+    def plan(_db, per_video, _account, **_):
+        url = per_video["specifiedUrls"]
+        return {"actions": [{"type": "post-comment", "videoUrl": url,
+                             "keyword": per_video["_sourceKeyword"], "title": "标题",
+                             "text": "围绕视频讨论的评论"}], "planStats": {}}
+    monkeypatch.setattr(browser, "execute", browser_call)
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda items, count: items[:count])
+    monkeypatch.setattr("app.execution.leadgen_plan.build", plan)
+    monkeypatch.setattr(live_leadgen, "perform", lambda _db, _kind, **kw:
+        sent.append(kw["video_url"]) or {"ok": True, "status": "sent_ok"})
+    monkeypatch.setattr(task_runner, "_finish", lambda *a, **k: None)
+    monkeypatch.setattr(task_runner, "_emit_task", lambda *a, **k: None)
+    monkeypatch.setattr(task_runner, "_emit", lambda *a, **k: None)
+    logs = []
+    monkeypatch.setattr(task_runner, "_log", lambda *a, **k: logs.append(a[1] if len(a) > 1 else ""))
+    monkeypatch.setattr(task_runner, "_action", lambda *a, **k: None)
+    monkeypatch.setattr(task_runner.event_bus, "publish", lambda *a, **k: None)
+    ctx = task_runner.RunCtx(task_id="stream-unverified", leadgen_id="task-stream", account_id="account",
+                             payload=payload, db_path=db)
+
+    leadgen_stream.run(ctx, scope)
+
+    assert bad not in watch_calls and good in watch_calls
+    assert sent == [good], (ctx.stats, logs)
+    assert ctx.stats["failed"] == 0
+    assert ctx.stats["skipped"] == 1
+    assert ctx.stats["streamInteractionSucceeded"] == 1
+    assert ctx.stats["streamInteractionSkipped"] == 0
 
 
 def test_stream_main_comment_prompt_uses_untrusted_discussion_context(monkeypatch):

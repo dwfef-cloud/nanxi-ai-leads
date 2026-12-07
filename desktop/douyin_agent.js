@@ -26,9 +26,12 @@ const { createWorkerSurface } = require("./worker-surface");
 const { resolvePartition } = require("./session-partition");
 const { classifyDiggReceipts } = require("./write-commands");
 const { rejectLiveAction } = require("./action-executor");
+const { parseCompactPublishDate, verificationVisible, FIND_LIVE_FEED_JS, CLICK_FEED_NEXT_JS } = require("./leadgen-read");
 
 const BASE = "http://127.0.0.1:8899";
 const POLL_MS = 1200;
+const VISIBLE_VERIFICATION_JS = `Array.from(document.querySelectorAll('#captcha_container,[data-e2e="verify-dialog"]'))
+  .some(el => (${verificationVisible.toString()})(el))`;
 
 // 实例标识：后端按它分开统计取指令次数。多开时能立刻看出
 // 「指令被另一个实例拿走了」，而不是对着持续增长的轮询数误判成正常。
@@ -47,9 +50,8 @@ let polling = false;
 // 为什么用集合而不是单个变量：多账号可以并行跑，A 跑完把共享变量清空会让
 // B 的循环误判成「已被停止」。stop() 时整体 clear() 即可中断所有账号。
 const liveViews = new Set();
-// 本次壳生命周期内已经点过赞的视频地址：同一个视频再点一次就是「取消赞」，
-// 跨轮次也要挡住（分页/推荐会重复推到同一条）。
-const warmupLiked = new Set();
+// 按账号、视频和动作记录已发出的点击，已确认与待确认均不重复提交。
+const warmupAttempted = new Set();
 
 /* --------------------------------------------------------------- 诊断日志 */
 /**
@@ -631,7 +633,7 @@ const SEARCH_ITEMS_JS = `(async () => {
   let prevLinks = -1;
   let stable = 0;
   while (waited < 12000) {
-    if (/验证|captcha|安全验证/i.test(document.title || '')) break;
+    if (/^(?:(?:抖音|douyin)\s*[-_|:：]?\s*)?(?:安全验证|滑动验证|行为验证|验证码|captcha|security verification)(?:\s*[-_|:：]\s*(?:抖音|douyin))?$/i.test(String(document.title || '').trim())) break;
     const links = linkCount();
     stable = (links === prevLinks && links > 0) ? stable + 1 : 0;
     prevLinks = links;
@@ -681,6 +683,16 @@ const SEARCH_ITEMS_JS = `(async () => {
         '[data-e2e="video-desc"], [data-e2e="search-card-desc"], p');
       let title = clean((descEl && descEl.innerText) || '');
       if (!title) title = cardText.length && cardText.length <= 240 ? cardText : clean(a.innerText || '');
+      const timeNode = card.querySelector('time[datetime]');
+      const publishedAt = timeNode && timeNode.getAttribute('datetime') || '';
+      const publishNode = card.querySelector(
+        '[data-e2e="video-publish-time"], [data-e2e="video-info"], [data-e2e="search-card-info"]');
+      const infoText = clean((publishNode && publishNode.innerText) || '');
+      const publishedMatch = infoText.match(/(\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日|\d+\s*(?:分钟|小时|天|周|个月|年)前|刚刚)/)
+        || infoText.match(/(\d{4}-\d{1,2}-\d{1,2})/)
+        || infoText.match(/(\d{1,2}-\d{1,2})/);
+      const compactPublish = (${parseCompactPublishDate.toString()})(cardText);
+      const publishedText = compactPublish || (publishedMatch ? publishedMatch[0] : '');
       // 计数兜底：搜索卡常常只有图标 + 数字，文本里没有「点赞」二字。
       // 先看 data-e2e，再看 aria-label（抖音给互动按钮加了「点赞 1.2万」），
       // 最后才用旧的文本正则。三条都落空就留空 —— 后端会去详情页补，
@@ -704,12 +716,18 @@ const SEARCH_ITEMS_JS = `(async () => {
       const adBadge = card.querySelector('[data-e2e*="ad"], [aria-label*="广告"], [class*="ad-badge"]');
       const adContext = (cardText + ' ' + String((adBadge &&
         (adBadge.innerText || adBadge.getAttribute('aria-label'))) || '')).replace(/\\s+/g, ' ');
+      const disclosedAd = /(?:^|[\\s·])(?:广告|赞助|商业推广|品牌合作|推广内容)(?:$|[\\s·])/i.test(adContext);
+      const promoCard = /查看详情|立即咨询|预约咨询|马上预约/.test(adContext) &&
+        /已有.{0,18}(?:用户|客户|人).{0,12}(?:咨询|预约)|(?:卖房|买房|租房|优惠|折扣|下单|购买|招商|加盟|留资)/.test(adContext);
       out.push({
         videoId: m[1],
         url: 'https://www.douyin.com/video/' + m[1],
         author,
         title: title.slice(0, 80),
-        isAd: /(^|[\\s·])广告($|[\\s·])/.test(adContext),
+        description: title.slice(0, 500),
+        publishedAt,
+        publishedText,
+        isAd: disclosedAd || promoCard,
       likeText: likeCount || (likeM ? likeM[1] : ''),
       likeCount: likeCount || '',
       commentCount: statOf(['comment-count', 'video-comment-count']),
@@ -771,7 +789,8 @@ const SEARCH_ITEMS_JS = `(async () => {
     loginWall = /登录后即可搜索|扫码登录\\s*如何扫码|验证码登录\\s*密码登录/.test(bodyText.replace(/\\n+/g, ''));
   }
   const emptyHint = /暂无搜索结果|没找到|无结果/.test(bodyText);
-  const verifyHint = /验证|captcha|安全验证/i.test(document.title || '');
+  const verifyHint = /^(?:(?:抖音|douyin)\s*[-_|:：]?\s*)?(?:安全验证|滑动验证|行为验证|验证码|captcha|security verification)(?:\s*[-_|:：]\s*(?:抖音|douyin))?$/i
+    .test(String(document.title || '').trim());
   return {
     items: out, loginWall, emptyHint, url: location.href,
     // 诊断：解析到 0 条时靠这几项区分「还在加载 / 被拦 / 真空结果」
@@ -904,6 +923,8 @@ const FEED_LIST_JS = `(async () => {
       return match ? match[1] : '';
     };
     const activeInfo = () => {
+      const live = ${FIND_LIVE_FEED_JS};
+      if (live) return { root: live, id: '', live: true };
       const marked = document.querySelector('[data-e2e="feed-active-video"]');
       if (marked) {
         let root = marked, id = '';
@@ -962,16 +983,37 @@ const FEED_LIST_JS = `(async () => {
                        visiblePlayers: Array.from(document.querySelectorAll('video')).filter(visible).length,
                        loginWall: /扫码登录|登录后查看|请先登录/.test((document.body.innerText || '').slice(0, 3000)) } };
     }
-    if (document.querySelector('#captcha_container,[data-e2e="verify-dialog"]')) {
+    if (Array.from(document.querySelectorAll('#captcha_container,[data-e2e="verify-dialog"]')).some(el => {
+      const r=el.getBoundingClientRect(),s=getComputedStyle(el);
+      return r.width>20&&r.height>20&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight&&
+        s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>.05;
+    })) {
       return { items: [], verifyHint: true, error: '被安全验证页拦住' };
     }
     const items = [], seen = {};
     let stuck = 0;
-    for (let round = 0; round < limit * 4 && items.length < limit; round++) {
+    for (let round = 0; round < limit * 4 + 4 && items.length < limit; round++) {
       if (over()) break;
+      if (Array.from(document.querySelectorAll('#captcha_container,[data-e2e="verify-dialog"]')).some(el => {
+        const r=el.getBoundingClientRect(),s=getComputedStyle(el);
+        return r.width>20&&r.height>20&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight&&
+          s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>.05;
+      })) {
+        return { items: [], verifyHint: true, error: '被安全验证页拦住' };
+      }
       const current = activeInfo();
       const box = current && current.root;
       if (!box) break;
+      if (current.live) {
+        if (!${CLICK_FEED_NEXT_JS}) break;
+        // 直播卡片切换后，编号可能晚于箭头动画挂载；等待确认新视频再继续读取。
+        for (let wait = 0; wait < 15 && !over(); wait++) {
+          await sleep(300);
+          const next = activeInfo();
+          if (next && !next.live && /^\\d{6,}$/.test(String(next.id || idOf(next.root) || ''))) break;
+        }
+        continue;
+      }
       const vid = String(current.id || idOf(box) || '');
       if (!/^\\d{6,}$/.test(vid)) {
         const diag = { activeMarker: !!document.querySelector('[data-e2e="feed-active-video"]'),
@@ -1003,21 +1045,29 @@ const FEED_LIST_JS = `(async () => {
           if (m) author = m[1];
         }
         author = String(author || '').replace(/^@+/, '').trim();
-        const when = String(box.innerText || '').match(/(\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d+\\s*(?:分钟|小时|天|周|个月|年)前|刚刚)/)
-          || String(box.innerText || '').match(/(\\d{4}-\\d{1,2}-\\d{1,2})/)
-          || String(box.innerText || '').match(/(\\d{1,2}-\\d{1,2})/);
+        const infoText = String((info && info.innerText) || '');
+        const timeNode = (info && info.querySelector?.('time[datetime]')) || box.querySelector('time[datetime]');
+        const publishedAt = timeNode && timeNode.getAttribute('datetime') || '';
+        const when = infoText.match(/(\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d+\\s*(?:分钟|小时|天|周|个月|年)前|刚刚)/)
+          || infoText.match(/(\\d{4}-\\d{1,2}-\\d{1,2})/)
+          || infoText.match(/(\\d{1,2}-\\d{1,2})/);
         const adMarker = box.querySelector('[data-e2e*="ad"], [aria-label*="广告"], [class*="ad-badge"]');
         const adContext = (String((info && info.innerText) || '') + ' ' +
           String((adMarker && (adMarker.innerText || adMarker.getAttribute('aria-label'))) || '') + ' ' +
           String(box.innerText || '')).replace(/\\s+/g, ' ');
+        const disclosedAd = /(?:^|[\\s·])(?:广告|赞助|商业推广|品牌合作|推广内容)(?:$|[\\s·])/i.test(adContext);
+        const promoCard = /查看详情|立即咨询|预约咨询|马上预约/.test(adContext) &&
+          /已有.{0,18}(?:用户|客户|人).{0,12}(?:咨询|预约)|(?:卖房|买房|租房|优惠|折扣|下单|购买|招商|加盟|留资)/.test(adContext);
         items.push({
           videoId: vid,
           url: 'https://www.douyin.com/video/' + vid,
           title: title.slice(0, 200),
+          description: title.slice(0, 500),
           author,
           authorUrl: href.indexOf('//') === 0 ? 'https:' + href : href,
+          publishedAt,
           publishedText: when ? when[0] : '',
-          isAd: /(^|[\\s·])广告($|[\\s·])/.test(adContext),
+          isAd: disclosedAd || promoCard,
         });
         stuck = 0;
       } else {
@@ -1122,6 +1172,11 @@ const WARMUP_JS = `(async () => {
   // 页面「养号」设置的是点赞概率（%）。没给概率时退回旧的「每轮上限」语义：
   // likeMax=0 表示不点赞；给了概率则每屏掷一次骰，上限默认等于屏数。
   const likeProb = Math.max(0, Math.min(__LIKE_PROB__, 100));
+  const collectProb = __COLLECT_PROB__;
+  const shareProb = __SHARE_PROB__;
+  const keywords = __TITLE_KEYWORDS__;
+  const persona = __HAS_PERSONA__;
+  const filtered = keywords.length > 0 || persona;
   const likeCap = likeProb > 0 ? (likeMax > 0 ? likeMax : scrolls) : likeMax;
 
   // 抖音首页会先渲染导航、再异步挂视频流；精选页甚至没有视频卡片。
@@ -1140,33 +1195,197 @@ const WARMUP_JS = `(async () => {
 
   const acts = [];
   const watchedIds = new Set();
+  let filteredOut = 0;
+  let judgeUnavailable = 0;
   let liked = 0;
   let needDetail = 0; // 骰子中了要点赞，但信息流上没有控件 → 交给详情页
   let unconfirmed = 0; // 连续多少屏没确认视频在播（单屏跳过，连续 3 屏才判失败）
+  let liveSkips = 0;
+  const activeId = () => document.querySelector('[data-e2e="feed-active-video"]')?.getAttribute('data-e2e-vid') || '';
+  const liveCard = () => !!(${FIND_LIVE_FEED_JS});
+  let lastVideoId = '';
+  const blocker = () => {
+    if (${VISIBLE_VERIFICATION_JS}) return '推荐流需要人工验证，养号已停止';
+    if (document.querySelector('#login-pannel,[data-e2e="login-guide"],.login-mask')) return '推荐流需要重新登录，养号已停止';
+    return '';
+  };
+  const waitForVideo = async () => {
+    const latestStart = deadlineMs ? deadlineMs - (filtered ? 600 : dwell + 600) : Infinity;
+    const until = Math.min(Date.now() + 4500, latestStart);
+    while (true) {
+      checkStopped();
+      if (Date.now() > latestStart) return {deadline:true};
+      const blocked = blocker();
+      if (blocked) return {error:blocked, blocked:true};
+      if (liveCard()) return {live:true};
+      const active = document.querySelector('[data-e2e="feed-active-video"]');
+      const videoId = active?.getAttribute('data-e2e-vid') || '';
+      const player = active?.querySelector('video');
+      if (videoId && player) return {active, videoId, player};
+      if (Date.now() >= until) {
+        if (until === latestStart) return {deadline:true};
+        return {active, videoId};
+      }
+      await sleep(Math.min(200, until - Date.now()));
+    }
+  };
+  const waitForSwitch = async (videoId, startedLive, limit) => {
+    const until = Math.min(limit, deadlineMs || Infinity);
+    while (true) {
+      checkStopped();
+      if (deadlineMs && Date.now() >= deadlineMs) return {deadline:true};
+      const blocked = blocker();
+      if (blocked) return {error:blocked, blocked:true};
+      const id = activeId();
+      const live = liveCard();
+      if ((!live && id && id !== videoId && (!startedLive || !watchedIds.has(id))) ||
+          (!startedLive && live)) return {moved:true};
+      if (Date.now() >= until) return null;
+      await sleep(Math.min(200, until - Date.now()));
+    }
+  };
+  const advanceFeed = async (videoId, {startedLive = false, incomplete = false} = {}) => {
+    checkStopped();
+    if (deadlineMs && Date.now() >= deadlineMs) return {deadline:true};
+    const blocked = blocker();
+    if (blocked) return {error:blocked, blocked:true};
+    if (!startedLive && liveCard()) return {moved:true};
+    const arrow = document.querySelector('[data-e2e="video-switch-next-arrow"]');
+    if (!startedLive && arrow) {
+      try { arrow.click(); } catch (_) { /* 用滚动恢复 */ }
+      const result = await waitForSwitch(videoId, startedLive, Date.now() + 4500);
+      if (result) return result;
+    }
+    const strategies = startedLive
+      ? ['exit-live', 'next-arrow', 'next-arrow', 'down', 'wheel', 'page-down']
+      : ['wheel'];
+    for (let attempt = 0; attempt < strategies.length; attempt++) {
+      checkStopped();
+      if (deadlineMs && Date.now() >= deadlineMs) return {deadline:true};
+      const until = Math.min(Date.now() + 2600, deadlineMs || Infinity);
+      window.__warmupSwitchRequest = { videoId, startedLive, incomplete,
+        strategy:strategies[attempt], attempt:attempt + 1, until };
+      try {
+        const result = await waitForSwitch(videoId, startedLive, until);
+        if (result) return result;
+      } finally {
+        window.__warmupSwitchRequest = null;
+      }
+    }
+    return {error:startedLive
+      ? '按退出直播、下一条、方向键和滚轮恢复后仍未确认新视频，养号已停止'
+      : '切换后未检测到新视频，滚动恢复后仍未确认切换，养号已停止'};
+  };
   for (let i = 1; i <= scrolls; i++) {
     checkStopped();
-    if (deadlineMs && Date.now() + dwell + 600 > deadlineMs) break;
-    const active = document.querySelector('[data-e2e="feed-active-video"]');
-    const next = document.querySelector('[data-e2e="video-switch-next-arrow"]');
+    if (deadlineMs && Date.now() + (filtered ? 600 : dwell + 600) > deadlineMs) break;
+    const entry = await waitForVideo();
+    if (entry.deadline) break;
+    if (entry.error) return {actions:acts,liked:0,...entry};
+    if (entry.live) {
+      if (++liveSkips > 3) return {actions:acts,liked:0,error:'连续遇到直播内容且无法恢复视频流，养号已停止'};
+      const result = await advanceFeed(lastVideoId, {startedLive:true});
+      if (result.deadline) break;
+      if (result.error) return {actions:acts,liked:0,...result};
+      i--;
+      continue;
+    }
+    const {active, videoId, player} = entry;
     if (!active) {
-      if (document.querySelector('[data-e2e="feed-live"]') && next) {
-        next.click(); await sleep(800); continue;
-      }
       return {actions:acts,liked:0,error:'未进入可验证的视频推荐流，不把网格页滚动计入浏览'};
     }
-    const videoId = active.getAttribute('data-e2e-vid');
-    const player = active.querySelector('video');
-    if (!videoId || !player || !next) return {actions:acts,liked:0,error:'推荐流视频或切换控件未核实'};
+    liveSkips = 0;
+    if (!videoId || !player) {
+      if (++unconfirmed >= 3) {
+        return {actions:acts,liked:0,error:'连续 3 屏无法核实视频编号或播放器，养号已停止'};
+      }
+      const result = await advanceFeed(videoId, {incomplete:true});
+      if (result.deadline) break;
+      if (result.error) return {actions:acts,liked:0,...result};
+      i--;
+      continue;
+    }
+    lastVideoId = videoId;
+    const readyVideo = () => activeId() === videoId && !liveCard() &&
+      document.querySelector('[data-e2e="feed-active-video"]')?.querySelector('video') === player;
+    const readTitle = () => String(active.querySelector(
+      '[data-e2e="video-desc"], [data-e2e="detail-video-desc"], [data-e2e="video-title"]')?.innerText || '').trim();
+    let title = readTitle();
+    if (filtered) {
+      const titleUntil = Math.min(Date.now() + 1200, deadlineMs || Infinity);
+      while (!title && readyVideo() && !blocker() && Date.now() < titleUntil) {
+        await sleep(Math.min(100, titleUntil - Date.now()));
+        title = readTitle();
+      }
+      const normalized = title.normalize('NFKC').toLowerCase();
+      let matched = keywords.some(word => {
+        // 英文缩写要按词匹配，避免「AI」命中「train」里的两个字母。
+        for (let at = normalized.indexOf(word); at >= 0; at = normalized.indexOf(word, at + 1)) {
+          const adjacent = (left, right) => /[a-z0-9]/.test(left || '') && /[a-z0-9]/.test(right || '');
+          if (!adjacent(normalized[at - 1], word[0]) &&
+              !adjacent(word[word.length - 1], normalized[at + word.length])) return true;
+        }
+        return false;
+      });
+      if (!matched && persona && title) {
+        const until = Math.min(Date.now() + 5800, deadlineMs || Infinity);
+        const judge = {videoId, title:title.slice(0, 500), until};
+        window.__warmupJudgeRequest = judge;
+        try {
+          while (!judge.done && readyVideo() && !blocker() && Date.now() < until) {
+            await sleep(Math.min(100, until - Date.now()));
+          }
+          matched = judge.matched === true;
+          if (typeof judge.matched !== 'boolean') judgeUnavailable++;
+        } finally {
+          window.__warmupJudgeRequest = null;
+        }
+      }
+      if (!matched || !readyVideo() || watchedIds.has(videoId)) {
+        if (!matched) filteredOut++;
+        const result = await advanceFeed(videoId, {incomplete:true});
+        if (result.deadline) break;
+        if (result.error) return {actions:acts,liked:0,filteredOut,judgeUnavailable,...result};
+        continue;
+      }
+    }
     window.__warmupProgress = { phase: 'watching', videoId, startedAt: Date.now() };
     if (!window.__warmupFirstVideoAt) window.__warmupFirstVideoAt = Date.now();
-    if (player.paused) { try { await player.play(); } catch (_) {} }
+    const began = Date.now();
+    if (filtered && player.currentTime > 0.25) {
+      try { player.currentTime = 0; } catch (_) {}
+    }
+    if (player.paused) { try { player.play()?.catch(() => {}); } catch (_) {} }
     const playbackStart = player.currentTime;
-    await sleep(dwell);
-    const nowActive = document.querySelector('[data-e2e="feed-active-video"]');
-    const sameVideo = nowActive && nowActive.getAttribute('data-e2e-vid') === videoId;
-    const played = player.readyState >= 2 && !player.paused &&
+    let watchComplete = false;
+    if (filtered && playbackStart <= 0.25) {
+      let previous = playbackStart;
+      let forward = false;
+      let progressedAt = Date.now();
+      while (readyVideo() && Date.now() - progressedAt < 8000 &&
+             (!deadlineMs || Date.now() < deadlineMs)) {
+        if (blocker()) break;
+        const position = player.currentTime;
+        const duration = player.duration;
+        const nearEnd = Number.isFinite(duration) && duration > 0 &&
+          previous >= duration - Math.min(0.8, duration / 3);
+        if (player.readyState >= 2 && forward &&
+            (player.ended || (nearEnd && position < previous))) {
+          watchComplete = true;
+          break;
+        }
+        if (position > previous) { forward = true; progressedAt = Date.now(); }
+        previous = position;
+        await sleep(Math.min(100, deadlineMs ? Math.max(0, deadlineMs - Date.now()) : 100));
+      }
+    } else if (!filtered) {
+      await sleep(dwell);
+    }
+    if (deadlineMs && Date.now() >= deadlineMs && filtered && !watchComplete) break;
+    const sameVideo = readyVideo();
+    const played = filtered ? watchComplete : player.readyState >= 2 && !player.paused &&
       (player.currentTime > playbackStart + 0.1 || player.currentTime < playbackStart);
-    if (!sameVideo || !played || watchedIds.has(videoId)) {
+    if (!sameVideo || liveCard() || !played || watchedIds.has(videoId)) {
       // 一屏没确认播放就整轮失败太重：后台窗口偶发自动播放被拒、视频刚好播完，
       // 都会让 2 分钟的养号在第 4 屏就中断（真机连续两次撞上）。
       // 这里跳过这一屏、多等一拍再切下一条；连续 3 屏都确认不了才判本轮失败。
@@ -1175,56 +1394,44 @@ const WARMUP_JS = `(async () => {
       if (unconfirmed >= 3) {
         return {actions:acts,liked:0,error:'连续 3 屏都没确认视频在播放，停止本轮'};
       }
-      try { next.click(); } catch (e) { /* 忽略 */ }
-      await sleep(900);
+      const result = await advanceFeed(videoId);
+      if (result.deadline) break;
+      if (result.error) return {actions:acts,liked:0,...result};
       continue;
     }
+    unconfirmed = 0;
     watchedIds.add(videoId);
-    let likeNote = '';
-    if (likeProb > 0) {
-      // 先掷骰子再判断有没有控件：以前先判 likeBtn，控件一缺就整轮 6 屏全是
-      // 「无点赞按钮」，概率到底有没有生效根本看不出来（用户对着日志对数对不上）。
-      if (liked + needDetail >= likeCap) {
-        likeNote = 'cap-reached';
-      } else if (Math.random() * 100 >= likeProb) {
-        likeNote = 'skip-by-probability';
-      } else {
-        // 信息流的脚本 click 不可信，也不能据其 DOM 变化计成功。
-        // 真正的点赞只在详情页用 sendInputEvent，并核对回执或已赞状态。
-        likeNote = 'need-detail';
-        needDetail += 1;
+    const like = needDetail < likeCap && (likeProb === 0 || Math.random() * 100 < likeProb);
+    if (like) needDetail++;
+    const likeNote = like ? 'unconfirmed' : likeCap === 0 ? 'not-attempted' :
+      needDetail >= likeCap ? 'cap-reached' : 'skip-by-probability';
+    const action = { round: i, videoId, dwellMs: Date.now() - began, like: likeNote,
+      watchComplete, caption: title.slice(0, 50) };
+    acts.push(action);
+    const collect = collectProb > 0 && Math.random() * 100 < collectProb;
+    const copy = shareProb > 0 && Math.random() * 100 < shareProb;
+    if ((like || collect || copy) && !blocker()) {
+      const until = Math.min(Date.now() + 6500, deadlineMs || Infinity);
+      const request = {videoId, like, collect, copy, until};
+      window.__warmupActionRequest = request;
+      try {
+        while (!request.result && Date.now() < until) await sleep(Math.min(100, until - Date.now()));
+        if (like && request.result?.like) {
+          action.like = request.result.like;
+          if (action.like === 'liked') liked++;
+        }
+        if (collect) action.collection = request.result?.collection || 'unconfirmed';
+        if (copy) action.linkCopy = request.result?.linkCopy || 'unconfirmed';
+      } finally {
+        window.__warmupActionRequest = null;
       }
-    } else if (liked + needDetail < likeCap) {
-      // 兼容旧配置：仍要进入详情页验证，不能 click 后直接加计数。
-      likeNote = 'need-detail';
-      needDetail += 1;
     }
-    const title = (active.querySelector('[data-e2e="video-desc"]') || {}).innerText || '';
-    acts.push({ round: i, videoId, dwellMs: dwell, like: likeNote, caption: String(title).slice(0, 50) });
     if (deadlineMs && Date.now() + 600 > deadlineMs) break;
-    checkStopped();
-    next.click();
-    let changed = false;
-    for (let wait = 0; wait < 12; wait++) {
-      await sleep(200);
-      const current = document.querySelector('[data-e2e="feed-active-video"]');
-      if ((current && current.getAttribute('data-e2e-vid') !== videoId) ||
-          document.querySelector('[data-e2e="feed-live"]')) { changed = true; break; }
-      if (deadlineMs && Date.now() >= deadlineMs) break;
-    }
-    if (!changed) return {actions:acts,liked:0,error:'切换后未检测到新视频，停止浏览'};
+    const result = await advanceFeed(videoId);
+    if (result.deadline) break;
+    if (result.error) return {actions:acts,liked:0,...result};
   }
   const loginWall = !!document.querySelector('#login-pannel, [data-e2e="login-guide"], .login-mask');
-  // 这轮有没有「该点赞但信息流上摸不到控件」的屏：交给详情页去点。
-  // 精选页/推荐流用的都是混淆类名，唯一稳定能点的位置是视频详情页。
-  const videoLinks = Array.from(new Set(
-    Array.from(document.querySelectorAll('a[href*="/video/"]'))
-      .map(e => String(e.href || ''))
-      // 注意：这里是模板字符串，正则里的反斜杠会被吃掉一层（\\d 才等于 \d），
-      // 所以这里用 indexOf 判断，别再写 /\/video\/\d{6,}/ —— 那会变成语法错误，
-      // Electron 只回一句 "Script failed to execute"，白查半小时。
-      .filter(u => u.indexOf('/video/') >= 0)
-  )).slice(0, 8);
   // 点赞按钮找不到时，把页面上真实存在的 data-e2e 带回去：
   // 否则后端只能写"没找到按钮"，没法判断是选择器过期还是页面类型不对。
   let probe = null;
@@ -1269,200 +1476,13 @@ const WARMUP_JS = `(async () => {
       })(),
     };
   }
-  return { actions: acts, liked, needDetail, videoLinks, loginWall, probe,
+  return { actions: acts, liked, filteredOut, judgeUnavailable, loginWall, probe,
            url: location.href };
   } catch (e) {
     return { actions: [], liked: 0, error: String((e && e.message) || e).slice(0, 300),
              stopped: !!e.stopped,
              stack: String((e && e.stack) || "").slice(0, 400), url: location.href };
   }
-})()`;
-
-/**
- * 点赞探测（养号用）：只读，返回按钮位置 + 当前签名，真正的点击由 Node 侧发。
- *
- * 为什么点击不能写在页面脚本里：抖音的点赞处理器会忽略脚本合成的 click
- * （isTrusted=false），点了 class/计数都不变 —— 日志里就是 click-no-effect，
- * 用户以为「点赞没生效」。真机验证过：只有 webContents.sendInputEvent 这种
- * 走 Chromium 输入管道的鼠标事件才算真实点击。
- *
- * 选择器：video-player-digg 是详情页真正的点赞按钮（真机取到的 data-e2e），
- * 比 class*="likeIcon" 稳得多。
- */
-const LIKE_PROBE_JS = `(() => {
-  const SEL = '[data-e2e="video-player-digg"], [data-e2e="video-like-icon"], ' +
-              '[data-e2e="like-icon"], [class*="likeIcon"], [aria-label="点赞"], [title="点赞"]';
-  const vw = window.innerWidth, vh = window.innerHeight;
-  // 挑按钮的判据不是「在不在 innerWidth 内」，而是**点得到吗**。
-  // 详情浮层打开后，页面底层与横向预加载的卡片里也挂着点赞控件，querySelector
-  // 取到的第一个可能是屏幕外那个（真机实测 rect 是 2011,672，而窗口只有 1280；
-  // 隐藏窗口的 innerWidth 在 Electron 里并不可靠，所以用命中测试兜底）。
-  // 对屏幕外坐标 elementFromPoint 返回 null —— 这类候选一律排除。
-  const cands = Array.from(document.querySelectorAll(SEL)).map((el) => {
-    const r = el.getBoundingClientRect();
-    const cx = Math.round(r.left + r.width / 2);
-    const cy = Math.round(r.top + r.height / 2);
-    let hit = null;
-    try { hit = document.elementFromPoint(cx, cy); } catch (e) { hit = null; }
-    const reachable = !!hit && (hit === el || el.contains(hit) || hit.contains(el));
-    return { el, r, cx, cy, hit, reachable,
-             sized: r.width >= 4 && r.height >= 4 };
-  });
-  // 优先「点得到且尺寸正常」的；其次「在视口内」的。
-  // 不能退到视口外的候选：推荐流是纵向堆叠的，屏幕外的按钮 rect y 会到 1300+，
-  // 点过去等于点在窗口外——日志显示「点了」但平台什么都没发生（真机踩过）。
-  const inView = (c) => c.cy >= 0 && c.cy <= vh && c.cx >= 0 && c.cx <= vw;
-  const pick = cands.find((c) => c.sized && c.reachable)
-            || cands.find((c) => c.sized && inView(c));
-  if (!pick) {
-    const e2e = Array.from(new Set(Array.from(document.querySelectorAll('[data-e2e]'))
-      .map(e => String(e.getAttribute('data-e2e') || '')).filter(Boolean))).slice(0, 20);
-    return { found: false, url: location.href, e2e,
-             count: cands.length,
-             rects: cands.map((c) => [Math.round(c.r.left), Math.round(c.r.top),
-                                      Math.round(c.r.width), Math.round(c.r.height)]).slice(0, 4),
-             viewport: [vw, vh] };
-  }
-  const btn = pick.el;
-  const r = pick.r;
-  const x = pick.cx, y = pick.cy;
-  const hit = pick.hit;
-  const inside = pick.reachable;
-  let p = btn;
-  for (let k = 0; k < 3 && p.parentElement; k++) p = p.parentElement;
-  // 点前识别是否已赞，避免把第二次点击（取消赞）误记为成功。
-  // 注入脚本不用正则字面量，避免模板字符串求值时发生转义问题。
-  const ownClass = String(btn.className || '').toLowerCase().split(' ');
-  const parentClass = String((btn.parentElement || {}).className || '').toLowerCase().split(' ');
-  const state = String(btn.getAttribute('data-state') || '').toLowerCase();
-  const pressed = String(btn.getAttribute('aria-pressed') || '').toLowerCase();
-  const svg = btn.querySelector('svg, path');
-  let fill = '';
-  try {
-    fill = String((svg && (svg.getAttribute('fill') || getComputedStyle(svg).fill)) || '').toLowerCase();
-  } catch (e) { /* 忽略 */ }
-  const activeClass = ownClass.concat(parentClass).some((v) =>
-    v === 'active' || v === 'liked' || v === 'selected' || v.indexOf('is-liked') >= 0);
-  const activeFill = fill.indexOf('#fe2c55') >= 0 || fill.indexOf('254, 44, 85') >= 0;
-  const already = pressed === 'true' || state === 'active' || state === 'liked'
-               || state === 'selected' || activeClass || activeFill;
-  return {
-    found: true,
-    x, y,
-    sig: String(btn.className || '') + '|' + String(p.className || '') + '|' + String(p.innerText || ''),
-    already,
-    state: { pressed, state, fill: fill.slice(0, 40), activeClass },
-    hitOk: inside,
-    hitCls: hit ? String(hit.tagName + '.' + String(hit.className || '').slice(0, 60)) : '',
-    html: String(btn.outerHTML || '').slice(0, 160),
-    rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
-    count: cands.length,
-    viewport: [vw, vh],
-    title: String(document.title || '').slice(0, 40),
-    url: location.href,
-  };
-})()`;
-
-/* ------------------------------------------------------- 点赞接口监听（真实性判据） */
-/**
- * 挂 fetch / XHR 监听，把点赞接口（/aweme/v1/web/commit/item/digg/）的**回执**
- * 记到 window.__diggLog 里。
- *
- * 为什么不靠 DOM 判断：真机上点完赞，按钮的 class/计数文本经常不变（样式走 svg
- * fill、计数在别的兄弟节点），只看 DOM 就会把「真的点上了」误判成
- * click-no-effect —— 用户看到的就是「点赞概率 100% 却 0 赞」。接口回执
- * status_code=0 才是平台认账的硬证据。
- *
- * 注意：模板字符串会吃掉 `\d`、`\/` 这类转义，这里的匹配全用 indexOf，
- * 不写正则字面量（2026-11-14 踩过：`/\/video\/\d{6,}/` 注入后直接语法错）。
- */
-// 点击事件探针：只统计「页面到底收没收到我的鼠标事件」。
-// 「点了没反应」有两种完全不同的原因——事件没进页面（窗口/坐标问题），
-// 或事件进去了但平台不认（遮挡/非可信/状态不对）。没有这组计数就只能猜。
-const INPUT_SPY_JS = `(() => {
-  const blank = () => ({ wd: 0, wu: 0, wc: 0, dd: 0, du: 0, dc: 0, last: '', vis: '',
-                         paused: null, hasVideo: false, login: false });
-  // 顺手采样播放器状态：vis=hidden 时视频会被暂停，点赞处理器可能直接短路，
-  // 只有把「事件进没进页面」和「播放器是否在播」分开看，才知道该修哪一头。
-  const sample = (st) => {
-    const v = document.querySelector('video');
-    st.hasVideo = !!v;
-    st.paused = v ? !!v.paused : null;
-    st.login = !!document.querySelector('[data-e2e="login-guide"], .login-mask, [class*="login-guide"]');
-    st.vis = String(document.visibilityState || '');
-    return st;
-  };
-  if (window.__likeInput) {
-    const st = window.__likeInput;
-    st.wd = st.wu = st.wc = st.dd = st.du = st.dc = 0; st.last = '';
-    sample(st);
-    return true;
-  }
-  const st = blank();
-  st.vis = String(document.visibilityState || '');
-  window.__likeInput = st;
-  // 同时挂 window 与 document 两级捕获：如果 window 有、document 没有，
-  // 说明页面在 window 捕获阶段就 stopPropagation 了（抖音有反自动化处理），
-  // 那不是坐标问题，得换触发方式。
-  const note = (scope, kind) => (e) => {
-    st[scope + kind] += 1;
-    const t = e.target || {};
-    st.last = scope + kind + ':' + String(t.tagName || '') + '.' + String(t.className || '').slice(0, 40);
-  };
-  for (const k of ['d', 'u', 'c']) {
-    const ev = k === 'd' ? 'pointerdown' : (k === 'u' ? 'pointerup' : 'click');
-    window.addEventListener(ev, note('w', k), true);
-    document.addEventListener(ev, note('d', k), true);
-  }
-  return true;
-})()`;
-
-const DIGG_HOOK_JS = `(() => {
-  if (window.__diggHook) return { ok: true, already: true };
-  window.__diggLog = [];
-  const push = (url, status, body) => {
-    try {
-      window.__diggLog.push({ url: String(url).slice(0, 160), status: Number(status) || 0,
-                              body: String(body || '').slice(0, 400), ts: Date.now() });
-      if (window.__diggLog.length > 20) window.__diggLog.shift();
-    } catch (e) { /* 忽略 */ }
-  };
-  const isDigg = (u) => {
-    const s = String(u || '');
-    return s.indexOf('/digg') >= 0 || s.indexOf('digg/') >= 0
-           || s.indexOf('like/write') >= 0 || s.indexOf('commit/item/digg') >= 0;
-  };
-  try {
-    const origFetch = window.fetch;
-    window.fetch = function (input, init) {
-      const url = (typeof input === 'string') ? input : ((input && input.url) || '');
-      const p = origFetch.apply(this, arguments);
-      if (isDigg(url)) {
-        p.then((res) => {
-          try {
-            res.clone().text().then((t) => push(url, res.status, t)).catch(() => {});
-          } catch (e) { /* 忽略 */ }
-        }).catch(() => push(url, -1, 'fetch-error'));
-      }
-      return p;
-    };
-  } catch (e) { /* 页面锁了 fetch 也不致命，还有 XHR */ }
-  try {
-    const oOpen = XMLHttpRequest.prototype.open;
-    const oSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function (m, u) {
-      this.__diggUrl = u;
-      return oOpen.apply(this, arguments);
-    };
-    XMLHttpRequest.prototype.send = function () {
-      if (isDigg(this.__diggUrl)) {
-        this.addEventListener('load', () => push(this.__diggUrl, this.status, this.responseText));
-      }
-      return oSend.apply(this, arguments);
-    };
-  } catch (e) { /* 忽略 */ }
-  window.__diggHook = true;
-  return { ok: true, already: false };
 })()`;
 
 /* ------------------------------------------------------------------ 视图管理 */
@@ -1799,18 +1819,32 @@ function popForVerify(accountId, where) {
     // 没有常驻窗口时退到最近用过的那个：被拦的账号通常就是它。
     const fallback = workers.get(lastWorkerKey);
     if (!fallback || fallback.isDestroyed()) return false;
-    try { fallback.setSkipTaskbar(false); fallback.show(); fallback.focus(); return true; } catch (_) { return false; }
+    try {
+      const shown = typeof fallback.showForVerification === "function"
+        ? fallback.showForVerification()
+        : (fallback.setSkipTaskbar(false), fallback.show(), fallback.focus(), true);
+      if (shown) trace(`验证拦截${where ? "（" + where + "）" : ""}：采集窗口已显示，账号 ${lastWorkerKey}`);
+      return !!shown;
+    } catch (_) { return false; }
   }
   try {
-    win.setSkipTaskbar(false);
-    win.show();
-    win.focus();
-    trace(`验证拦截${where ? "（" + where + "）" : ""}：采集窗口已弹到前台，账号 ${key}`);
-    return true;
+    const shown = typeof win.showForVerification === "function"
+      ? win.showForVerification()
+      : (win.setSkipTaskbar(false), win.show(), win.focus(), true);
+    if (shown) trace(`验证拦截${where ? "（" + where + "）" : ""}：采集窗口已显示，账号 ${key}`);
+    return !!shown;
   } catch (e) {
     trace("验证弹窗失败:", String((e && e.message) || e));
     return false;
   }
+}
+
+function notifyVerificationRequired(where, popped) {
+  const location = where ? `「${where}」` : "当前页面";
+  const message = popped
+    ? `采集在${location}被抖音安全验证拦下。验证页已在独立采集窗口显示，请手动完成验证；任务会检测验证解除后继续。`
+    : `采集在${location}被抖音安全验证拦下，但自动显示采集窗口失败。请从桌面客户端托盘菜单选择“显示采集窗口”，再手动完成验证。`;
+  notify("抖音要求安全验证", message);
 }
 
 /**
@@ -1823,17 +1857,15 @@ function popForVerify(accountId, where) {
  */
 function verifyBlocked(view, diag, where) {
   const popped = popForVerify(view, where);
-  notify(
-    "抖音要求安全验证",
-    `采集在「${where}」被拦下（需要人工过验证）。采集窗口已弹到前台，未做任何点击，` +
-    `请在弹出的窗口里完成验证，完成后任务会自动继续。`,
-  );
+  notifyVerificationRequired(where, popped);
   return {
     ok: false,
     needVerify: true,
     popped,
     diag: diag || {},
-    error: `抖音要求安全验证（${where}）：采集窗口已弹出，请在该窗口完成验证后任务自动继续`,
+    error: popped
+      ? `抖音要求安全验证（${where}）：请在采集窗口完成验证后任务自动继续`
+      : `抖音要求安全验证（${where}）：自动显示采集窗口失败，请从托盘菜单手动打开`,
   };
 }
 
@@ -1931,7 +1963,8 @@ async function collectComments(cmd) {
         const key = `${c.nickname}|${c.text}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        comments.push({ ...c, videoId: v.videoId, videoUrl: v.url });
+        comments.push({ ...c, videoId: v.videoId, videoUrl: v.url,
+          caption: page.caption || v.title || "" });
       }
       await new Promise((r) => setTimeout(r, 1200)); // 视频之间留间隔
     }
@@ -1958,6 +1991,72 @@ async function withView(waitMs, fn, accountId) {
   } finally {
     liveViews.delete(view);
   }
+}
+
+async function locateCommentLikeTarget(view, targetId, active) {
+  if (!/^\d{6,}$/.test(String(targetId || "")))
+    return { ok: false, code: "invalid_target_video" };
+  const { VIDEO_STATE_JS } = require("./leadgen-read");
+  const recommendUrl = "https://www.douyin.com/?recommend=1&from_nav=1";
+  const isRecommendUrl = value => {
+    try {
+      const url = new URL(String(value || ""));
+      return url.hostname === "www.douyin.com" && url.pathname === "/" &&
+        url.searchParams.get("recommend") === "1";
+    } catch (_) { return false; }
+  };
+  const read = () => evaluate(view, VIDEO_STATE_JS, 10000).catch(() => null);
+  if (!isRecommendUrl(view.webContents.getURL())) {
+    await loadPage(view, recommendUrl, 3500);
+  }
+
+  let state = null;
+  for (let i = 0; i < 20; i++) {
+    if (!active()) return { ok: false, code: "stopped" };
+    state = await read();
+    if (state && state.verify) return { ok: false, code: "verification_required" };
+    if (state && state.immersiveFeed) break;
+    await new Promise(resolve => setTimeout(resolve, 400));
+  }
+  if (!state || !state.immersiveFeed)
+    return { ok: false, code: "recommend_feed_not_ready" };
+
+  // Browse only the recommendation feed. Never open the target URL as a fallback.
+  for (let page = 0; page <= 20; page++) {
+    if (!active()) return { ok: false, code: "stopped" };
+    state = await read();
+    if (state && state.verify) return { ok: false, code: "verification_required" };
+    if (!state || !state.immersiveFeed)
+      return { ok: false, code: "recommend_feed_lost" };
+    if (String(state.id || "") === String(targetId))
+      return { ok: true, videoId: String(targetId), page };
+    if (page === 20) break;
+    const previousId = String(state.id || "");
+    const shown = typeof view.isShown === "function" && view.isShown();
+    const temporarilyShown = !shown && typeof view.showQuiet === "function" && view.showQuiet();
+    try {
+      const scale = await viewScale(view);
+      const vp = scale && scale.vp;
+      if (!vp || !view.webContents || typeof view.webContents.sendInputEvent !== "function")
+        return { ok: false, code: "recommend_feed_scroll_unavailable" };
+      view.webContents.sendInputEvent({ type: "mouseWheel",
+        x: Math.round(vp.w * 0.48 * scale.x), y: Math.round(vp.h * 0.5 * scale.y),
+        deltaY: Math.round(vp.h * 0.72), wheelTicksY: 4, canScroll: true });
+      for (let attempt = 0; attempt < 14; attempt++) {
+        if (!active()) return { ok: false, code: "stopped" };
+        await new Promise(resolve => setTimeout(resolve, 250));
+        const next = await read();
+        if (next && next.verify) return { ok: false, code: "verification_required" };
+        if (next && next.immersiveFeed && String(next.id || "") !== previousId) {
+          state = next;
+          break;
+        }
+      }
+    } finally {
+      if (temporarilyShown && typeof view.hideQuiet === "function") view.hideQuiet();
+    }
+  }
+  return { ok: false, code: "target_not_found_in_recommend_feed" };
 }
 
 /* ------------------------------------------------------------ DOM 采样（只读） */
@@ -2939,7 +3038,10 @@ const LOGIN_STATE_JS = `(() => {
     const r = el.getBoundingClientRect();
     if (r.width > 18 && r.height > 18 && r.top >= 0 && r.top < 120) { avatar = true; break; }
   }
-  return { loginWall, loginButton, avatar,
+  const nickname = (document.querySelector('[data-e2e="user-name"]')
+    || document.querySelector('header [class*="nickname"]')
+    || document.querySelector('[class*="user-info"] [class*="name"]'))?.textContent?.trim() || '';
+  return { loginWall, loginButton, avatar, nickname,
            loggedIn: !loginWall && (avatar || !loginButton) };
 })()`;
 
@@ -3001,10 +3103,10 @@ async function checkLogin(cmd) {
       // 页面可能停在旧状态：强制刷新一次再判，避免「窗口还停在登录页」误判
       await loadPage(view, "https://www.douyin.com/", 3200, true);
       const st2 = await evaluate(view, LOGIN_STATE_JS, 12000);
-      return { ok: true, loggedIn: !!(st2 && st2.loggedIn), note: cookieNote,
+      return { ok: true, loggedIn: !!(st2 && st2.loggedIn), nickname: (st2 && st2.nickname) || '', note: cookieNote,
                diag: { partition: partition || "default", page: st2 || null, firstPage: st } };
     }
-    return { ok: true, loggedIn: !!(st && st.loggedIn), note: cookieNote,
+    return { ok: true, loggedIn: !!(st && st.loggedIn), nickname: (st && st.nickname) || '', note: cookieNote,
              diag: { partition: partition || "default", page: st || null } };
   }, accountId);
 }
@@ -3122,7 +3224,7 @@ async function suggestKeywords(cmd) {
     if (!reusable) await loadPage(view, "https://www.douyin.com/", 3200);
     const quick = await evaluate(view, `(() => ({ title: document.title || "",
       bodyLen: ((document.body && document.body.innerText) || "").length }))()`, 8000).catch(() => null);
-    if (quick && /验证|captcha|安全验证/i.test(quick.title)) return verifyBlocked(view, quick, "搜索页");
+    if (quick && /^(?:(?:抖音|douyin)\s*[-_|:：]?\s*)?(?:安全验证|滑动验证|行为验证|验证码|captcha|security verification)(?:\s*[-_|:：]\s*(?:抖音|douyin))?$/i.test(String(quick.title || '').trim())) return verifyBlocked(view, quick, "搜索页");
 
     // 联想下拉只在「真正可见」的页面里弹；opacity:0 的窗口会被 DWM 判遮挡，
     // 可信输入直接丢。先 showForCheck（可见 + 短暂置顶），读完整页再让位。
@@ -3177,7 +3279,53 @@ async function searchVideos(cmd) {
   const limit = Math.max(1, Math.min(parseInt(cmd.limit, 10) || 12, 200));
   if (!keyword) return { ok: false, error: "指令缺少关键词" };
   return withView(3500, async (view) => {
+    const { createCommandControl, waitForManualVerification } = require("./command-control");
+    const control = createCommandControl({
+      check: () => request("GET", "/desktop/command-status/" + encodeURIComponent(cmd.id || "")),
+      interrupt: async () => {
+        liveViews.delete(view);
+        try { view.webContents.stop(); } catch (_) { /* stop may race with page completion */ }
+      },
+    });
+    const wait = pending => control.wait(pending);
+    const isVerificationTitle = title => /^(?:(?:抖音|douyin)\s*[-_|:：]?\s*)?(?:安全验证|滑动验证|行为验证|验证码|captcha|security verification)(?:\s*[-_|:：]\s*(?:抖音|douyin))?$/i
+      .test(String(title || '').trim());
     const url = `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`;
+    const searchPath = "/search/" + encodeURIComponent(keyword);
+    const readVerificationState = () => wait(evaluate(view, `(() => ({
+      title: document.title || '', url: location.href,
+      verify: Array.from(document.querySelectorAll('#captcha_container,[data-e2e="verify-dialog"]')).some(el => {
+        const r=el.getBoundingClientRect(),s=getComputedStyle(el);
+        return r.width>20&&r.height>20&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight&&
+          s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>.05;
+      }) ||
+        /^(?:(?:抖音|douyin)\s*[-_|:：]?\s*)?(?:安全验证|滑动验证|行为验证|验证码|captcha|security verification)(?:\s*[-_|:：]\s*(?:抖音|douyin))?$/i.test(String(document.title || '').trim())
+    }))()`, 5000)).catch(error => {
+      if (error?.code === "COMMAND_STOPPED") throw error;
+      const title = String(view.webContents.getTitle?.() || "");
+      return {title, url: String(view.webContents.getURL?.() || ""),
+        verify: isVerificationTitle(title), unavailable: true};
+    });
+    const waitForVerificationIfNeeded = async state => {
+      if (!state?.verify && !state?.unavailable) return state;
+      const result = await waitForManualVerification({
+        readState: readVerificationState,
+        wait: ms => wait(new Promise(resolve => setTimeout(resolve, ms))),
+        stopped: () => control.stopped || !liveViews.has(view),
+        onRequired: state => {
+          if (state?.verify) {
+            const popped = popForVerify(view, "搜索页");
+            notifyVerificationRequired("搜索页", popped);
+            trace("搜索页需要人工验证：保持当前页面等待用户完成，不刷新、不导航");
+          } else {
+            notify("采集页面暂不可读", "当前页面尚未恢复响应，采集已暂停导航；页面恢复后会继续。也可以手动停止任务。");
+            trace("搜索页面暂不可读：暂停导航并等待页面恢复");
+          }
+        },
+      });
+      control.check();
+      return result.state || null;
+    };
     // 搜索结果同样是懒加载：窗口 hidden 时首屏只渲染几张卡片且不再追加
     // （2026-11-19 真机对比：hidden 3–5 条 vs 安静显示 26 条）。
     // 用户正在看采集画面时不动它，只在没人看时安静显示（opacity 0，不抢焦点）。
@@ -3185,51 +3333,96 @@ async function searchVideos(cmd) {
     const shown = !watchable && typeof view.showQuiet === "function" ? !!view.showQuiet() : false;
     if (shown) await new Promise((r) => setTimeout(r, 350));
     try {
-    await loadPage(view, url, 3200);
+    try {
+      let current = await readVerificationState();
+      if (current?.verify || current?.unavailable) {
+        current = await waitForVerificationIfNeeded(current);
+        control.check();
+      }
+    } catch (error) {
+      if (error?.code === "COMMAND_STOPPED") return { ok: false, stopped: true, error: error.message };
+      throw error;
+    }
+    await wait(loadPage(view, url, 3200));
 
     // 先用一个极轻的脚本判断当前是什么页面。
     // 为什么要先探一次：验证码中间页会让页面内的定时器停走，SEARCH_ITEMS_JS
     // 里的 await sleep 永远不 resolve，一路挂到 45s evaluate 超时 —— 明明是
     // 「被风控拦了」，日志里却只写成「页面脚本执行超时」，用户根本不知道要
     // 去过验证。先探标题就能立刻分辨，也不用白等。
-    const quick = await evaluate(
+    let quick = await wait(evaluate(
       view,
       `(() => ({ title: document.title || "",
                  links: document.querySelectorAll('a[href*="/video/"]').length,
                  bodyLen: (document.body.innerText || "").length }))()`,
       8000
-    ).catch(() => null);
-    if (quick && /验证|captcha|安全验证/i.test(quick.title)) {
-      return verifyBlocked(view, { ...quick, verifyHint: true }, "搜索页");
+    )).catch((error) => {
+      if (error?.code === "COMMAND_STOPPED") throw error;
+      return null;
+    });
+    if (quick && isVerificationTitle(quick.title)) {
+      const state = await waitForVerificationIfNeeded({ ...quick, verify: true });
+      if (state?.url && !state.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
+      quick = await wait(evaluate(view, `(() => ({ title: document.title || "",
+        links: document.querySelectorAll('a[href*="/video/"]').length,
+        bodyLen: (document.body.innerText || "").length }))()`, 8000)).catch(() => null);
     }
 
     // SPA navigation can outlive did-finish-load's timeout guard. Observe the
     // requested search page before running its extraction script; a slow load
     // is not evidence of a CAPTCHA and must not be reported as one.
-    const readyDeadline = Date.now() + 60000;
+    let readyDeadline = Date.now() + 60000;
     let readiness = null;
     while (Date.now() < readyDeadline && liveViews.has(view)) {
-      readiness = await evaluate(view, `(() => ({
+      readiness = await wait(evaluate(view, `(() => ({
         url: location.href, title: document.title || '',
         links: document.querySelectorAll('a[href*="/video/"]').length,
         text: (document.body && document.body.innerText || '').slice(0, 800),
-        verify: !!document.querySelector('#captcha_container,[data-e2e="verify-dialog"]')
-      }))()`, 5000).catch(() => null);
-      if (readiness && (readiness.verify || /验证|captcha|安全验证/i.test(readiness.title))) {
-        return verifyBlocked(view, { verifyHint: true }, "搜索页");
+        verify: Array.from(document.querySelectorAll('#captcha_container,[data-e2e="verify-dialog"]')).some(el => {
+          const r=el.getBoundingClientRect(),s=getComputedStyle(el);
+          return r.width>20&&r.height>20&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight&&
+            s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>.05;
+        })
+      }))()`, 5000)).catch((error) => {
+        if (error?.code === "COMMAND_STOPPED") throw error;
+        return null;
+      });
+      if (readiness && (readiness.verify || isVerificationTitle(readiness.title))) {
+        const state = await waitForVerificationIfNeeded({ ...readiness, verify: true });
+        if (state?.url && !state.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
+        readyDeadline = Date.now() + 60000;
+        continue;
       }
-      if (readiness && readiness.url.includes('/search/' + encodeURIComponent(keyword)) &&
+      if (!readiness) {
+        const state = await readVerificationState();
+        if (state?.verify || state?.unavailable) {
+          const resumed = await waitForVerificationIfNeeded(state);
+          if (resumed?.url && !resumed.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
+          readyDeadline = Date.now() + 60000;
+          continue;
+        }
+      }
+      if (readiness && readiness.url.includes(searchPath) &&
           (readiness.links > 0 || /暂无搜索结果|登录后即可搜索|扫码登录/.test(readiness.text))) break;
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      await wait(new Promise(resolve => setTimeout(resolve, 1000)));
     }
     let page;
     try {
       // 滚动轮数按目标条数给：每轮约 900ms，够读到 limit 就提前退出
       const rounds = Math.min(40, Math.max(8, Math.ceil(limit / 4) + 6));
-      page = await evaluate(view, SEARCH_ITEMS_JS
+      page = await wait(evaluate(view, SEARCH_ITEMS_JS
         .replace('__LEADGEN_SEARCH_LIMIT__', String(limit))
-        .replace('__LEADGEN_SEARCH_ROUNDS__', String(rounds)), 75000);
+        .replace('__LEADGEN_SEARCH_ROUNDS__', String(rounds)), 75000));
     } catch (e) {
+      if (e?.code === "COMMAND_STOPPED") return { ok: false, stopped: true, error: e.message };
+      const state = await readVerificationState();
+      if (state?.verify || state?.unavailable) {
+        const resumed = await waitForVerificationIfNeeded(state);
+        if (resumed?.url && !resumed.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
+        page = await wait(evaluate(view, SEARCH_ITEMS_JS
+          .replace('__LEADGEN_SEARCH_LIMIT__', String(limit))
+          .replace('__LEADGEN_SEARCH_ROUNDS__', String(rounds)), 75000));
+      } else {
       // 大脚本超时也要给出可读原因，而不是干巴巴一句超时
       return {
         ok: false,
@@ -3237,6 +3430,15 @@ async function searchVideos(cmd) {
         error: `搜索页加载或读取超时（${(e && e.message) || e}），未确认搜索结果；未发现验证码证据`,
         needVerify: false,
       };
+      }
+    }
+    if (page.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
+    while (page.diag && page.diag.verifyHint) {
+      const state = await waitForVerificationIfNeeded(await readVerificationState() || {verify: true});
+      if (state?.url && !state.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
+      page = await wait(evaluate(view, SEARCH_ITEMS_JS
+        .replace('__LEADGEN_SEARCH_LIMIT__', String(limit))
+        .replace('__LEADGEN_SEARCH_ROUNDS__', String(rounds)), 75000));
     }
     if (page.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
     if (page.diag && page.diag.verifyHint) return verifyBlocked(view, page.diag, "搜索页");
@@ -3248,6 +3450,7 @@ async function searchVideos(cmd) {
               : "搜索页未解析到视频卡片"),
     };
     } finally {
+      control.close();
       if (shown && typeof view.hideQuiet === "function") {
         await new Promise((r) => setTimeout(r, 200));
         view.hideQuiet();
@@ -3381,7 +3584,7 @@ const RECOMMEND_SCAN_JS = `(async () => {
                diag: { loginWall: /扫码登录|登录后查看|请先登录/.test((document.body.innerText || '').slice(0, 3000)),
                        href: location.href } };
     }
-    if (document.querySelector('#captcha_container,[data-e2e="verify-dialog"]')) {
+    if (${VISIBLE_VERIFICATION_JS}) {
       return { ok: false, items: [], verifyHint: true, error: '被安全验证页拦住' };
     }
     const parseCount = (t) => {
@@ -3514,14 +3717,27 @@ async function readComments(cmd) {
         // 当前画面是哪条视频：点「下一个」/点封面进来的是详情浮层，抖音不改地址，
         // 只认 URL 会以为「没进到目标视频」，于是又整页加载一遍——用户看到的
         // 就是同一个视频反复加载。
-        const here = await evaluate(view, VIDEO_STATE_JS, 8000).catch(() => null);
+        let here = await evaluate(view, VIDEO_STATE_JS, 8000).catch(() => null);
+        if (here && here.verify) return { ok: false, error: "当前页需要人工验证", needVerify: true };
+        if (here && here.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
+        // 切换信息流视频后，活动视频标记可能短暂指向上一帧。仅在沉浸流里
+        // 等待有限次数重新读取身份，确认仍不匹配就让后端跳过这一条。
+        for (let retry = 0; retry < 5 && (!here || (here.immersiveFeed &&
+             String(here.id || "") !== targetId)); retry++) {
+          if (!liveViews.has(view)) return { ok: false, stopped: true, error: "已停止读取评论" };
+          await new Promise((r) => setTimeout(r, 300));
+          here = await evaluate(view, VIDEO_STATE_JS, 8000).catch(() => null);
+          if (here && (here.verify || here.loginWall)) break;
+        }
         const currentId = String((here && here.id) || "");
         const immersiveFeed = !!(here && here.immersiveFeed);
+        if (here && here.verify) return { ok: false, error: "当前页需要人工验证", needVerify: true };
+        if (here && here.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
         // 浮层关掉后视频节点还留在 DOM 里（宽高为 0），只比 id 会误判「已经在这条
         // 视频上」→ 不去重新打开 → 评论图标点不到 → 读到 0 条。必须同时要求画面可见。
         const reusedCurrentPage = !!targetId && targetId === currentId && here.stageShown !== false;
         if (immersiveFeed && !reusedCurrentPage) {
-          return { ok: false, comments: out, diag,
+          return { ok: false, code: "video_identity_unconfirmed", comments: out, diag,
             error: "沉浸式视频流中的当前视频与目标视频无法核对；为保持浏览界面，未跳转到视频详情页",
             navigation: "preserved-immersive-feed",
             currentVideoId: currentId || null, targetVideoId: targetId || null };
@@ -3537,7 +3753,8 @@ async function readComments(cmd) {
         let panelState = await readPanel();
         // 独立视频页的评论区在视频下方，列表可能还在渲染（首帧读到 list=null，
         // 会被当成「面板没开、图标也不可见」→ 白跑一次整页重载）。等最多 2s 再判。
-        for (let w = 0; w < 4 && panelState && !panelState.open && !panelState.click; w++) {
+        for (let w = 0; w < 4 && (!panelState || (!panelState.open && !panelState.click)); w++) {
+          if (!liveViews.has(view)) return { ok: false, stopped: true, error: "已停止读取评论" };
           await new Promise((r) => setTimeout(r, 500));
           panelState = await readPanel();
         }
@@ -3584,8 +3801,8 @@ async function readComments(cmd) {
             }
           }
         }
-        if (immersiveFeed && panelState && !panelState.open) {
-          return { ok: false, comments: out, diag,
+        if (immersiveFeed && (!panelState || !panelState.open)) {
+          return { ok: false, code: "comment_panel_unconfirmed", comments: out, diag,
             error: "沉浸式视频流内未能确认评论区已展开；为保持当前页面，未跳转到视频详情页",
             navigation: "preserved-immersive-feed",
             currentVideoId: currentId || null, targetVideoId: targetId || null };
@@ -3645,13 +3862,15 @@ async function nextVideo(cmd) {
   const { VIDEO_STATE_JS, COMMENT_OPEN_JS } = require("./leadgen-read");
   return withView(1200, async (view) => {
     const readState = () => evaluate(view, VIDEO_STATE_JS, 10000).catch(() => null);
-    const waitForVideo = async (previousId, attempts = 10) => {
+    const clickNextArrow = () => evaluate(view, CLICK_FEED_NEXT_JS, 8000).catch(() => false);
+    const waitForVideo = async (previousId, attempts = 10, detectLive = false) => {
       let state = null;
       for (let i = 0; i < attempts; i++) {
         if (!liveViews.has(view)) return { stopped: true };
         await new Promise((resolve) => setTimeout(resolve, 300));
         state = await readState();
         if (state && state.verify) return { verify: true, state };
+        if (detectLive && (state?.liveFeed || state?.liveRoom)) return { live: true, state };
         if (state && state.id && (!previousId || state.id !== previousId)) return { state };
       }
       return { state };
@@ -3681,7 +3900,7 @@ async function nextVideo(cmd) {
         return null;
       }
     };
-    const recoverNonVideo = async (initial) => {
+    const recoverNonVideo = async (initial, previousId = "") => {
       if (!cmd.feedRecovery) return { ok: false, nonVideo: true,
         error: "当前不在视频页，未启用信息流恢复" , diag: initial };
       if (!initial || initial.verify) return { ok: false, needVerify: !!(initial && initial.verify),
@@ -3700,50 +3919,53 @@ async function nextVideo(cmd) {
           view.webContents.sendInputEvent({ type: "keyDown", keyCode: "ESC" });
           view.webContents.sendInputEvent({ type: "keyUp", keyCode: "ESC" });
         } catch (_) { /* 后续仍尝试页面内恢复 */ }
-        const returned = await waitForVideo("", 6);
+        const returned = await waitForVideo(previousId, 6);
         if (returned.stopped) return { ok: false, stopped: true, error: "已停止" };
         if (returned.verify) return { ok: false, needVerify: true, nonVideo: true,
           error: "退出直播间时遇到人工验证", diag: returned.state };
-        if (returned.state && returned.state.id) {
+        if (returned.state?.id && returned.state.id !== previousId) {
           return { ok: true, videoId: String(returned.state.id),
             videoUrl: "https://www.douyin.com/video/" + returned.state.id,
             navigation: "live-room-return", recoveredFromNonVideo: true,
             title: returned.state.title || "", author: returned.state.author || "",
+            description: returned.state.description || "",
             publishedText: returned.state.publishedText || "", url: returned.state.url,
             diag: { recoveredFrom: "live-room", afterId: returned.state.id } };
         }
         state = returned.state || state;
       }
 
-      // 非视频卡片/直播页的恢复分层尝试滚轮、方向键和整页翻动；
+      // 优先使用播放器的下一条，再尝试方向键和滚动；
       // 每步都必须重新核验视频编号，未核验成功就交由后端退避后继续恢复。
-      const strategies = ["wheel", "wheel", "wheel", "down", "page-down", "wheel"];
+      const strategies = ["next-arrow", "next-arrow", "down", "wheel", "page-down"];
       for (let attempt = 0; attempt < strategies.length; attempt++) {
         if (!liveViews.has(view)) return { ok: false, stopped: true, error: "已停止" };
         const strategy = strategies[attempt];
-        const scroll = await scrollFeed(strategy);
-        if (!scroll) return { ok: false, nonVideo: true,
-          error: "检测到非视频内容，但无法滚动信息流", diag: state };
+        const scroll = strategy === "next-arrow"
+          ? (state?.immersiveFeed && await clickNextArrow() ? {} : null)
+          : await scrollFeed(strategy);
+        if (!scroll) continue;
         let moved;
-        try { moved = await waitForVideo("", 8); }
+        try { moved = await waitForVideo(previousId, 8); }
         finally {
           if (scroll.temporarilyShown && typeof view.hideQuiet === "function") view.hideQuiet();
         }
         if (moved.stopped) return { ok: false, stopped: true, error: "已停止" };
         if (moved.verify) return { ok: false, needVerify: true, nonVideo: true,
           error: "跳过非视频内容时遇到人工验证", diag: moved.state };
-        if (moved.state && moved.state.id) {
+        if (moved.state?.id && moved.state.id !== previousId) {
           return { ok: true, videoId: String(moved.state.id),
             videoUrl: "https://www.douyin.com/video/" + moved.state.id,
             navigation: "non-video-recovery-" + strategy, recoveredFromNonVideo: true,
             title: moved.state.title || "", author: moved.state.author || "",
-            publishedText: moved.state.publishedText || "", url: moved.state.url,
+            description: moved.state.description || "",
+            publishedText: moved.state.publishedText || "", isAd: !!moved.state.isAd, url: moved.state.url,
             diag: { recoveredFrom: state.liveRoom ? "live-room" : "non-video-feed-item",
               strategy, attempts: attempt + 1, afterId: moved.state.id } };
         }
         state = moved.state || state;
       }
-      return { ok: false, nonVideo: true, error: "连续跳过 3 屏仍未发现可核验的视频",
+      return { ok: false, nonVideo: true, error: "尝试跳过直播或非视频内容后仍未确认新视频",
         diag: state };
     };
     let before = await evaluate(view, VIDEO_STATE_JS, 12000).catch(() => null);
@@ -3762,12 +3984,7 @@ async function nextVideo(cmd) {
         }
       }
     }
-    let clicked = false;
-    if (before.hasArrow) clicked = await evaluate(view, `(() => {
-      const a = document.querySelector('[data-e2e="video-switch-next-arrow"]');
-      if (!a) return false;
-      try { a.click(); return true; } catch (e) { return false; }
-    })()`, 8000).catch(() => false);
+    const clicked = before.hasArrow && await clickNextArrow();
     let scrolled = false;
     let temporarilyShown = false;
     if (!clicked && before.immersiveFeed) {
@@ -3790,20 +4007,18 @@ async function nextVideo(cmd) {
       }
     }
     if (!clicked && !scrolled) return { ok: false, error: "当前页没有可用的视频流切换控件", diag: before };
-    let after = null;
-    let changed = false;
+    let moved;
     try {
-      for (let i = 0; i < 40; i++) {
-        if (!liveViews.has(view)) return { ok: false, stopped: true, error: "已停止" };
-        await new Promise((r) => setTimeout(r, 300));
-        after = await evaluate(view, VIDEO_STATE_JS, 10000).catch(() => null);
-        if (after && after.verify) return { ok: false, needVerify: true, error: "切换时遇到人工验证", diag: after };
-        if (after && after.id && after.id !== before.id) { changed = true; break; }
-      }
+      moved = await waitForVideo(before.id, 40, !!cmd.feedRecovery);
     } finally {
       if (temporarilyShown && typeof view.hideQuiet === "function") view.hideQuiet();
     }
-    if (!changed) return { ok: false, error: "切换后未检测到新视频", diag: { before, after } };
+    const after = moved.state;
+    if (moved.stopped) return { ok: false, stopped: true, error: "已停止" };
+    if (moved.verify) return { ok: false, needVerify: true, error: "切换时遇到人工验证", diag: after };
+    if (moved.live) return recoverNonVideo(after, before.id);
+    if (!after?.id || after.id === before.id)
+      return { ok: false, error: "切换后未检测到新视频", diag: { before, after } };
     // 画面先换、标题后到：真机上刚切过去时 desc 还是上一条的文案（2026-11-19 实测），
     // 直接读会把上一条标题记到下一条头上。多等几拍，等标题真的变了再回。
     let settled = after;
@@ -3819,6 +4034,7 @@ async function nextVideo(cmd) {
     return { ok: true, videoId: id, videoUrl: "https://www.douyin.com/video/" + id,
              navigation: scrolled ? "feed-wheel" : "next-arrow",
              title: (settled && settled.title) || "", author: (settled && settled.author) || "",
+             description: (settled && settled.description) || "",
              isAd: !!(settled && settled.isAd),
              publishedText: (settled && settled.publishedText) || "",
              url: after.url, urlChanged,
@@ -3891,11 +4107,11 @@ async function openVideo(cmd) {
 }
 
 async function inspectLeadgenVideo(cmd) {
-  const {VIDEO_METADATA_JS,VIDEO_STATE_JS,verifiedPage}=require('./leadgen-read');
+  const {VIDEO_METADATA_JS,VIDEO_STATE_JS,verifiedPage,watchVideoPlayback}=require('./leadgen-read');
   if(!/^https:\/\/www\.douyin\.com\/video\/\d{6,}$/.test(cmd.videoUrl||''))
     return {ok:false,error:'视频地址无效'};
   return withView(1000,async view=>{
-    const {createCommandControl}=require('./command-control');
+    const {createCommandControl,waitForManualVerification}=require('./command-control');
     const control=createCommandControl({
       check:()=>request('GET','/desktop/command-status/'+encodeURIComponent(cmd.id||'')),
       interrupt:async()=>{
@@ -3905,6 +4121,34 @@ async function inspectLeadgenVideo(cmd) {
       }
     });
     const wait=p=>control.wait(p);
+    const readPageState=()=>wait(evaluate(view,VIDEO_METADATA_JS,8000)).catch(error=>{
+      if(error?.code==='COMMAND_STOPPED')throw error;
+      const title=String(view.webContents.getTitle?.()||'');
+      return {title,verify:/^(?:(?:抖音|douyin)\s*[-_|:：]?\s*)?(?:安全验证|滑动验证|行为验证|验证码|captcha|security verification)(?:\s*[-_|:：]\s*(?:抖音|douyin))?$/i.test(title.trim()),unavailable:true};
+    });
+    const waitForVerification=async label=>{
+      const result=await waitForManualVerification({
+        readState:readPageState,
+        wait:ms=>wait(new Promise(resolve=>setTimeout(resolve,ms))),
+        stopped:()=>control.stopped||!liveViews.has(view),
+        onRequired:state=>{
+          if(state?.verify){
+            const popped=popForVerify(view,label);
+            notifyVerificationRequired(label,popped);
+            trace(label+'需要人工验证：保持当前页面等待用户完成，不刷新、不导航');
+          }else{
+            notify('采集页面暂不可读','当前视频页面尚未恢复响应，采集已暂停导航；页面恢复后会继续。也可以手动停止任务。');
+            trace(label+'暂不可读：暂停导航并等待页面恢复');
+          }
+        },
+      });
+      control.check();
+      return result.ok?result.state:null;
+    };
+    const resumeIfVerification=async item=>{
+      if(!item?.verify)return item;
+      return waitForVerification('视频页');
+    };
     try {
     // 不重复加载同一个视频：点「下一个」进来、刚读完评论区、或刚执行完动作时，
     // 当前页已经停在目标视频上，再 loadURL 一次只会整页重刷（用户看到的就是
@@ -3916,18 +4160,32 @@ async function inspectLeadgenVideo(cmd) {
     if(!reused)await wait(loadPage(view,cmd.videoUrl,2500));
     let item;
     let tries=0;
-    for(let i=0;i<20&&liveViews.has(view);i++){
-      tries++;
-      item=await wait(evaluate(view,VIDEO_METADATA_JS,8000));
-      if(item?.verify)return {ok:false,needVerify:true,error:'视频页需要人工验证',diag:{tries}};
-      if(item?.loginWall)return {ok:false,error:'账号未登录',diag:{tries}};
+    let reloaded=false;
+    // Some Douyin detail pages finish navigation before their video metadata is
+    // rendered. Retry one read-only navigation, but never loop indefinitely.
+    for(let round=0;round<2&&liveViews.has(view);round++){
+      for(let i=0;i<20&&liveViews.has(view);i++){
+        tries++;
+        item=await wait(evaluate(view,VIDEO_METADATA_JS,8000));
+        if(item?.verify){
+          item=await resumeIfVerification(item);
+          if(!item)return {ok:false,stopped:true,error:'视频页验证等待已停止',diag:{tries,reloaded}};
+          continue;
+        }
+        if(item?.loginWall)return {ok:false,error:'账号未登录',diag:{tries,reloaded}};
+        if(verifiedPage(item,cmd.videoUrl)&&item.title)break;
+        await wait(new Promise(resolve=>setTimeout(resolve,500)));
+      }
       if(verifiedPage(item,cmd.videoUrl)&&item.title)break;
-      await wait(new Promise(resolve=>setTimeout(resolve,500)));
+      if(round===0&&liveViews.has(view)){
+        reloaded=true;
+        await wait(loadPage(view,cmd.videoUrl,2500));
+      }
     }
     // 回执必须带诊断：以前「页面打开了但读不到标题」只回 ok + 空 title，
     // 后端只能说「未读到视频标题」，用户根本不知道是页面没渲染完还是选择器变了。
     const meta={tries,titleMissing:!String(item?.title||'').trim(),titleSource:String(item?.titleSource||''),
-      navigation:reused?'reused-current-video':'loaded-target-video'};
+      navigation:reused?'reused-current-video':'loaded-target-video',reloaded};
     if(!verifiedPage(item,cmd.videoUrl))
       return {ok:false,error:'未能核对目标视频',
         diag:{...meta,pageVerified:false,verify:!!item?.verify,loginWall:!!item?.loginWall}};
@@ -3935,15 +4193,18 @@ async function inspectLeadgenVideo(cmd) {
       const seconds=Number(cmd.seconds);
       if(!Number.isFinite(seconds)||seconds<0||seconds>3600)return {ok:false,error:'停留时间无效'};
       control.check();
-      await wait(evaluate(view,"document.querySelector('video')?.play().catch(()=>{})",8000));
-      const start=Date.now();
-      while(Date.now()-start<seconds*1000){
-        if(!liveViews.has(view))return {ok:false,stopped:true,error:'视频停留已停止'};
-        await wait(new Promise(resolve=>setTimeout(resolve,100)));
-      }
-      item=await wait(evaluate(view,VIDEO_METADATA_JS,8000));
-      if(!verifiedPage(item,cmd.videoUrl)||!item.playing)
-        return {ok:false,error:'未确认目标视频正在播放',diag:{...meta,verify:!!item?.verify}};
+      const watched=await watchVideoPlayback({
+        evaluate:code=>wait(evaluate(view,code,8000)),
+        sleep:ms=>wait(new Promise(resolve=>setTimeout(resolve,ms))),
+        waitForVerification:async()=>{
+          const resumed=await waitForVerification('视频页');
+          return resumed?{ok:true,item:resumed}:{ok:false,stopped:true};
+        },
+        stopped:()=>!liveViews.has(view),now:()=>Date.now()
+      },cmd.videoUrl,seconds);
+      if(!watched.ok)return {...watched,diag:{...meta,...watched.diag}};
+      item=watched.item;
+      meta.playback=watched.diag;
     }
     return {ok:true,item,diag:{...meta,pageVerified:true}};
     }catch(error){
@@ -4212,46 +4473,6 @@ async function readInteractionNotices(cmd) {
 }
 
 /**
- * 只读探测精选页第一张卡片的中心坐标。
- *
- * 为什么点击不写在页面脚本里：抖音精选页的卡片是 div + img（整个页面没有
- * /video/ 锚点，真机实测），点击处理挂在 React 上，脚本合成的 MouseEvent
- * （isTrusted=false）会被直接忽略 —— 真机表现是「点了三下，URL 没变、
- * 也没有新窗口请求」，日志里只能报 no-like-after-click。真人点击必须走
- * Chromium 输入管道（webContents.sendInputEvent），所以这里只探坐标，
- * 点击交给 Node 侧 clickCardToDetail()。
- */
-const CARD_PROBE_JS = `(() => {
-  const sels = ['[class*="discover-video-card"]', '[class*="jingxuan-top-card"]',
-                '[class*="discover"] img', 'div[class*="card"] img'];
-  for (const s of sels) {
-    for (const el of Array.from(document.querySelectorAll(s))) {
-      const r = el.getBoundingClientRect();
-      if (r.width < 120 || r.height < 80) continue;      // 缩略图/图标不算卡片
-      if (r.bottom < 60 || r.top > window.innerHeight - 20) continue;  // 滚出视口的不点
-      const hit = document.elementFromPoint(
-        Math.round(r.left + r.width / 2), Math.round(r.top + Math.min(r.height / 2, 160)));
-      const video = el.matches && el.matches('video') ? el : el.querySelector('video');
-      const link = el.matches && el.matches('a') ? el : el.querySelector('a[href]');
-      const clean = (v) => String(v || '').split('?')[0].slice(0, 300);
-      // 精选页没有 /video/ 链接时，用 poster/currentSrc/文案组成稳定键。
-      // Node 侧据此挡住同一视频的二次点击（二次点击会取消赞）。
-      const key = clean(link && link.href) || clean(video && video.poster)
-               || clean(video && video.currentSrc)
-               || ('text:' + String(el.innerText || '').trim().slice(0, 160));
-      return { found: true,
-               x: Math.round(r.left + r.width / 2),
-               y: Math.round(r.top + Math.min(r.height / 2, 160)),
-               w: Math.round(r.width), h: Math.round(r.height), key,
-               cls: String(el.className || '').slice(0, 60),
-               // 命中测试：点在卡片上时上层元素应该是卡片自己；不是就说明被遮罩盖住了
-               hitCls: hit ? String(hit.tagName + '.' + String(hit.className || '').slice(0, 50)) : '' };
-    }
-  }
-  return { found: false };
-})()`;
-
-/**
  * CSS 像素 → 窗口 DIP 的换算系数。
  *
  * 为什么需要：Windows 显示缩放 150%/165% 时，页面里的 getBoundingClientRect 报的是
@@ -4297,28 +4518,6 @@ async function clickPoint(view, x, y, opts = {}) {
   return { x: px, y: py };
 }
 
-/** 在当前页面点一个赞，结果统一成 {note, liked, found, title, detail} */
-/**
- * 点赞：先把采集页「安静地显示」出来，再走真实鼠标点击。
- *
- * 为什么必须这样：页面停在隐藏窗口里时 document.visibilityState=hidden，
- * Chromium 会丢弃 sendInputEvent 的可信鼠标事件（真机实测：按钮找对了、
- * 命中测试也过了，但页面 window/document 两级捕获计数都是 0/0/0）。
- * 历史成功过的点赞都是在采集页挂到可见宿主的时候。这里在点击前后临时激活、
- * 点完立刻收回，用户看不到窗口（移到屏幕外、不抢焦点）。
- */
-async function likeOnCurrentPage(view) {
-  const quiet = typeof view.showQuiet === "function" ? view.showQuiet() : false;
-  try {
-    return await likeOnCurrentPageInner(view);
-  } finally {
-    if (quiet && typeof view.hideQuiet === "function") {
-      await new Promise((r) => setTimeout(r, 250));
-      view.hideQuiet();
-    }
-  }
-}
-
 /**
  * 视频页写动作的「可点击帧」核验（monitor / 自动回复模式）。
  *
@@ -4355,233 +4554,35 @@ async function visibleForAction(view) {
   };
   const quiet = await waitPainted(10);
   if (quiet.ok) return true;
-  // 安静显示（opacity 0）在部分环境下会被判成 occluded：窗口 show 着，
-  // document.visibilityState 却是 hidden，可信鼠标事件也进不去。
-  // 这一档把窗口真正显示出来再核验一次；动作完成后由 hideQuiet 收回。
-  if (typeof view.showForCheck === "function" && view.showForCheck()) {
-    // 窗口「刚被显示」和「DWM 真把这一帧呈现出来」之间有时间差：冷启动的账号窗
-    // 第一条动作常常连 1.5s 都还是 hidden，同账号第二条就过（2026-11-18 真机复现）。
-    // 所以这里先给系统一点呈现时间，再核验；还没过就再等一轮，最多 ~2.6s。
-    await sleep(450);
-    let loud = await waitPainted(10);
-    if (!loud.ok) {
-      await sleep(650);
-      loud = await waitPainted(10);
-    }
-    if (loud.ok) {
-      // 置顶只为过核验：过了就还回去，别让窗口挡在用户眼前。
-      // 但**不能 hide** —— 页面重新隐藏会变回 hidden，后面的点击事件会被丢掉。
-      if (typeof view.releaseTopmost === "function") {
-        try { view.releaseTopmost(); } catch (_) { /* 忽略 */ }
-      }
-      trace("可交互核验：安静显示仍 hidden，已改用真显示通过");
-      return true;
-    }
-    trace("可交互核验失败（真显示）：", loud.seen);
-    if (typeof view.hideQuiet === "function") { try { view.hideQuiet(); } catch (_) {} }
-    return false;
-  }
-  trace("可交互核验失败：", quiet.seen);
+  // 非采集互动不允许把执行窗口弹到屏幕上；后台页面不可见时就停止本次动作。
+  trace("可交互核验失败（保持后台，不弹窗）：", quiet.seen);
+  if (typeof view.hideQuiet === "function") { try { view.hideQuiet(); } catch (_) {} }
   return false;
 }
 
-async function likeOnCurrentPageInner(view) {
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const sc = await viewScale(view);   // CSS px → DIP，缩放屏上不换算就点在窗口外
-  // 每轮结束都会把窗口收回隐藏，页面被暂停；重新可见后浏览器不会自动续播。
-  // 暂停态的点赞处理器会直接短路（真机实测：事件已进页 1/1/1、按钮也命中，
-  // 但平台没有任何回执），所以点之前先把这一屏放起来。
-  try {
-    const resume = await evaluate(view, `(() => {
-      const v = document.querySelector('video');
-      if (!v) return 'no-video';
-      if (!v.paused) return 'playing';
-      try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) { /* 忽略 */ }
-      return 'resumed';
-    })()`, 5000).catch(() => null);
-    if (resume === "resumed") await sleep(900);
-    // 自动播放策略可能把 play() 拦下来：静音后再试一次（采集页本来就不可见，静音无感）。
-    const playing = await evaluate(view, `(() => {
-      const v = document.querySelector('video');
-      return v ? !v.paused : null;
-    })()`, 4000).catch(() => null);
-    if (playing === false) {
-      await evaluate(view, `(() => {
-        const v = document.querySelector('video');
-        if (!v) return false;
-        try { v.muted = true; const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) { /* 忽略 */ }
-        return true;
-      })()`, 4000).catch(() => null);
-      await sleep(700);
-    }
-  } catch (e) { /* 续播失败不影响后续判定 */ }
-  // 推荐流的操作栏（点赞/评论/收藏）是鼠标移入才展开的：不先 hover，
-  // 探针只能摸到上一条视频残留的按钮（rect 在视口外），点过去什么都不会发生。
-  try {
-    const vw = (sc.vp && sc.vp.w) || 1280, vh = (sc.vp && sc.vp.h) || 900;
-    const hover = (fx) => view.webContents.sendInputEvent({
-      type: "mouseMove", x: Math.round(vw * fx * sc.x), y: Math.round(vh * 0.5 * sc.y),
-    });
-    hover(0.5);
-    await sleep(450);
-    hover(0.78);
-    await sleep(350);
-  } catch (e) { /* 悬停失败不影响后续判定 */ }
-  let info = null;
-  // 详情页/浮层首屏先出骨架，最多等 12s 再判定「没有按钮」
-  for (let i = 0; i < 12; i++) {
-    try {
-      info = await evaluate(view, LIKE_PROBE_JS, 15000);
-    } catch (e) {
-      info = null;
-    }
-    if (info && info.found) break;
-    await sleep(1000);
-  }
-  if (!info || !info.found) {
-    // 带 count/rects/viewport：能直接看出是「页面上压根没有按钮」还是
-    // 「有按钮但全落在视口外」，这两种修法完全不同。
-    const brief = info ? { count: info.count, rects: info.rects,
-                           viewport: info.viewport, e2e: info.e2e } : null;
-    return { note: "no-button", liked: false, found: false, title: "",
-             detail: JSON.stringify(brief || {}).slice(0, 300) };
-  }
-  if (info.already) {
-    return { note: "already-liked", liked: false, found: true, title: info.title, detail: "" };
-  }
-  if (info.hitOk === false) {
-    // 命中测试没过：按钮上方压着别的东西（播放器渐变层/暂停遮罩），这样点下去
-    // 点在遮罩上，按钮收不到事件 —— 就是「click-no-effect」最常见的原因。
-    // 先在画面上轻点一下把遮罩收掉，再重新探一次，别对着遮罩盲点。
-    const yy = Math.max(60, info.y - 240);
-    const ax = Math.round(info.x * sc.x), ay = Math.round(yy * sc.y);
-    try {
-      view.webContents.sendInputEvent({ type: "mouseMove", x: ax, y: ay,
-                                        button: "left", clickCount: 1 });
-      await sleep(140);
-      view.webContents.sendInputEvent({ type: "mouseDown", x: ax, y: ay,
-                                        button: "left", clickCount: 1 });
-      view.webContents.sendInputEvent({ type: "mouseUp", x: ax, y: ay,
-                                        button: "left", clickCount: 1 });
-    } catch (e) { /* 忽略 */ }
-    await sleep(900);
-    const again = await evaluate(view, LIKE_PROBE_JS, 10000).catch(() => null);
-    if (again && again.found) info = again;
-  }
-  // 接口监听先挂上（幂等）：DOM 不变的点赞只能靠回执确认
-  await evaluate(view, DIGG_HOOK_JS, 8000).catch(() => null);
-  const diggSeen = (await evaluate(view, "(window.__diggLog || []).length", 8000)
-    .catch(() => 0)) || 0;
-  const before = String(info.sig || "");
-  const px = Math.round(Number(info.x || 0) * sc.x);
-  const py = Math.round(Number(info.y || 0) * sc.y);
-  trace("点赞点击:", `css=${info.x},${info.y}`, `dip=${px},${py}`,
-        `scale=${sc.x.toFixed(3)}`, `vp=${sc.vp ? sc.vp.w + "x" + sc.vp.h : "-"}`,
-        `box=${sc.box ? sc.box.width + "x" + sc.box.height : "-"}`);
-  // 真实鼠标事件（isTrusted=true）：脚本合成 click 会被点赞处理器忽略
-  const send = (type) => {
-    try {
-      view.webContents.sendInputEvent({ type, x: px, y: py,
-                                        button: "left", clickCount: 1 });
-    } catch (e) { /* 忽略 */ }
+function desktopClipboard() {
+  const { clipboard } = require("electron");
+  return {
+    read: () => {
+      if (clipboard.availableFormats().some(format =>
+        !["text/plain", "text/html", "text/rtf", "image/png", "image/bmp"].includes(format))) {
+        throw new Error("Unsupported clipboard formats must be preserved");
+      }
+      return {text:clipboard.readText(),html:clipboard.readHTML(),rtf:clipboard.readRTF(),image:clipboard.readImage()};
+    },
+    write: text => clipboard.writeText(text),
+    readText: () => clipboard.readText(),
+    restore: saved => clipboard.write({text:saved.text,html:saved.html,rtf:saved.rtf,
+      ...(saved.image.isEmpty()?{}:{image:saved.image})}),
   };
-  // 点之前清空事件探针：点完读它，就能分清「事件没进页面」还是「平台不认」。
-  await evaluate(view, INPUT_SPY_JS, 8000).catch(() => null);
-  send("mouseMove");
-  await sleep(120);
-  send("mouseDown");
-  await sleep(60);
-  send("mouseUp");
-  let verdict = { ok: false, failed: false };
-  for (let i = 0; i < 8; i++) {
-    await sleep(500);
-    let now = null;
-    try { now = await evaluate(view, LIKE_PROBE_JS, 10000); } catch (e) { now = null; }
-    if (now && now.found && now.already === true && info.already !== true
-        && String(now.sig || "") !== before) {
-      return { note: "liked", liked: true, found: true,
-               title: String(now.title || ""), detail: "按钮已切换为已赞状态" };
-    }
-    const ent = await evaluate(view, "(window.__diggLog || []).slice(" + diggSeen + ")",
-      8000).catch(() => null);
-    verdict = classifyDiggReceipts(ent);
-    if (verdict.ok) {
-      return { note: "liked", liked: true, found: true, title: String(info.title || ""),
-               detail: "点赞接口回执 status_code=0" };
-    }
-    if (verdict.failed) break;   // 平台明确拒了，再点也是白点
-  }
-  const why = verdict.failed
-    ? `平台拒绝（status_code=${verdict.code}，HTTP ${verdict.status}）`
-    : (verdict.note === "no-status-code" ? "有请求但没解析出结果" : "点击后计数/样式未变化");
-  const evt = await evaluate(view, "window.__likeInput || null", 6000).catch(() => null);
-  const evtText = evt
-    ? `事件 win=${evt.wd}/${evt.wu}/${evt.wc} doc=${evt.dd}/${evt.du}/${evt.dc}` +
-      ` vis=${evt.vis || "?"} 播放器=${evt.hasVideo ? (evt.paused ? "暂停" : "播放中") : "无视频"}` +
-      `${evt.login ? " 登录框弹出" : ""}${evt.last ? " " + evt.last : ""}`
-    : "事件 未读到";
-  return { note: "click-no-effect", liked: false, found: true, title: info.title,
-           detail: `${why}｜命中${info.hitOk === false
-             ? "被遮挡:" + String(info.hitCls || "?") : "按钮"}｜${evtText}${Array.isArray(info.rect)
-             ? "｜rect=" + info.rect.join(",") : ""}｜el=${String(info.html || "").slice(0, 90)}`
-             .replace(/\s+/g, "") };
 }
 
-/**
- * 真实鼠标点开精选页的一张卡片，等详情层出现（判据：点赞控件出现）。
- *
- * 为什么必须 sendInputEvent：脚本合成 click 是 isTrusted=false，抖音的点击
- * 处理器不认（真机实测：URL 不变、无新窗口请求）。这里点一下真鼠标，
- * 再轮询 LIKE_PROBE_JS 直到操作栏出来。
- */
-async function clickCardToDetail(view) {
-  const cand = await evaluate(view, CARD_PROBE_JS, 15000).catch(() => null);
-  if (!cand || !cand.found) return { clicked: false, likeReady: false, note: "no-card" };
-  if (cand.key && warmupLiked.has(cand.key)) {
-    trace("跳过重复视频:", String(cand.key).slice(0, 120));
-    return { clicked: false, likeReady: false, note: "duplicate-card", key: cand.key };
-  }
-  const before = await evaluate(view, "location.href", 8000).catch(() => "");
-  const sc = await viewScale(view);   // CSS px → DIP（缩放屏必换）
-  const px = Math.round(cand.x * sc.x);
-  const py = Math.round(cand.y * sc.y);
-  const send = (type) => {
-    try {
-      view.webContents.sendInputEvent({ type, x: px, y: py,
-                                        button: "left", clickCount: 1 });
-    } catch (e) { /* 忽略 */ }
-  };
-  trace("点卡片进详情:", `css=${cand.x},${cand.y}`, `dip=${px},${py}`,
-        `scale=${sc.x.toFixed(3)}`, `size=${cand.w}x${cand.h}`,
-        `hit=${cand.hitCls || "-"}`, `cls=${cand.cls || "-"}`);
-  send("mouseMove");
-  await new Promise((r) => setTimeout(r, 160));
-  send("mouseDown");
-  await new Promise((r) => setTimeout(r, 90));
-  send("mouseUp");
-  let url = before;
-  for (let i = 0; i < 14; i++) {
-    await new Promise((r) => setTimeout(r, 600));
-    let probe = null;
-    try { probe = await evaluate(view, LIKE_PROBE_JS, 10000); } catch (e) { probe = null; }
-    if (probe && probe.found) {
-      const now = String(probe.url || url);
-      // 把按钮的真实位置/候选数/视口一起打出来：点赞点不中时，凭这一行就能判断
-      // 是「取了屏幕外那个」还是「被遮罩挡住」。
-      trace("详情层已开:", `rect=${(probe.rect || []).join(",")}`,
-            `候选=${probe.count}`, `vp=${(probe.viewport || []).join("x")}`,
-            `命中=${probe.hitOk ? "按钮" : String(probe.hitCls || "?")}`);
-      return { clicked: true, likeReady: true, url: now, changed: now !== before,
-               note: "detail", hitCls: cand.hitCls || "", key: cand.key || "" };
-    }
-    const href = await evaluate(view, "location.href", 8000).catch(() => url);
-    if (href) url = String(href);
-  }
-  return { clicked: true, likeReady: false, url, changed: url !== before,
-           note: "no-like", hitCls: cand.hitCls || "", key: cand.key || "" };
+function sendWarmupAdvanceScroll(view, width, height) {
+  view.webContents.sendInputEvent({type:"mouseWheel", x:Math.round(width * 0.48),
+    y:Math.round(height * 0.5), deltaY:Math.round(height * 0.72),
+    wheelTicksY:4, canScroll:true});
 }
 
-/** 养号：真实浏览（滚动/停留），点赞受配额约束 */
 async function warmupWatch(cmd) {
   const scrolls = Math.max(1, Math.min(parseInt(cmd.scrolls, 10) || 6, 20));
   const deadlineMs = Math.max(0, Number(cmd.deadlineMs) || 0);
@@ -4589,20 +4590,196 @@ async function warmupWatch(cmd) {
   const dwell = Math.max(400, Math.min(parseInt(cmd.dwellMs, 10) || 1800, 30000));
   const likeMax = Math.max(0, Math.min(parseInt(cmd.likeMax, 10) || 0, 5));
   const likeProb = Math.max(0, Math.min(parseFloat(cmd.likeProbability) || 0, 100));
+  const collectProb = Math.max(0, Math.min(Number(cmd.collectProbability) || 0, 100));
+  const shareProb = Math.max(0, Math.min(Number(cmd.shareProbability) || 0, 100));
+  const keywords = (Array.isArray(cmd.titleKeywords) ? cmd.titleKeywords : [])
+    .map(word => String(word).normalize("NFKC").toLowerCase().trim()).filter(Boolean);
+  const persona = !!(cmd.persona && Object.keys(cmd.persona).length);
+  const filtered = keywords.length > 0 || persona;
+  const writesBlocked = !String(cmd.accountId || "").trim();
   return withView(4000, async (view) => {
     const { createCommandControl } = require("./command-control");
     const commandId = String(cmd.id || "offline-warmup");
+    const commandTag = JSON.stringify(commandId);
     let reportedVideo = "";
+    let watching = false;
+    let judging = false;
+    const runJudgment = async () => {
+      if (judging) return;
+      judging = true;
+      try {
+        const pending = await evaluate(view, `(() => {
+          const req = window.__warmupJudgeRequest;
+          if (!req || req.sent || Date.now() >= req.until || window.__warmupStop ||
+              window.__warmupCommandId !== ${commandTag} ||
+              document.querySelector('[data-e2e="feed-active-video"]')?.getAttribute('data-e2e-vid') !== req.videoId)
+            return null;
+          req.sent = true;
+          return req;
+        })()`, 900).catch(() => null);
+        if (!watching || !pending || control.stopped) return;
+        const { videoId, title, until } = pending;
+        const verdict = await request("POST", "/desktop/warmup-judge", {id:commandId, videoId, title});
+        if (!watching || control.stopped) return;
+        await evaluate(view, `(() => {
+          const req = window.__warmupJudgeRequest;
+          if (window.__warmupCommandId === ${commandTag} && req?.videoId === ${JSON.stringify(videoId)} &&
+              req.until === ${until} && Date.now() < req.until) {
+            req.matched = ${JSON.stringify(typeof verdict?.matched === "boolean" ? verdict.matched : null)};
+            req.done = true;
+          }
+        })()`, 900).catch(() => null);
+      } finally {
+        judging = false;
+      }
+    };
+    const runActions = async () => {
+      const pending = await evaluate(view, `(() => {
+        const request = window.__warmupActionRequest;
+        if (!request || request.sent || Date.now() >= request.until || window.__warmupStop ||
+            window.__warmupCommandId !== ${commandTag}) return null;
+        request.sent = true;
+        return request;
+      })()`, 1000).catch(() => null);
+      if (!watching || !pending || !/^\d{6,}$/.test(pending.videoId)) return;
+      const { videoId, until } = pending;
+      const current = `window.__warmupCommandId === ${commandTag} &&
+        !window.__warmupStop && Date.now() < ${until} &&
+        window.__warmupActionRequest?.videoId === ${JSON.stringify(videoId)} &&
+        !(${FIND_LIVE_FEED_JS}) &&
+        !document.querySelector('#captcha_container,[data-e2e="verify-dialog"],#login-pannel,[data-e2e="login-guide"],.login-mask') &&
+        document.querySelector('[data-e2e="feed-active-video"]')?.getAttribute('data-e2e-vid') === ${JSON.stringify(videoId)}`;
+      const active = () => watching && !control.stopped && Date.now() < until;
+      const probe = script => active()
+        ? evaluate(view, `(() => (${current}) ? (${script}) : null)()`, 950).catch(() => null)
+        : null;
+      const result = {};
+      const shown = (pending.like || pending.collect) && !writesBlocked && !view.isShown?.() && !!view.showQuiet?.();
+      const interact = async (type, outcomes) => {
+        if (writesBlocked) return outcomes.blocked;
+        if (!active()) return outcomes.unconfirmed;
+        const state = require("./live-platform").stateProbe(type, { feedVideoId: videoId });
+        const before = await probe(state);
+        if (before?.already) return outcomes.already;
+        if (!before?.hit) return outcomes.missing;
+        const latest = await request("GET", "/desktop/command-status/" + encodeURIComponent(commandId));
+        if (latest?.cancelled !== false || !active()) return outcomes.unconfirmed;
+        const point = await probe(state);
+        if (point?.already) return outcomes.already;
+        if (!point?.hit || !active()) return outcomes.unconfirmed;
+        const bounds = view.getContentBounds?.();
+        const event = { x: Math.round(point.x * (bounds?.width || point.width) / point.width),
+          y: Math.round(point.y * (bounds?.height || point.height) / point.height), button: "left", clickCount: 1 };
+        const key = JSON.stringify([accountKey(cmd.accountId), videoId, type]);
+        if (warmupAttempted.has(key)) return outcomes.unconfirmed;
+        warmupAttempted.add(key);
+        if (warmupAttempted.size > 5000) warmupAttempted.delete(warmupAttempted.values().next().value);
+        for (const eventType of ["mouseMove", "mouseDown", "mouseUp"]) {
+          view.webContents.sendInputEvent({type:eventType, ...event});
+        }
+        let confirmed = false;
+        for (let attempt = 0; attempt < 8 && active(); attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          const after = await probe(state);
+          if (after?.already && confirmed) return outcomes.success;
+          confirmed = !!after?.already;
+        }
+        return outcomes.unconfirmed;
+      };
+      try {
+        if (pending.copy) {
+          result.linkCopy = writesBlocked ? "blocked" : "unconfirmed";
+          if (!writesBlocked && shareProb && await probe("true") && active()) {
+            try {
+              const clipboard = desktopClipboard();
+              // 同步完成快照、写入、回读和还原，避免同一主进程内的账号相互覆盖。
+              const before = clipboard.read();
+              const url = "https://www.douyin.com/video/" + videoId;
+              let copied = false;
+              try {
+                clipboard.write(url);
+                copied = clipboard.readText() === url;
+              } finally {
+                clipboard.restore(before);
+              }
+              if (copied) result.linkCopy = "copied";
+            } catch (_) { /* 无法保留原剪贴板内容或核验写入时，不计成功 */ }
+          }
+        }
+        if (pending.like && (likeProb || likeMax)) result.like = await interact("like-video", {
+          blocked:"write-blocked", unconfirmed:"unconfirmed", missing:"no-button",
+          already:"already-liked", success:"liked",
+        });
+        if (pending.collect && collectProb) result.collection = await interact("favorite-video", {
+          blocked:"blocked", unconfirmed:"unconfirmed", missing:"control_missing",
+          already:"already", success:"collected",
+        });
+      } finally {
+        if (shown) view.hideQuiet?.();
+        await evaluate(view, `(() => {
+          const request = window.__warmupActionRequest;
+          if (window.__warmupCommandId === ${commandTag} && request?.videoId === ${JSON.stringify(videoId)} &&
+              request.until === ${until}) request.result = ${JSON.stringify(result)};
+        })()`, 950).catch(() => null);
+      }
+    };
+    const recoverSwitch = async () => {
+      const point = await evaluate(view, `(() => {
+        const pending = window.__warmupSwitchRequest;
+        if (!pending || pending.sent || Date.now() >= pending.until || window.__warmupStop ||
+            window.__warmupCommandId !== ${commandTag} ||
+            document.querySelector('#captcha_container,[data-e2e="verify-dialog"],#login-pannel,[data-e2e="login-guide"],.login-mask')) return null;
+        const active = document.querySelector('[data-e2e="feed-active-video"]');
+        const id = active?.getAttribute('data-e2e-vid') || '';
+        const live = !!(${FIND_LIVE_FEED_JS});
+        if (pending.startedLive ? !live : (live || !active || id !== pending.videoId)) return null;
+        pending.sent = true;
+        return {width:window.innerWidth, height:window.innerHeight, startedLive:pending.startedLive,
+          incomplete:pending.incomplete, strategy:pending.strategy, attempt:pending.attempt};
+      })()`, 1500).catch(() => null);
+      if (!watching || !point || point.width < 2 || point.height < 2) return;
+      const bounds = view.getContentBounds?.();
+      const width = bounds?.width || point.width;
+      const height = bounds?.height || point.height;
+      const shown = !view.isShown?.() && !!view.showQuiet?.();
+      try {
+        if (point.strategy === "exit-live") {
+          view.webContents.sendInputEvent({type:"keyDown", keyCode:"ESC"});
+          view.webContents.sendInputEvent({type:"keyUp", keyCode:"ESC"});
+        } else if (point.strategy === "next-arrow") {
+          await evaluate(view, CLICK_FEED_NEXT_JS, 2500).catch(() => false);
+        } else if (point.strategy === "down" || point.strategy === "page-down") {
+          const keyCode = point.strategy === "down" ? "DOWN" : "PAGEDOWN";
+          view.webContents.sendInputEvent({type:"keyDown", keyCode});
+          view.webContents.sendInputEvent({type:"keyUp", keyCode});
+        } else {
+          sendWarmupAdvanceScroll(view, width, height);
+        }
+        const reason = point.startedLive ? "养号跳过直播" : point.incomplete ? "养号跳过加载不完整的视频" : "养号切换等待超时";
+        trace(reason + "，恢复方式 " + point.strategy + "（第 " + point.attempt + " 次）:", commandId);
+        if (shown) await new Promise(resolve => setTimeout(resolve, 400));
+      } finally {
+        if (shown) view.hideQuiet?.();
+      }
+    };
     const control = createCommandControl({
       check: async () => {
         const status = await request("GET", "/desktop/command-status/" + encodeURIComponent(commandId));
         if (status?.cancelled) return status;
         if (!/^https:\/\//.test(view.webContents.getURL()) || view.webContents.isLoadingMainFrame()) return status;
+        if (watching && persona) void runJudgment().catch(() => {});
+        if (watching && (likeProb || likeMax || collectProb || shareProb)) await runActions().catch(error => {
+          trace("养号互动核验失败:", String(error?.message || error).slice(0, 100));
+        });
+        if (watching) await recoverSwitch().catch(error => {
+          trace("养号滚动恢复失败:", String(error?.message || error).slice(0, 100));
+        });
         const progress = await evaluate(view, `(() => {
           const current = document.querySelector('[data-e2e="feed-active-video"]');
           const video = current && current.querySelector('video');
-          if (window.__warmupCommandId !== ${JSON.stringify(commandId)} || window.__warmupStop ||
-              !video || video.paused || video.readyState < 2 || video.currentTime < 0.1) return null;
+          if (window.__warmupCommandId !== ${commandTag} || window.__warmupStop ||
+              !video || window.__warmupProgress?.videoId !== current.getAttribute('data-e2e-vid') ||
+              video.paused || video.readyState < 2 || video.currentTime < 0.1) return null;
           return {videoId:current.getAttribute('data-e2e-vid'), firstVideoAt:window.__warmupFirstVideoAt};
         })()`, 1500).catch(() => null);
         if (progress?.videoId && progress.videoId !== reportedVideo) {
@@ -4653,22 +4830,35 @@ async function warmupWatch(cmd) {
     control.check();
     await wait(evaluate(view, `(() => {
       if (window.__warmupReleasePause) window.__warmupReleasePause();
-      window.__warmupCommandId = ${JSON.stringify(commandId)};
+      window.__warmupCommandId = ${commandTag};
       window.__warmupStop = false;
+      window.__warmupSwitchRequest = null;
+      window.__warmupActionRequest = null;
+      window.__warmupJudgeRequest = null;
       window.__warmupFirstVideoAt = 0;
       window.__warmupProgress = {phase:'opening', startedAt:Date.now()};
       return true;
     })()`, 3000));
-    await wait(evaluate(view, DIGG_HOOK_JS, 8000).catch((e) => {
-      trace("点赞监听注入失败:", String((e && e.message) || e).slice(0, 100));
-    }));
     const js = WARMUP_JS
       .replace("__SCROLLS__", String(scrolls))
       .replace("__DWELL__", String(dwell))
       .replace("__LIKE_MAX__", String(likeMax))
       .replace("__LIKE_PROB__", String(likeProb))
+      .replace("__COLLECT_PROB__", String(collectProb))
+      .replace("__SHARE_PROB__", String(shareProb))
+      .replace("__TITLE_KEYWORDS__", () => JSON.stringify(keywords))
+      .replace("__HAS_PERSONA__", String(persona))
       .replace("__DEADLINE__", String(deadlineMs));
-    const page = await wait(evaluate(view, js, Math.min(180000, scrolls * dwell + 30000)));
+    let page;
+    const timeUntilDeadline = deadlineMs ? Math.max(1000, deadlineMs - Date.now() + 1000) : Infinity;
+    const evaluationMs = filtered ? Math.min(8 * 60 * 60 * 1000 + 1000, timeUntilDeadline) :
+      Math.min(230000, scrolls * (dwell + 6500) + 65000, timeUntilDeadline);
+    watching = true;
+    try {
+      page = await wait(evaluate(view, js, evaluationMs));
+    } finally {
+      watching = false;
+    }
     control.check();
     if (page.stopped) return {ok:false,stopped:true,error:"已手动停止"};
     if (page.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
@@ -4677,74 +4867,10 @@ async function warmupWatch(cmd) {
       if (!page.actions?.length) return { ok: false, error: "页面脚本报错：" + page.error, url: page.url };
     }
     const acts = page.actions || [];
-    let liked = page.liked || 0;
-    let detailNote = "";
-    let detailTitle = "";
-    let likePath = "";
-    // 写确认来自任务本身：用户在养号页设了点赞概率、点了开始，目标就是当前正在播放的这一屏。
-    // 这里只拦「连执行账号都没有」的调用。以前用 rejectLiveAction 无条件拦 like-video，
-    // 结果是这条路径整条变成死代码：概率 100% 也 0 赞，日志还只写「未尝试」，看不出是被拦了。
-    const writesBlocked = !String(cmd.accountId || "").trim();
-    if (!writesBlocked && (likeProb > 0 || likeMax > 0) && (page.needDetail || 0) > 0 && liked === 0
-        && (!deadlineMs || Date.now() + 25000 < deadlineMs)) {
-      let out = null;
-      // 首选在当前信息流这一屏直接点：推荐流点赞按钮就在右侧操作栏、已在视口内，
-      // 少一次跳转也就少一次被详情浮层/骨架挡住的机会。点不动才走详情页。
-      try { out = await likeOnCurrentPage(view); } catch (e) { out = null; }
-      if (out && out.found) {
-        likePath = "feed";
-        trace("信息流点赞:", page.url || "", "→", out.note, out.detail || "");
-      } else {
-        out = null;
-        const candidates = (page.videoLinks || []).filter(u => !warmupLiked.has(u));
-        if (candidates[0]) {
-          // 有直链：直接打开详情页
-          try {
-            await loadPage(view, candidates[0], 2600);
-            out = await likeOnCurrentPage(view);
-            if (out.liked || out.found) warmupLiked.add(candidates[0]);
-            likePath = "detail";
-            trace("详情页点赞:", candidates[0], "→", out.note, out.detail || "");
-          } catch (e) {
-            detailNote = "detail-error:" + String((e && e.message) || e).slice(0, 60);
-          }
-        } else {
-          // 精选页是单页应用，卡片没有 /video/ 链接 —— 用真实鼠标点开卡片
-          // （浮层/详情页），操作栏出来后在同一页把赞点掉。
-          const card = await clickCardToDetail(view);
-          if (card && card.likeReady) {
-            out = await likeOnCurrentPage(view);
-            if (card.key && (out.liked || out.found)) warmupLiked.add(card.key);
-            likePath = "detail";
-            trace("点卡片进详情点赞:", card.url || "", "→", out.note, out.detail || "");
-          } else {
-            detailNote = card && card.clicked ? "no-like-after-click" : "no-video-link";
-            trace("点卡片未进详情:", JSON.stringify(card || {}).slice(0, 200));
-          }
-        }
-      }
-      if (out) {
-        detailNote = out.note;
-        detailTitle = out.title;
-        if (out.liked) liked += 1;
-      }
-      // 把「掷中了但没点成」的那一屏标成真实结果，后端统计才不是「无点赞按钮」一堆。
-      const idx = acts.findIndex(a => a.like === "need-detail");
-      if (idx >= 0) {
-        acts[idx] = { ...acts[idx],
-          like: liked > 0
-            ? (likePath === "feed" ? "liked" : "liked-in-detail")
-            : (detailNote || "no-button"),
-          caption: detailTitle || acts[idx].caption };
-      }
-    }
-    for (const act of acts) {
-      if (act.like === "need-detail") act.like = writesBlocked ? "write-blocked" : "not-attempted";
-    }
-    return { ok: true, actions: acts, liked, likeProbability: likeProb,
-             likePath: likePath || null,
-             ...(page.error ? {browseError:page.error} : {}),
-             detailLike: detailNote || null, probe: page.probe || null, url: page.url };
+    const liked = acts.filter(action => action.like === "liked").length;
+    return {ok:true, actions:acts, liked, filteredOut:page.filteredOut || 0,
+      judgeUnavailable:page.judgeUnavailable || 0, likePath:liked ? "feed" : null,
+      ...(page.error ? {browseError:page.error} : {}), probe:page.probe || null, url:page.url};
     } catch (error) {
       if (error?.code === "COMMAND_STOPPED") return {ok:false,stopped:true,error:error.message};
       throw error;
@@ -4848,7 +4974,6 @@ async function runCommand(cmd) {
       const view = getWorker(cmd.accountId);
       liveViews.add(view);
       try {
-        const { clipboard } = require("electron");
         const result = await live.executeLive(cmd, {
           currentUrl: () => view.webContents.getURL(),
           evaluate: code => evaluate(view, code, 8000),
@@ -4861,6 +4986,8 @@ async function runCommand(cmd) {
           // 自动回复/监控（monitor）没有审核台面板，等的不是首帧而是一帧可见渲染，
           // 否则每个动作都会在最后一步被判 live_preview_not_*。
           ensureActionable: () => visibleForAction(view),
+          locateCommentLikeTarget: targetId => locateCommentLikeTarget(view, targetId,
+            () => liveViews.has(view) && !!live.scopeFor(cmd)),
           phase: phase => liveDashboardHooks?.phase(cmd, phase),
           click: async (x,y) => {
             if(!liveViews.has(view)||!live.scopeFor(cmd))throw new Error("Live command stopped or authorization expired");
@@ -4878,18 +5005,7 @@ async function runCommand(cmd) {
             ()=>liveViews.has(view)&&!!live.scopeFor(cmd)),
           uploadImage: (command,selector) => require('./live-media').uploadImage(view.webContents,command,selector,
             ()=>liveViews.has(view)&&!!live.scopeFor(cmd)),
-          clipboard: {
-            read: () => {
-              if(clipboard.availableFormats().some(format=>!["text/plain","text/html","text/rtf","image/png","image/bmp"].includes(format))) {
-                throw new Error("Unsupported clipboard formats must be preserved");
-              }
-              return {text:clipboard.readText(),html:clipboard.readHTML(),rtf:clipboard.readRTF(),image:clipboard.readImage()};
-            },
-            write: text => clipboard.writeText(text),
-            readText: () => clipboard.readText(),
-            restore: saved => clipboard.write({text:saved.text,html:saved.html,rtf:saved.rtf,
-              ...(saved.image.isEmpty()?{}:{image:saved.image})}),
-          },
+          clipboard: desktopClipboard(),
         });
         return require('./leadgen-extensions').describeResult(result);
       } finally { liveViews.delete(view); }
@@ -5032,8 +5148,14 @@ async function runOne(cmd) {
   const key = accountKey(cmd.accountId);
   try {
     let result, hardTimer;
-    const hardTimeoutMs=cmd.type==='watch-video' && Number.isFinite(Number(cmd.seconds))
+    let hardTimeoutMs=cmd.type==='watch-video' && Number.isFinite(Number(cmd.seconds))
       ? Math.max(6*60*1000,(Math.max(0,Math.min(3600,Number(cmd.seconds)))+120)*1000) : 6*60*1000;
+    if (cmd.type === "inspect-video" || cmd.type === "watch-video") hardTimeoutMs = 8 * 60 * 60 * 1000;
+    if (cmd.type === "search-videos") hardTimeoutMs = 8 * 60 * 60 * 1000;
+    if (cmd.type === "warmup-watch" && (cmd.titleKeywords?.length || cmd.persona?.aiRole || cmd.persona?.aiPrompt || cmd.persona?.aiGoal)) {
+      const remainingMs = Math.min(8 * 60 * 60 * 1000, Number(cmd.deadlineMs) - Date.now());
+      if (remainingMs > 0) hardTimeoutMs = Math.max(hardTimeoutMs, remainingMs + 20000);
+    }
     try {
       result = await Promise.race([
         runCommand(cmd),

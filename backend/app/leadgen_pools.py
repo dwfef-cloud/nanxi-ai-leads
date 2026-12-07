@@ -145,7 +145,7 @@ def init_pool(db_path, task_id: str, kind: str, values: Any, resume: bool = Fals
 
 
 def claim_keyword(db_path, task_id: str, account_id: str, reuse_active: bool = False) -> dict:
-    """账号领取一个搜索关键词。重复领取（续跑）返回同一关键词。"""
+    """返回全局搜索词列表；未设置专属词的账号共享完整列表。"""
     task_id = str(task_id or "").strip()
     account_id = str(account_id or "").strip()
     if not task_id or not account_id:
@@ -154,24 +154,12 @@ def claim_keyword(db_path, task_id: str, account_id: str, reuse_active: bool = F
         _ensure(con)
         payload = _load(con, task_id, "keyword")
         items = (payload or {}).get("items") or []
-        for it in items:
-            if it.get("claimed_by") == account_id and it.get("status") == "claimed":
-                return {"keyword": it["value"], "resumed": True}
-        for it in items:
-            if it.get("status") == "pending":
-                # 兜底：历史池里若还留着纯标点项，跳过而不是让账号去搜它
-                if not _meaningful(it.get("value")):
-                    continue
-                it["status"] = "claimed"
-                it["claimed_by"] = account_id
-                _save(con, task_id, "keyword", payload)
-                return {"keyword": it["value"], "resumed": False}
-        if reuse_active:
-            # 池已空：允许多账号共用已领取的关键词（壳的 reuseActive 语义）
-            for it in items:
-                if it.get("status") == "claimed" and _meaningful(it.get("value")):
-                    return {"keyword": it["value"], "resumed": True, "shared": True}
-        return {"error": "搜索关键词已用完，请在任务配置中补充关键词"}
+        # 全局词不是多账号间的分配池：每个账号都应搜索完整词表。
+        # 历史池可能仍包含标点脏值，返回前统一清洗并保持配置顺序。
+        values = _clean_values([it.get("value") for it in items if isinstance(it, dict)])
+        if not values:
+            return {"error": "请在任务配置中补充全局搜索关键词"}
+        return {"keyword": ", ".join(values), "resumed": bool(reuse_active), "shared": True}
 
 
 def release_pool(db_path, task_id: str, kind: str, preserve: bool = True) -> dict:

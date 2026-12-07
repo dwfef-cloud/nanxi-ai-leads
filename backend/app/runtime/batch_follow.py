@@ -716,14 +716,33 @@ def start_batch(db_path, payload: Any) -> dict:
     return batch_runner.start(db_path, data)
 
 
-def stop_batch(payload: Any) -> dict:
-    """停止一次正在跑的批量执行（已开始的单条会走完，未领取的不再领）。"""
+def stop_batch(db_path, payload: Any) -> dict:
+    """Stop requested runs, or all active runs when no IDs are supplied."""
     from app.runtime import batch_runner
 
-    run_id = str((payload or {}).get("runId") or "").strip()
-    if not run_id:
-        return {"ok": False, "reason": "缺少运行编号"}
-    return {"ok": batch_runner.stop(run_id), "runId": run_id}
+    data = payload if isinstance(payload, Mapping) else {}
+    requested = data.get("runIds")
+    if not isinstance(requested, list):
+        requested = [data.get("runId")] if data.get("runId") else []
+    run_ids = list(dict.fromkeys(str(value).strip() for value in requested if str(value or "").strip()))
+    if not run_ids:
+        ensure_tables(db_path)
+        with _connect(db_path) as con:
+            run_ids = [str(row[0]) for row in con.execute(
+                "SELECT id FROM batch_follow_runs WHERE status IN "
+                "('running','paused','pending','preparing','queued')").fetchall()]
+    if not run_ids:
+        return {"ok": False, "reason": "当前没有可停止的批量任务", "stopped": 0}
+
+    requested_stop, reconciled = [], []
+    for run_id in run_ids:
+        if batch_runner.stop(run_id):
+            requested_stop.append(run_id)
+        elif batch_runner.mark_stale_stopped(db_path, run_id):
+            reconciled.append(run_id)
+    stopped = len(requested_stop) + len(reconciled)
+    return {"ok": stopped > 0, "stopped": stopped, "requested": requested_stop,
+            "reconciled": reconciled, "runIds": run_ids}
 
 
 def runtime_state(db_path) -> dict:
@@ -737,6 +756,9 @@ def runtime_state(db_path) -> dict:
     就是 0 —— 0 是事实，不是占位。
     """
     ensure_tables(db_path)
+    from app.runtime import batch_runner
+
+    batch_runner.reconcile_stale_runs(db_path)
     con = _connect(db_path)
     try:
         rows = con.execute(

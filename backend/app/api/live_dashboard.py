@@ -1,12 +1,16 @@
 """A read-only projection over actual execution services; no platform actions."""
 from app import comment_likes
 from app.runtime import registry
-from app.api import task_runner
+from app.api import task_logs, task_runner
 
 
 def snapshot(db_path):
     # Do not swallow transport/service failures as an empty running list.
     ordinary = [*registry.active(), *task_runner.active_records()]
+    for run in ordinary:
+        run["logs"] = task_logs.list_for_run(
+            db_path, run.get("taskId", ""), run.get("accountId", ""),
+            run.get("startedAt", 0), run.get("runId", ""))
     likes = comment_likes.service(db_path).dashboard()
     return {"success": True, "items": likes, "executions": ordinary}
 

@@ -102,5 +102,5 @@ def test_success_path_uses_whitelisted_request(monkeypatch):
                      "webhookUrlFeishu": "https://open.feishu.cn/open-apis/bot/v2/hook/abc"})
     assert d["success"] is True and "飞书" in d["message"]
     assert seen["body"]["msg_type"] == "text"
-    assert seen["body"]["content"]["text"].startswith("【阿里山AI获客】")
+    assert seen["body"]["content"]["text"].startswith("【红豆铺AI获客】")
     assert seen["timeout"] == W.TIMEOUT

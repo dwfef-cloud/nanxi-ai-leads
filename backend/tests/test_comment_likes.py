@@ -93,6 +93,18 @@ def test_live_defaults_closed_and_cannot_use_edited_or_uncached_target(svc, monk
     assert not svc.start(record(svc), mode="live")["success"]
 
 
+def test_live_comment_like_reports_missing_feed_target_without_attempting_write(svc, scoped_like, monkeypatch):
+    from app.execution import live_leadgen
+    monkeypatch.setattr(live_leadgen, "perform", lambda *args, **kwargs: {
+        "ok": False, "status": "skipped", "code": "target_not_found_in_recommend_feed"})
+    item, _, _ = scoped_like
+    item = {**item, "taskId": item["id"]}
+    status, reason = svc._live_attempt(item, "a", {"videoUrl": VIDEO, "liveRef": "123456789",
+        "authorName": "测试作者", "content": "想了解工作流"}, threading.Event())
+    assert status == "failed"
+    assert reason == "推荐沉浸流向下滑动20屏仍未刷到已选视频，未点赞且不会跳转详情页"
+
+
 def test_consumed_scope_disables_live_entry_without_another_attempt(svc, scoped_like):
     import hashlib
     item, config, path = scoped_like
@@ -102,7 +114,7 @@ def test_consumed_scope_disables_live_entry_without_another_attempt(svc, scoped_
     key = hashlib.sha256((config["scopeId"] + ":like-comment").encode()).hexdigest()
     (attempts / (key + ".claim")).write_text("{}", encoding="utf-8")
     assert not svc.live_status()["available"]
-    assert "已使用" in svc.live_status()["note"]
+    assert "已全部尝试" in svc.live_status()["note"]
     assert not svc.start(item, mode="live")["success"]
     assert svc.results({"taskId": item["id"]})["total"] == 0
 
@@ -134,6 +146,47 @@ def test_local_comment_live_plan_requires_exact_readback_and_rejects_ambiguity(s
         svc._live_plan(item, svc.validate(item))
 
 
+def test_live_plan_binds_every_selected_comment_to_cached_platform_ids(svc, scoped_like):
+    item, config, path = scoped_like
+    second = {"videoUrl": VIDEO, "authorName": "另一个作者", "content": "第二条评论", "kind": "main",
+              "platform_ref": "987654321"}
+    with svc.connect() as con:
+        con.execute("INSERT INTO comment_like_samples VALUES(?,?)", ("sample-two", json.dumps(second)))
+    item["configSnapshot"]["commentLikeManualTargets"].append(
+        {"videoUrl": VIDEO, "authorName": second["authorName"], "content": second["content"], "sampleKey": "sample-two"})
+    config["actions"]["like-comment"] = 2
+    config["commentTargets"].append({"videoUrl": VIDEO, "commentId": second["platform_ref"],
+                                      "authorName": second["authorName"], "content": second["content"]})
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    plan = svc._live_plan(item, svc.validate(item))
+
+    assert len(plan["targets"]) == 2
+    assert {target["liveRef"] for target in plan["targets"]} == {"123456789", "987654321"}
+    assert plan["limit"] == 0
+
+
+def test_live_batch_stops_after_failure_and_records_remaining_as_skipped(svc, monkeypatch):
+    first = {"videoUrl": VIDEO, "authorName": "甲", "content": "第一条", "targetKey": "first", "liveRef": "123456789"}
+    second = {"videoUrl": VIDEO, "authorName": "乙", "content": "第二条", "targetKey": "second", "liveRef": "987654321"}
+    attempts = []
+    monkeypatch.setattr(svc, "_live_attempt", lambda item, account, target, stop:
+                        (attempts.append(target["targetKey"]) or ("failed", "平台拒绝")))
+    item = {"id": "live-batch", "taskId": "task", "ownerPid": 1, "mode": "live", "status": "running",
+            "startedAt": 1, "accounts": ["a"], "target": first,
+            "stats": {"commentLikeRunId": "live-batch", "commentLikePlanned": 2, "commentLikeProcessed": 0,
+                      "commentLikeSuccess": 0, "commentLikeAlready": 0, "commentLikeNotFound": 0,
+                      "commentLikeFailed": 0, "commentLikeUncertain": 0, "commentLikeSkipped": 0}}
+    svc._run(item, {"accounts": ["a"], "targets": [first, second], "limit": 0, "low": 1, "high": 1},
+             "success", threading.Event())
+
+    results = svc.results({"taskId": "task", "runId": "live-batch", "limit": 10})["items"]
+    assert attempts == ["first"]
+    assert item["status"] == "failed"
+    assert item["stats"]["commentLikeProcessed"] == 2
+    assert [result["status"] for result in results] == ["skipped", "failed"]
+
+
 def test_scope_preparation_is_read_only_exact_and_never_reauthorizes_existing_file(svc, scoped_like, tmp_path):
     from tools.prepare_comment_like_scope import prepare
     with svc.connect() as con:
@@ -153,7 +206,7 @@ def test_scope_preparation_is_read_only_exact_and_never_reauthorizes_existing_fi
         prepare(svc.db_path, item["id"], output)
     with svc.connect() as con:
         con.execute("DELETE FROM comment_like_samples")
-    with pytest.raises(ValueError, match="platform identity"):
+    with pytest.raises(ValueError, match="无法唯一确认某条评论的平台身份"):
         prepare(svc.db_path, item["id"], tmp_path / "uncached.json")
     assert not (tmp_path / "uncached.json").exists()
 
@@ -171,7 +224,42 @@ def test_scope_preparation_manual_uses_exact_cached_main_comment(svc, scoped_lik
     assert leadgen_pools.load_records(svc.db_path)[item["id"]] == item
 
 
-def test_native_scope_review_binds_config_and_preserves_uncertain_history(svc, scoped_like, tmp_path):
+def test_scope_preview_accepts_multiple_comments_in_one_live_batch(svc, scoped_like):
+    from tools.prepare_comment_like_scope import preview
+    item, _, _ = scoped_like
+    second = {"videoUrl": VIDEO, "authorName": "另一个作者", "content": "第二条评论", "kind": "main",
+              "platform_ref": "987654321"}
+    with svc.connect() as con:
+        con.execute("INSERT INTO comment_like_samples VALUES(?,?)", ("sample-two", json.dumps(second)))
+    targets = item["configSnapshot"]["commentLikeManualTargets"]
+    targets.append({"videoUrl": VIDEO, "authorName": second["authorName"], "content": second["content"], "sampleKey": "sample-two"})
+    leadgen_pools.save_task_record(svc.db_path, item)
+
+    selected = preview(svc.db_path, item["id"])
+    assert selected["targetCount"] == selected["attempts"] == 2
+    assert {target["commentId"] for target in selected["targets"]} == {"123456789", "987654321"}
+
+
+def test_scope_preparation_authorizes_all_selected_comments(svc, scoped_like, tmp_path):
+    from tools.prepare_comment_like_scope import prepare
+    item, _, _ = scoped_like
+    second = {"videoUrl": VIDEO, "authorName": "另一个作者", "content": "第二条评论", "kind": "main",
+              "platform_ref": "987654321"}
+    with svc.connect() as con:
+        con.execute("INSERT INTO comment_like_samples VALUES(?,?)", ("sample-two", json.dumps(second)))
+    item["configSnapshot"]["commentLikeManualTargets"].append(
+        {"videoUrl": VIDEO, "authorName": second["authorName"], "content": second["content"], "sampleKey": "sample-two"})
+    leadgen_pools.save_task_record(svc.db_path, item)
+    output = tmp_path / "batch-scope.json"
+
+    result = prepare(svc.db_path, item["id"], output)
+    scope = json.loads(output.read_text(encoding="utf-8"))
+    assert result["targetCount"] == 2
+    assert scope["actions"] == {"like-comment": 2}
+    assert {target["commentId"] for target in scope["commentTargets"]} == {"123456789", "987654321"}
+
+
+def test_native_scope_review_binds_config_and_duplicate_history_is_left_to_write_gate(svc, scoped_like, tmp_path):
     from tools.prepare_comment_like_scope import prepare, preview
     from app.execution.persistent_gate import PersistentWriteSafetyGate
     item, _, _ = scoped_like
@@ -184,8 +272,7 @@ def test_native_scope_review_binds_config_and_preserves_uncertain_history(svc, s
     gate = PersistentWriteSafetyGate(svc.db_path, namespace="live")
     key = json.dumps(["comment-like-live", "a", target["targetKey"]])
     assert gate.reserve(key)[0]
-    with pytest.raises(ValueError, match="禁止重复提交"):
-        preview(svc.db_path, item["id"], check_history=True)
+    assert preview(svc.db_path, item["id"], check_history=True)["targetCount"] == 1
     assert not (tmp_path / "changed.json").exists()
 
 
@@ -213,7 +300,7 @@ def test_scope_preparation_rejects_unbound_manual_targets(svc, scoped_like, tmp_
     elif change == "uncached":
         target.pop("sampleKey")
     elif change == "extra":
-        item["configSnapshot"]["commentLikeManualTargets"].append(dict(target))
+        item["configSnapshot"]["commentLikeManualTargets"].append({**target, "content": "另一个未经读取的评论"})
     else:
         with svc.connect() as con:
             sample = json.loads(con.execute("SELECT snapshot FROM comment_like_samples WHERE id='sample-one'").fetchone()[0])
@@ -251,8 +338,8 @@ def test_live_scope_exact_target_and_single_account_cap(svc, scoped_like, change
 
 
 @pytest.mark.parametrize("response,expected", [
-    ({"ok": True, "status": "sent_ok", "code": "comment_like_receipt_state_and_reload_verified"}, "success"),
-    ({"ok": True, "status": "sent_ok", "code": "comment_like_receipt_and_state_verified"}, "uncertain"),
+    ({"ok": True, "status": "sent_ok", "code": "comment_like_receipt_and_state_verified"}, "success"),
+    ({"ok": True, "status": "sent_ok", "code": "comment_like_receipt_state_and_reload_verified"}, "uncertain"),
     ({"ok": True, "status": "sent_ok", "code": "just_http_200"}, "uncertain"),
     ({"ok": False, "status": "uncertain"}, "uncertain"),
     ({"ok": False, "status": "skipped", "code": "already_liked"}, "already_liked"),
@@ -395,14 +482,14 @@ def test_live_service_signs_transport_and_persists_verified_evidence(svc, scoped
     def fake_transport(command, **kwargs):
         assert command_allowed(command, "a") and kwargs["engine"] == "shell"
         commands.append(command)
-        return {"ok": True, "status": "sent_ok", "code": "comment_like_receipt_state_and_reload_verified"}
+        return {"ok": True, "status": "sent_ok", "code": "comment_like_receipt_and_state_verified"}
     monkeypatch.setattr(browser, "execute", fake_transport)
     assert svc.start(scoped_like[0], mode="live")["success"]
     wait(svc)
     assert len(commands) == 1
     with svc.connect() as con:
         assert con.execute("SELECT action,status,code FROM live_action_results").fetchone() == (
-            "like-comment", "sent_ok", "comment_like_receipt_state_and_reload_verified")
+            "like-comment", "sent_ok", "comment_like_receipt_and_state_verified")
         assert con.execute("SELECT * FROM account_events").fetchall() == [(1, "untouched")]
     assert svc.results({"taskId": "task"})["counts"]["success"] == 1
     from tools.review_comment_like_readback import review
@@ -659,6 +746,51 @@ def test_reader_filters_rows_keeps_opaque_identity_and_never_writes(svc, monkeyp
     # 默认不读楼中楼：开关没开就不该往壳里塞 expandSubComments
     assert "expandSubComments" not in calls[0][0]
     assert not svc.reader_start({**args, "limit": 61})["success"]
+
+
+def test_reader_resolves_douyin_share_short_link_before_reading(svc, monkeypatch):
+    packets = []
+    monkeypatch.setattr(likes.event_bus, "publish", lambda channel, packet: packets.append((channel, packet)))
+    monkeypatch.setattr(browser, "shell_available", lambda: True)
+    monkeypatch.setattr(registry, "active_accounts", lambda: [])
+    from app.runtime import monitor_engine
+    short_url = "https://v.douyin.com/H1oK1gU8sHk/"
+    monkeypatch.setattr(monitor_engine, "resolve_video_url", lambda value: VIDEO if value == short_url else value)
+    calls = []
+
+    def read(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return {"ok": True, "comments": []}
+
+    monkeypatch.setattr(browser, "execute", read)
+    done = threading.Event()
+    original = svc._read
+
+    def run(*args):
+        try:
+            original(*args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(svc, "_read", run)
+    result = svc.reader_start({"sessionId": "reader-short-123", "accountId": "a",
+                               "videoUrl": short_url, "limit": 40})
+
+    assert result["success"] and done.wait(2)
+    assert calls[0][0]["videoUrls"] == [VIDEO]
+    assert packets[-1][1]["done"]
+
+
+def test_reader_reports_when_douyin_short_link_cannot_be_resolved(svc, monkeypatch):
+    from app.runtime import monitor_engine
+    short_url = "https://v.douyin.com/H1oK1gU8sHk/"
+    monkeypatch.setattr(monitor_engine, "resolve_video_url", lambda value: value)
+
+    result = svc.reader_start({"sessionId": "reader-short-fail-123", "accountId": "a",
+                               "videoUrl": short_url, "limit": 40})
+
+    assert result["success"] is False
+    assert "短链暂时无法解析" in result["error"]
 
 
 def test_reader_include_replies_keeps_kind_and_asks_shell_to_expand(svc, monkeypatch):

@@ -1,7 +1,7 @@
 """Explicit, expiring desktop acceptance scope; closed unless configured locally.
 
 No request flag can enable this. The launcher selects a local scope file. Commands
-are signed and the desktop consumes each action's single attempt durably.
+are signed and the desktop durably consumes each exact target's attempt.
 """
 from __future__ import annotations
 
@@ -249,9 +249,14 @@ def signed_command(action: str, *, account_id: str, task_id: str, video_url: str
                 a.get("recipientId", "") == recipient_id and
                 all(a.get(k, "") == extras.get(k, "") for k in EXTRA_FIELDS) for a in approved):
             raise ValueError("动作、正文或收件人与已确认清单不一致，未发送")
-    elif not (monitor_mode or batch_mode or stream_mode) and (scope["actions"][action] != 1
-                                               or action in {"send-dm", "follow-user", "share-profile", "share-comment"}
-                                               or extras):
+    exact_comment_batch = ("reviewedActions" not in scope and action == "like-comment"
+                           and isinstance(scope.get("commentTargets"), list))
+    if exact_comment_batch and (len(scope["commentTargets"]) != scope["actions"][action]
+                                or len(scope["commentTargets"]) > 100):
+        raise ValueError("真机评论授权数量与精确评论清单不一致")
+    elif "reviewedActions" not in scope and not (monitor_mode or batch_mode or stream_mode) and (
+            (scope["actions"][action] != 1 and not exact_comment_batch)
+            or action in {"send-dm", "follow-user", "share-profile", "share-comment"} or extras):
         raise ValueError("私信必须先确认准确的收件人与正文")
     # 监控动作来自任务配置（用户自己勾开的开关 + 每日配额），评论目标在运行时
     # 才出现，因此不需要 preview 阶段的 commentTargets 绝对清单；次数仍受

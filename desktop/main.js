@@ -1,5 +1,5 @@
 /**
- * desktop-shell/main.js —— 南溪AI获客 桌面壳
+ * desktop-shell/main.js —— 红豆铺AI获客 桌面壳
  *
  * 职责（对标原版阿里山的 Electron 形态）：
  *  1. 启动时确保本机桥接服务（127.0.0.1:8899）在跑，不在则用南溪 venv 自动拉起；
@@ -55,7 +55,7 @@ app.commandLine.appendSwitch("proxy-bypass-list", "<-loopback>");
 
 // Windows 的系统通知必须带 AppUserModelId，否则 Notification.isSupported() 为真
 // 但弹不出来（静默失败）。必须在 app ready 之前设置。
-if (process.platform === "win32") app.setAppUserModelId("com.nanxi.aileads");
+if (process.platform === "win32") app.setAppUserModelId("com.nanxi.lead-desktop");
 
 /**
  * 单实例锁 —— 必须的，不是洁癖。
@@ -75,11 +75,20 @@ if (!app.requestSingleInstanceLock()) {
 // 拷到任何路径都能跑；只有需要指向别处的后端实例时才用 BRIDGE_BACKEND_DIR 覆盖。
 const BACKEND_DIR = process.env.BRIDGE_BACKEND_DIR || path.resolve(__dirname, "..", "backend");
 const BRIDGE_BASE = "http://127.0.0.1:8899";
+const BRIDGE_BIND_HOST = process.env.LEADS_BRIDGE_HOST || "127.0.0.1";
 const UI_URL = BRIDGE_BASE + "/ui/";
-process.env.LEADS_PROFILE_QR_ROOT=path.join(app.isPackaged?path.dirname(app.getPath('exe')):path.resolve(__dirname,'..'),'用户主页二维码');
+const APP_DATA_DIR = process.env.DATA_DIR || (app.isPackaged
+  ? path.join(app.getPath("userData"), "data")
+  : path.resolve(BACKEND_DIR, "..", "data"));
+try { fs.mkdirSync(APP_DATA_DIR, { recursive: true }); } catch (_) {}
+process.env.DATA_DIR = APP_DATA_DIR;
+process.env.LEADS_PROFILE_QR_ROOT=path.join(app.isPackaged?APP_DATA_DIR:path.resolve(__dirname,'..'),'用户主页二维码');
 const PYTHON = (() => {
-  // venv 不能跨机直接复用（pyvenv.cfg 记录的是原解释器绝对路径）。随包附带 .venv
-  // 时优先用它保证依赖版本一致；venv 缺失或被拷坏时退回系统 python，至少能起服务。
+  // 安装包使用可搬迁的 Python 运行时；开发模式继续使用项目虚拟环境。
+  if (app.isPackaged) {
+    const bundledPy = path.join(process.resourcesPath, "python-runtime", "python.exe");
+    if (fs.existsSync(bundledPy)) return bundledPy;
+  }
   const venvPy = path.join(BACKEND_DIR, ".venv", "Scripts", "python.exe");
   if (fs.existsSync(venvPy)) return venvPy;
   return process.platform === "win32" ? "python" : "python3";
@@ -87,7 +96,7 @@ const PYTHON = (() => {
 
 // Separate from developer acceptance scopes; only native confirmation fills
 // this session's exact-comment scope. The backend and worker inherit the path.
-const commentLikeDataDir = process.env.DATA_DIR || path.resolve(BACKEND_DIR, '..', 'data');
+const commentLikeDataDir = APP_DATA_DIR;
 const commentLikeScopePath = path.join(commentLikeDataDir, 'acceptance',
   `desktop-comment-like-${process.pid}-${require('crypto').randomBytes(8).toString('hex')}.json`);
 process.env.LEADS_COMMENT_LIKE_SCOPE = commentLikeScopePath;
@@ -109,29 +118,57 @@ function commentLikeHelper(args) {
 }
 function commentLikeIpc(channel, payload, timeout = 20000) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (reason, error, publicMessage = reason, metadata = {}) => {
+      if (settled) return;
+      settled = true;
+      try {
+        const logPath = path.join(APP_DATA_DIR, "logs", "desktop-ipc.log");
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        fs.appendFileSync(logPath, JSON.stringify({
+          time: new Date().toISOString(), channel, reason,
+          ...(metadata.httpStatus ? { httpStatus: metadata.httpStatus } : {}),
+          ...(error && error.code ? { errorCode: error.code } : {}),
+        }) + "\n", "utf8");
+      } catch (_) { /* 诊断日志不可写时不影响 IPC 返回 */ }
+      reject(Error(publicMessage));
+    };
     const req = http.request(BRIDGE_BASE + '/ipc/' + channel,
       {method:'POST',headers:{'Content-Type':'application/json'}}, res => {
         let body='';res.on('data',data=>body+=data);res.on('end',()=>{
-          try { const packet=JSON.parse(body);if(!packet.success)throw Error('本地服务响应失败');resolve(packet.data); }
-          catch (_) { reject(Error('本地服务暂不可用')); }
+          if (settled) return;
+          let packet;
+          try { packet=JSON.parse(body); }
+          catch (error) {
+            fail("invalid_json", error, `本地服务响应无法解析（HTTP ${res.statusCode || 0}）`,
+              { httpStatus: res.statusCode });
+            return;
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            fail("http_status", null, `本地服务请求失败（HTTP ${res.statusCode}）`,
+              { httpStatus: res.statusCode });
+            return;
+          }
+          if (!packet || packet.success !== true) {
+            fail("backend_error", null, packet?.error || '本地服务处理请求失败',
+              { httpStatus: res.statusCode });
+            return;
+          }
+          settled = true;
+          resolve(packet.data);
         });
       });
-    req.on('error',()=>reject(Error('本地服务暂不可用')));
-    req.setTimeout(timeout,()=>{req.destroy();reject(Error('启动响应超时，请检查任务状态，不要重复提交'));});
+    req.on('error',error=>fail("connection_error", error, '本地服务连接失败'));
+    req.setTimeout(timeout,()=>{
+      fail("timeout", null, '启动响应超时，请检查任务状态，不要重复提交');
+      req.destroy();
+    });
     req.end(JSON.stringify({args:[payload]}));
   });
 }
 const launchCommentLike = createCommentLikeLauncher({
   runtime:()=>commentLikeIpc('get-comment-like-runtime',{}),
   preview:taskId=>commentLikeHelper(['--task-id',taskId,'--preview']),
-  confirm:async selected => {
-    const t=selected.target;
-    const result=await dialog.showMessageBox(win,{type:'question',title:'确认真机评论点赞',
-      message:'使用已登录账号，在抖音评论区真实点赞一次？',
-      detail:`执行账号：${selected.nickname}\n视频：${t.videoUrl}\n评论作者：${t.authorName}\n评论：${t.content}\n\n已赞直接跳过。刷新后仍保留才计成功，结果不明确时停止且不重试。`,
-      buttons:['取消','开始真机点赞'],defaultId:0,cancelId:0,noLink:true});
-    return result.response===1;
-  },
   prepare:async(taskId,binding)=>{
     const output=commentLikeScopePath+'.'+require('crypto').randomBytes(8).toString('hex')+'.approved';
     return (await commentLikeHelper(['--task-id',taskId,'--output',output,'--expected-binding',binding])).scopeFile;
@@ -258,7 +295,7 @@ async function spawnBackend() {
   try {
     // 后端的 stdout/stderr 必须落盘：以前是 stdio:"ignore"，后端启动失败时
     // 壳只显示「已自动拉起」然后整页数据空白，日志里一个字都没有。
-    const logDir = path.join(BACKEND_DIR, "logs");
+    const logDir = path.join(APP_DATA_DIR, "logs");
     try { fs.mkdirSync(logDir, { recursive: true }); } catch (e) { /* 只读目录就放弃日志 */ }
     const outFd = (() => {
       try { return fs.openSync(path.join(logDir, "uvicorn.out.log"), "a"); }
@@ -270,12 +307,20 @@ async function spawnBackend() {
     })();
     backendProc = spawn(
       PYTHON,
-      ["-m", "uvicorn", "bridge_server:app", "--host", "127.0.0.1", "--port", "8899"],
+      ["-m", "uvicorn", "bridge_server:app", "--host", BRIDGE_BIND_HOST, "--port", "8899"],
       {
         cwd: BACKEND_DIR,
         stdio: ["ignore", outFd, errFd],
         windowsHide: true,
-        env: { ...process.env, PYTHONUNBUFFERED: "1", PYTHONIOENCODING: "utf-8" },
+        env: {
+          ...process.env,
+          PYTHONUNBUFFERED: "1",
+          PYTHONIOENCODING: "utf-8",
+          ...(app.isPackaged ? {
+            NANXI_OFFLINE_LICENSE_PLAN: "standard",
+            NANXI_OFFLINE_LICENSE_DAYS: "30",
+          } : {}),
+        },
       });
     // 不 unref：壳退出时要能顺手收掉自己拉起的后端。
     // 以前是 `.unref()`，壳关了后端还活着 —— 排期照样到点触发，但没有执行器，
@@ -291,7 +336,7 @@ async function spawnBackend() {
     await new Promise((r) => setTimeout(r, 1000));
     if (await bridgeUp()) return { started: true };
   }
-  return { started: false, error: "后端 30s 内未就绪（详见 backend/logs/uvicorn.err.log）" };
+  return { started: false, error: `后端 30s 内未就绪（日志：${path.join(APP_DATA_DIR, "logs", "uvicorn.err.log")}）` };
 }
 
 /* ------------------------------------------------------------ 视图（BrowserView） */
@@ -392,14 +437,67 @@ function createAutoView(viewKey, accountId) {
   return entry;
 }
 
+function initializeAutoView(entry, requestedUrl, forceReload = false) {
+  if (entry.__initPending) return entry.__initPending;
+  const agent = require('./douyin_agent');
+  const state = agent.liveState(entry.accountId);
+  let timer;
+  const pending = Promise.race([
+    initializeLoginPage(entry.surface, state, requestedUrl, forceReload),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("登录页面加载超时")), 20000);
+      timer.unref?.();
+    }),
+  ]).then(loaded => {
+    const url = entry.view.webContents.getURL();
+    if (!/^https:\/\//.test(url)) throw new Error("登录页面没有成功打开");
+    if (loaded) diagLive("登录页初始化完成", entry.accountId, "url=", url.slice(0, 80));
+    return { success: true, loaded, url };
+  }).catch(async error => {
+    const message = String((error && error.message) || error || "未知错误");
+    diagLive("登录页初始化失败", entry.accountId, message);
+    const html = "<!doctype html><meta charset=\"utf-8\"><title>页面加载失败</title>" +
+      "<style>body{margin:0;background:#111827;color:#e5e7eb;font:16px sans-serif;display:grid;place-items:center;min-height:100vh}" +
+      "main{max-width:520px;padding:32px;text-align:center}p{color:#9ca3af;line-height:1.7}button{padding:9px 16px;border:0;border-radius:6px;background:#2563eb;color:white;cursor:pointer}</style>" +
+      "<main><h3>登录页面暂时无法加载</h3><p>请检查网络或该账号的代理设置，然后重试。</p>" +
+      "<button onclick=\"location.href='https://www.douyin.com/'\">重新加载</button></main>";
+    const fallbackUrl = "data:text/html;charset=utf-8," + encodeURIComponent(html);
+    entry.view.webContents.__allowedInternalDataUrl = fallbackUrl;
+    try {
+      await entry.view.webContents.loadURL(fallbackUrl);
+    } catch (fallbackError) {
+      diagLive("登录页兜底界面加载失败", entry.accountId,
+        String((fallbackError && fallbackError.message) || fallbackError || "未知错误"));
+    } finally {
+      if (entry.view.webContents.__allowedInternalDataUrl === fallbackUrl) {
+        delete entry.view.webContents.__allowedInternalDataUrl;
+      }
+    }
+    return { success: false, error: message, url: entry.view.webContents.getURL() };
+  }).finally(() => {
+    clearTimeout(timer);
+    if (entry.__initPending === pending) entry.__initPending = null;
+  });
+  entry.__initPending = pending;
+  return pending;
+}
+
 /** 自愈：大屏只推坐标、`init-automation-view` 因故没发（或壳重启过）时补建视图。 */
 function ensureAutoViewFor(viewKey) {
   const acc = viewKeyAccount(String(viewKey || ""));
   if (!acc) return null;
   const key = `douyin_${acc}`;
   const existing = autoViews.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (!existing.view.webContents.isDestroyed() && !/^https:\/\//.test(existing.view.webContents.getURL())) {
+      void initializeAutoView(existing);
+    }
+    return existing;
+  }
   const entry = createAutoView(key, acc);
+  void initializeAutoView(entry).then(result => {
+    if (result.success && result.loaded) diagLive("自愈初始化完成", key, "url=", result.url.slice(0, 80));
+  });
   diagLive("自愈补建视图", viewKey, "→", key, "url=", entry.view.webContents.getURL());
   return entry;
 }
@@ -455,6 +553,34 @@ function protectRemoteView(webContents) {
   webContents.on("will-navigate", blockNonWebNavigation);
   webContents.on("will-redirect", blockNonWebNavigation);
   installProtocolGuard(webContents);
+  // 抖音的嵌入页偶尔把“回到主界面”绑定到 window.close()；BrowserView
+  // 没有 opener 时该调用不会关闭视图，用户会被卡在视频页。补一个页面级
+  // 返回兜底：优先回退历史，无法回退时回到抖音首页；Escape 由上层窗口处理。
+  webContents.on("dom-ready", () => {
+    const fallback = `(() => {
+      if (window.__NANXI_RETURN_FALLBACK__) return;
+      window.__NANXI_RETURN_FALLBACK__ = true;
+      const goBack = () => {
+        try {
+          if (history.length > 1) { history.back(); return; }
+          location.href = 'https://www.douyin.com/';
+        } catch (_) {}
+      };
+      const close = window.close;
+      window.close = function () { goBack(); };
+      document.addEventListener('click', (event) => {
+        const el = event.target && event.target.closest && event.target.closest('button,a,[role="button"]');
+        const text = String(el && (el.innerText || el.textContent) || '').trim();
+        if (text === '回到主界面' || text === '返回主界面') {
+          event.preventDefault();
+          event.stopPropagation();
+          goBack();
+        }
+      }, true);
+      void close;
+    })();`;
+    webContents.executeJavaScript(fallback, true).catch(() => {});
+  });
 }
 
 function attachAuto(entry) {
@@ -625,6 +751,135 @@ const PROFILE_SCRAPE_JS = `(() => {
 
 /** viewKey（douyin_<accountId>）去重防抖 + 回传后端 */
 const profileSyncedAt = new Map();
+let profileBatchBusy = false;
+const profileBatchRetryIds = new Set();
+
+function bridgeJson(pathname, payload) {
+  return new Promise((resolve, reject) => {
+    const body = payload ? JSON.stringify(payload) : "";
+    const req = http.request(BRIDGE_BASE + pathname, {
+      method: payload ? "POST" : "GET",
+      headers: payload ? {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+      } : {},
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          reject(new Error("bridge returned HTTP " + res.statusCode));
+          return;
+        }
+        try { resolve(JSON.parse(raw)); }
+        catch (error) { reject(error); }
+      });
+    });
+    req.setTimeout(10_000, () => req.destroy(new Error("bridge request timed out")));
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+async function syncAllAccountProfiles(missingOnly = false, accountIds = null) {
+  if (profileBatchBusy) {
+    await new Promise((resolve) => {
+      const timer = setInterval(() => {
+        if (!profileBatchBusy) {
+          clearInterval(timer);
+          resolve();
+        }
+      }, 100);
+    });
+    return syncAllAccountProfiles(missingOnly, accountIds);
+  }
+  profileBatchBusy = true;
+  let synced = 0;
+  let skipped = 0;
+  const accountFilter = Array.isArray(accountIds)
+    ? new Set(accountIds.map((id) => String(id)))
+    : null;
+  try {
+    const result = await bridgeJson("/accounts/api/list");
+    const accounts = Array.isArray(result.items) ? result.items : [];
+    for (const account of accounts) {
+      const accountId = String(account.id || "");
+      if (!accountId || account.platform !== "douyin" ||
+          (accountFilter && !accountFilter.has(accountId)) ||
+          (missingOnly && String(account.nickname || "").trim() &&
+            !profileBatchRetryIds.has(accountId))) continue;
+
+      let view = null;
+      try {
+        const partition = resolvePartition(accountId);
+        const accountSession = partition ? session.fromPartition(partition) : session.defaultSession;
+        const cookies = await accountSession.cookies.get({});
+        const cookieNames = new Set(cookies.map((cookie) => cookie.name));
+        if (!["sessionid", "sid_guard", "sid_ucp_virtual"].some((name) => cookieNames.has(name))) {
+          skipped += 1;
+          continue;
+        }
+
+        const webPreferences = {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          spellcheck: false,
+        };
+        if (partition) webPreferences.partition = partition;
+        view = new BrowserView({ webPreferences });
+        protectRemoteView(view.webContents);
+
+        let loadTimer;
+        await Promise.race([
+          view.webContents.loadURL(KIND_URL.creator),
+          new Promise((_, reject) => {
+            loadTimer = setTimeout(() => reject(new Error("creator page load timed out")), 30_000);
+          }),
+        ]).finally(() => clearTimeout(loadTimer));
+
+        let profile = null;
+        for (let attempt = 0; attempt < 8 && !profile?.nickname; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (view.webContents.isDestroyed() ||
+              !/creator\.douyin\.com/.test(view.webContents.getURL())) break;
+          profile = await view.webContents.executeJavaScript(PROFILE_SCRAPE_JS, true);
+        }
+        if (!profile?.nickname) {
+          skipped += 1;
+          profileBatchRetryIds.add(accountId);
+          continue;
+        }
+        await bridgeJson("/api/accounts/profile-sync", { accountId, ...profile });
+        profileBatchRetryIds.delete(accountId);
+        synced += 1;
+      } catch (error) {
+        skipped += 1;
+        profileBatchRetryIds.add(accountId);
+        console.warn("[desktop-shell] 账号昵称同步跳过:", accountId,
+          String((error && error.message) || error).slice(0, 120));
+      } finally {
+        if (view && !view.webContents.isDestroyed()) view.webContents.destroy();
+      }
+    }
+    console.info("[desktop-shell] 批量账号昵称同步完成：成功", synced, "跳过", skipped);
+    return { success: true, synced, skipped };
+  } catch (error) {
+    console.warn("[desktop-shell] 批量账号昵称同步暂不可用：",
+      String((error && error.message) || error).slice(0, 160));
+    return { success: false, synced, skipped };
+  } finally {
+    profileBatchBusy = false;
+  }
+}
+
+function startAccountProfileBatchSync() {
+  void syncAllAccountProfiles();
+  const timer = setInterval(() => void syncAllAccountProfiles(true), 30 * 60 * 1000);
+  timer.unref?.();
+}
 
 function attachProfileSync(entry, viewKey) {
   const accountId = String(viewKey).replace(/^douyin_/, "");
@@ -712,9 +967,14 @@ function installSystemSettingsWatcher() {
 
 function handleViewChannel(channel, argsJson) {
   if (channel === "get-live-dashboard-frames") {
-    return {frames:Object.fromEntries([...autoViews.values()]
-      .filter(entry=>entry.__displayedRunId && entry.__displayedFrameAt && !entry.view.webContents.isDestroyed())
-      .map(entry=>[entry.__displayedRunId,entry.__displayedFrameAt]))};
+    const views=[...autoViews.entries()]
+      .filter(([,entry])=>!entry.view.webContents.isDestroyed())
+      .map(([viewKey,entry])=>({viewKey,accountId:entry.accountId,
+        runId:entry.__displayedRunId||'',capturedAt:entry.__displayedFrameAt||0,
+        attached:!!entry.attached}));
+    return {views,frames:Object.fromEntries(views
+      .filter(view=>view.runId && view.capturedAt)
+      .map(view=>[view.runId,view.capturedAt]))};
   }
   if (channel === "get-view-layout") {
     return { hostZoom: win.webContents.getZoomFactor(), contentSize: win.getContentSize(),
@@ -803,8 +1063,13 @@ function handleViewChannel(channel, argsJson) {
       diagLive("init 新建视图", viewKey, "account=", accountId || "default",
         "url=", payload.url || "https://www.douyin.com");
     }
-    initializeLoginPage(entry.surface, require('./douyin_agent').liveState(accountId), payload.url).catch(()=>{});
-    return { success: true, mode: "browser-view", viewKey, key: resolved.key };
+    return initializeAutoView(entry, payload.url, payload.forceReload === true).then(result => ({
+      success: result.success,
+      mode: "browser-view",
+      viewKey,
+      key: resolved.key,
+      error: result.error,
+    }));
   }
   if (channel === "update-automation-bounds") {
     const payload = parseArgs(argsJson);
@@ -823,14 +1088,17 @@ function handleViewChannel(channel, argsJson) {
     if (!['x', 'y', 'width', 'height'].every(key => Number.isFinite(b[key]))) {
       return { success: false, message: "无效的视频窗口坐标" };
     }
-    setAutomationLayout(entry, payload);
-    attachAuto(entry);
-    if (!entry.__logged) { // 每个视图只记一次，避免 400ms 频率刷日志
-      entry.__logged = true;
-      diagLive("视图已挂载", viewKey, "→", resolved.key, JSON.stringify(entry.bounds),
-        "url=", entry.view.webContents.getURL().slice(0, 80), "partition=", resolvePartition(entry.accountId) || "默认");
-    }
-    return { success: true, mode: "browser-view", viewKey, key: resolved.key, attached: true };
+    const attach = () => {
+      setAutomationLayout(entry, payload);
+      attachAuto(entry);
+      if (!entry.__logged) { // 每个视图只记一次，避免 400ms 频率刷日志
+        entry.__logged = true;
+        diagLive("视图已挂载", viewKey, "→", resolved.key, JSON.stringify(entry.bounds),
+          "url=", entry.view.webContents.getURL().slice(0, 80), "partition=", resolvePartition(entry.accountId) || "默认");
+      }
+      return { success: true, mode: "browser-view", viewKey, key: resolved.key, attached: true };
+    };
+    return entry.__initPending ? entry.__initPending.then(attach) : attach();
   }
   if (channel === "focus-automation-view") {
     // 大屏把某个窗口提到最前：BrowserView 是原生图层，页面里的层级由壳决定。
@@ -899,7 +1167,7 @@ async function openLeadSource(channel, argsJson) {
     catch(e){ return {ok:false,success:false,reason:"无法调用系统浏览器："+((e&&e.message)||e)}; }
   }
   const partition=resolvePartition(String(payload?.accountId || ''));
-  const source=new BrowserWindow({width:1280,height:900,show:true,title:"线索来源 · 阿里山AI获客",
+  const source=new BrowserWindow({width:1280,height:900,show:true,title:"线索来源 · 红豆铺AI获客",
     webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true,spellcheck:false,
       ...(partition?{partition}:{})}});
   sourceWindows.add(source);source.on('closed',()=>sourceWindows.delete(source));
@@ -961,6 +1229,21 @@ function quitApp() {
   app.quit();
 }
 
+function installExitMenu() {
+  const appMenu = Menu.getApplicationMenu();
+  const fileMenu = appMenu?.items.find((item) => item.label === "File" || item.label === "文件")?.submenu;
+  const exitItem = Menu.buildFromTemplate([
+    { label: "退出（停止采集与排期）", click: () => quitApp() },
+  ]).items[0];
+  if (fileMenu) {
+    fileMenu.append(exitItem);
+    return;
+  }
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { label: "文件", submenu: [exitItem] },
+  ]));
+}
+
 /**
  * 桌面通知。优先系统通知（Win10/11 会在通知中心留痕，用户错过也能回看），
  * 失败再退回托盘气泡。托盘图标不闪、不弹窗——常驻的打扰必须最小。
@@ -990,7 +1273,7 @@ function createTray() {
     console.warn("[desktop-shell] 托盘创建失败:", (e && e.message) || e);
     return null;
   }
-  tray.setToolTip("阿里山AI获客 · 后台常驻中（采集与排期继续运行）");
+  tray.setToolTip("红豆铺AI获客 · 后台常驻中（采集与排期继续运行）");
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: "打开主界面", click: () => showMainWindow() },
     { label: "执行历史", click: () => showMainWindow("history") },
@@ -1020,7 +1303,7 @@ async function openOfflineTest() {
   }
   const testWindow = new BrowserWindow({
     width: 1180, height: 850, minWidth: 650, minHeight: 600, show: false,
-    parent: win || undefined, title: "离线测试 · 阿里山AI获客", backgroundColor: "#0b101b",
+    parent: win || undefined, title: "离线测试 · 红豆铺AI获客", backgroundColor: "#0b101b",
     webPreferences: { partition: "offline-testing", contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
   offlineWindow = testWindow;
@@ -1048,7 +1331,7 @@ async function createWindow(pane) {
     minHeight: 700,
     show: false,
     backgroundColor: "#0b0e14",
-    title: "南溪AI获客（本地桌面版）",
+    title: "红豆铺AI获客（本地桌面版）",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -1078,7 +1361,7 @@ async function createWindow(pane) {
     win.hide();
     if (!trayBalloonShown) {
       trayBalloonShown = true;
-      notifyUser("阿里山AI获客 仍在后台运行",
+      notifyUser("红豆铺AI获客 仍在后台运行",
         "采集与定时排期会继续执行。要完全退出，请右键托盘图标选择「退出」。");
     }
   });
@@ -1144,10 +1427,32 @@ ipcMain.handle("desktop:view-invoke", (_event, channel, argsJson) => {
       return {success:false,error:'请从桌面客户端的评论点赞页面启动'};
     return launchCommentLike(parseArgs(argsJson).taskId);
   }
+  if(channel === 'sync-account-profiles') {
+    if(!win || _event.sender !== win.webContents ||
+       !String(_event.senderFrame?.url || '').startsWith(UI_URL))
+      return {success:false,error:'请从桌面账号管理页面触发昵称同步'};
+    const payload = parseArgs(argsJson) || {};
+    const accountIds = Array.isArray(payload.accountIds) ? payload.accountIds.map(String) : [];
+    return syncAllAccountProfiles(true, accountIds).then(async (summary) => {
+      const result = await bridgeJson("/accounts/api/list");
+      const wanted = new Set(accountIds);
+      return {
+        success: summary.success,
+        synced: summary.synced,
+        skipped: summary.skipped,
+        accounts: (Array.isArray(result.items) ? result.items : [])
+          .filter((account) => wanted.has(String(account.id))),
+      };
+    }).catch((error) => ({
+      success: false,
+      error: String((error && error.message) || error).slice(0, 160),
+    }));
+  }
   return handleViewChannel(String(channel || ""), argsJson);
 });
 
 app.whenReady().then(async () => {
+  installExitMenu();
   // 第二实例被锁挡住后，把已在运行的那个窗口唤到前台
   app.on("second-instance", () => showMainWindow());
   // 探测默认 session 是否有抖音登录 cookie，喂给分区绑定：
@@ -1160,7 +1465,7 @@ app.whenReady().then(async () => {
   const boot = await ensureBackend();
   console.info("[desktop-shell] 桥接服务：", boot.started ? "已自动拉起" : boot.error ? "复用失败：" + boot.error : "已在运行");
   if (!boot.started && boot.error) {
-    dialog.showErrorBox("南溪AI获客", "本地数据服务启动失败：\n" + boot.error + "\n\n可手动运行：python bridge.py start");
+    dialog.showErrorBox("红豆铺AI获客", "本地数据服务启动失败：\n" + boot.error + "\n\n可手动运行：python bridge.py start");
   }
   // 后端看门狗：运行期每 10s 探测一次桥接，掉线即自动补拉。
   // 壳此后端只保证「启动时在跑」；若后端进程中途意外退出（被误杀/异常崩溃），
@@ -1192,7 +1497,7 @@ app.whenReady().then(async () => {
     // 而是走这里发一条托盘气泡；用户看到再自己决定要不要打开采集窗口。
     require("./douyin_agent").onNotice((msg) => {
       console.warn("[desktop-shell] 执行器通知:", msg.title, msg.content);
-      notifyUser(msg.title || "阿里山AI获客", msg.content || "");
+      notifyUser(msg.title || "红豆铺AI获客", msg.content || "");
     });
   } catch (e) { /* 执行器未加载 */ }
   // 真机执行器必须在建窗**之前**拉起：
@@ -1209,9 +1514,10 @@ app.whenReady().then(async () => {
     await createWindow();
   } catch (e) {
     console.error("[desktop-shell] 建窗失败:", (e && e.stack) || e);
-    dialog.showErrorBox("阿里山AI获客", "界面加载失败：\n" + ((e && e.message) || e) +
+    dialog.showErrorBox("红豆铺AI获客", "界面加载失败：\n" + ((e && e.message) || e) +
       "\n\n后端与采集执行器仍在运行，可关闭后重新打开应用。");
   }
+  startAccountProfileBatchSync();
   // 系统设置：实况自动收起 + 缩放/静音/代理的运行期生效
   try {
     installBackgroundPreviewGuard();

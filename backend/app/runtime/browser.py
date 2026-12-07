@@ -30,11 +30,13 @@ TIMEOUTS = {
     # 人式翻阅（滚一段停一下、每三屏多停、再分段上翻）之后单条视频约 30s；
     # 一次读 6 条就 3 分钟，原来 300s 会在末尾被截断成「读不到」，这里放宽到 600s。
     "read-comments": 600.0,
-    "inspect-video": 90.0,
+    # Video-page verification is completed manually; keep the desktop command
+    # alive like search-videos until the user clears the challenge or stops it.
+    "inspect-video": 8 * 60 * 60,
     "inspect-profile": 90.0,
     "inspect-share-targets": 120.0,
     "inspect-comment-extras": 120.0,
-    "watch-video": 180.0,
+    "watch-video": 8 * 60 * 60,
     "read-author-works": 180.0,
     "read-group-list": 180.0,
     "read-live-events": 240.0,
@@ -117,7 +119,7 @@ def execute(cmd: dict, *, db_path, timeout: float | None = None,
         return _via_playwright(cmd, timeout=timeout, log=log)
     return {
         "ok": False,
-        "error": ("桌面壳未加载采集执行器：请确认「阿里山AI获客」桌面应用正在运行"
+        "error": ("桌面壳未加载采集执行器：请确认「红豆铺AI获客」桌面应用正在运行"
                   "（浏览器环境的页面没有登录态，无法采集）"),
         "engine": "none",
     }
@@ -172,6 +174,9 @@ def _via_playwright(cmd: dict, *, timeout: float,
             return {"ok": False, "engine": "playwright",
                     "error": "独立引擎暂不支持读取作者主页，请保持桌面壳在线"}
         elif kind == "warmup-watch":
+            if cmd.get("titleKeywords") or cmd.get("persona"):
+                return {"ok": False, "engine": "playwright",
+                        "error": "按标题或人设筛选的养号任务需要桌面执行器"}
             # 独立引擎的养号实现只有浏览，没有点赞脚本 —— 不能把 0 点赞
             # 归因成「概率没中」，必须在结果里带一句说明，日志才诚实。
             res = douyin_runner.warmup(int(cmd.get("scrolls") or 6),

@@ -1,4 +1,4 @@
-"""Prepare one local acceptance scope from a saved task and real reader cache.
+"""Prepare a local acceptance scope from a saved task and real reader cache.
 
 Does not start a task or contact the platform. Never prints the signing secret.
 Run only for a task/account/comment explicitly authorized by the user.
@@ -25,82 +25,100 @@ def preview(db, task_id, *, check_history=False):
         cfg = task["configSnapshot"]
         if task.get("status") in {"running", "starting", "stopping"}:
             raise ValueError("Task is still active")
-        accounts = cfg["selectedAccounts"]
-        if cfg.get("sourceTypes") != ["comment_like"] or len(accounts) != 1:
-            raise ValueError("Requires exactly one executing account and one comment")
+        if cfg.get("sourceTypes") != ["comment_like"]:
+            raise ValueError("请选择评论点赞任务后再开始真机点赞")
+        accounts = cfg.get("selectedAccounts")
+        if not isinstance(accounts, list) or not accounts:
+            raise ValueError("请先选择一个抖音执行账号")
+        if len(accounts) != 1:
+            raise ValueError("受限真机验收每次只允许一个执行账号，请编辑任务后只保留一个账号")
         account = con.execute("SELECT * FROM accounts WHERE id=?", (accounts[0],)).fetchone()
         if not account or account["platform"] != "douyin" or not account["nickname"]:
-            raise ValueError("Account identity is missing")
+            raise ValueError("执行账号资料无效或缺少昵称，请重新选择已登录的抖音账号")
         candidates = []
         source = cfg.get("commentLikeSource", "local")
         if source == "local":
             selected = cfg.get("visibilityLocalSampleIds") or {}
-            if set(selected) != set(accounts) or len(selected[accounts[0]]) != 1:
-                raise ValueError("Requires exactly one local comment owned by the executing account")
-            key = selected[accounts[0]][0]
+            ids = selected.get(accounts[0], []) if isinstance(selected, dict) else []
+            if set(selected) != set(accounts) or not isinstance(ids, list) or not ids:
+                count = len(ids) if isinstance(ids, list) else 0
+                raise ValueError(f"请为当前账号选择至少1条已读取的主评，当前选择{count}条")
+            if len(ids) > 100:
+                raise ValueError("单次真机批量最多处理100条评论")
+            requested = set(map(str, ids))
+            resolved = set()
             for row in con.execute("SELECT * FROM live_action_results WHERE account_id=? AND action='post-comment' AND status='sent_ok'", (accounts[0],)):
                 binding = [accounts[0], str(row["id"]), row["url"], row["text"], row["created_ms"]]
                 digest = "main:" + hashlib.sha256(json.dumps(binding, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-                if key in {f"local:{row['id']}", digest}:
+                matched = {f"local:{row['id']}", digest}.intersection(requested)
+                if matched:
+                    resolved.update(matched)
                     candidates.append({"videoUrl": video_url(row["url"]), "authorName": normalized(account["nickname"]), "content": normalized(row["text"])})
+            if resolved != requested:
+                raise ValueError("部分所选评论不再属于该账号或已失效，请重新读取并选择")
         elif source == "manual":
             targets = cfg.get("commentLikeManualTargets")
-            if not isinstance(targets, list) or len(targets) != 1:
-                raise ValueError("Requires exactly one cached manual comment")
-            chosen = targets[0]
-            row = con.execute("SELECT snapshot FROM comment_like_samples WHERE id=?", (chosen.get("sampleKey") or "",)).fetchone()
-            if not row:
-                raise ValueError("Manual comment must come from the real reader cache")
-            cached = json.loads(row[0])
-            target = {"videoUrl": video_url(chosen.get("videoUrl")),
-                      "authorName": normalized(chosen.get("authorName")).lstrip("@").strip(),
-                      "content": normalized(chosen.get("content"))}
-            if cached.get("kind") != "main" or any(cached.get(k) != v for k, v in target.items()):
-                raise ValueError("Cached manual comment identity was edited or is not a main comment")
-            if not re.fullmatch(r"[0-9]{6,}", str(cached.get("platform_ref") or "")):
-                raise ValueError("Cached manual comment platform identity is missing")
-            candidates.append(target)
+            if not isinstance(targets, list) or not targets:
+                count = len(targets) if isinstance(targets, list) else 0
+                raise ValueError(f"请添加至少1条从真实评论读取结果中选择的主评，当前选择{count}条")
+            if len(targets) > 100:
+                raise ValueError("单次真机批量最多处理100条评论")
+            for chosen in targets:
+                row = con.execute("SELECT snapshot FROM comment_like_samples WHERE id=?", (chosen.get("sampleKey") or "",)).fetchone()
+                if not row:
+                    raise ValueError("指定评论必须来自真实评论读取结果，请重新读取缺失评论")
+                cached = json.loads(row[0])
+                target = {"videoUrl": video_url(chosen.get("videoUrl")),
+                          "authorName": normalized(chosen.get("authorName")).lstrip("@").strip(),
+                          "content": normalized(chosen.get("content"))}
+                if cached.get("kind") != "main" or any(cached.get(k) != v for k, v in target.items()):
+                    raise ValueError("真机评论点赞只允许未修改的主评；请重新读取并选择主评")
+                if not re.fullmatch(r"[0-9]{6,}", str(cached.get("platform_ref") or "")):
+                    raise ValueError("所选评论缺少平台定位信息，请重新读取该视频评论")
+                candidates.append(target)
         else:
-            raise ValueError("Unsupported comment source")
-        if len(candidates) != 1:
-            raise ValueError("Saved selection no longer resolves uniquely")
-        target = candidates[0]
+            raise ValueError("不支持的评论来源，请重新读取并选择评论")
+        if not candidates:
+            raise ValueError("所选内容无法对应到真实评论，请重新读取并选择主评")
         matches = [json.loads(row[0]) for row in con.execute("SELECT snapshot FROM comment_like_samples")]
-        refs = {str(s.get("platform_ref")) for s in matches
-                if all(s.get(k) == target[k] for k in target) and re.fullmatch(r"[0-9]{6,}", str(s.get("platform_ref") or ""))}
-        if len(refs) != 1:
-            raise ValueError("Read the real comment first; platform identity must be unique")
-        if check_history:
+        selected_targets = []
+        seen = set()
+        for target in candidates:
             logical = [target["videoUrl"], target["authorName"].casefold(), target["content"]]
             target_key = hashlib.sha256(json.dumps(logical, ensure_ascii=False).encode()).hexdigest()
-            reservation_key = json.dumps(["comment-like-live", accounts[0], target_key])
-            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "write_reservations" in tables:
-                row = con.execute("SELECT status FROM write_reservations WHERE namespace='live' AND target_hash=?",
-                                  (hashlib.sha256(reservation_key.encode()).hexdigest(),)).fetchone()
-                if row and row[0] in {"uncertain", "sent_ok"}:
-                    raise ValueError("该账号对此评论已执行或结果待核验，禁止重复提交；请选择另一条评论")
-        binding = hashlib.sha256(json.dumps([task_id, cfg, account["nickname"], target, sorted(refs)],
+            if target_key in seen:
+                continue
+            seen.add(target_key)
+            refs = {str(s.get("platform_ref")) for s in matches
+                    if s.get("kind") == "main" and all(s.get(k) == target[k] for k in target)
+                    and re.fullmatch(r"[0-9]{6,}", str(s.get("platform_ref") or ""))}
+            if len(refs) != 1:
+                raise ValueError("无法唯一确认某条评论的平台身份，请重新读取并去除重复或歧义评论")
+            selected_targets.append({**target, "commentId": next(iter(refs))})
+        if not selected_targets or len(selected_targets) > 100:
+            raise ValueError("单次真机批量需包含1–100条可唯一定位的主评")
+        binding = hashlib.sha256(json.dumps([task_id, cfg, account["nickname"], selected_targets],
                                            ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return {"taskId": task_id, "accountId": accounts[0], "nickname": account["nickname"],
-            "target": {**target, "commentId": next(iter(refs))}, "binding": binding, "attempts": 1}
+            "targets": selected_targets, "targetCount": len(selected_targets), "binding": binding,
+            "attempts": len(selected_targets)}
 
 
 def prepare(db, task_id, output, *, expected_binding=None, check_history=False):
     selected = preview(db, task_id, check_history=check_history)
     if expected_binding is not None and selected["binding"] != expected_binding:
         raise ValueError("任务或评论已修改，请重新核对后启动")
-    target = selected["target"]
+    targets = selected["targets"]
     scope = {"secret": secrets.token_hex(32), "scopeId": "comment-like-" + secrets.token_hex(12),
              "expiresAt": int(time.time()) + 1800, "accountId": selected["accountId"], "nickname": selected["nickname"],
-             "leadgenTaskId": task_id, "videoUrls": [target["videoUrl"]], "actions": {"like-comment": 1},
-             "commentTargets": [target]}
+             "leadgenTaskId": task_id, "videoUrls": sorted({target["videoUrl"] for target in targets}),
+             "actions": {"like-comment": len(targets)}, "commentTargets": targets}
     path = Path(output).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as handle:
         json.dump(scope, handle, ensure_ascii=False, indent=2)
     return {"scopeFile": str(path), "taskId": task_id, "nickname": scope["nickname"],
-            "target": {k: v for k, v in target.items() if k != "commentId"}, "attempts": 1, "expiresAt": scope["expiresAt"]}
+            "targetCount": len(targets), "attempts": len(targets), "expiresAt": scope["expiresAt"]}
 
 
 if __name__ == "__main__":

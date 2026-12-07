@@ -81,9 +81,20 @@ const COMMENT_HOOK_JS = `(() => {
   window.__commentReceiptHook = true;
   window.__commentReceipts = [];
   window.__commentReceiptSeq = 0;
+  window.__commentUnmatchedRequests = [];
   const relevant = (url) => {
     const s = String(url || '');
     return s.includes('/comment/publish') || s.includes('/comment/post');
+  };
+  const recordUnmatched = (url, method, status) => {
+    if (relevant(url) || String(method || '').toUpperCase() !== 'POST') return;
+    try {
+      const parsed = new URL(String(url || ''), location.href);
+      if (!/\\/comment\\//.test(parsed.pathname)) return;
+      window.__commentUnmatchedRequests.push({method: 'POST', path: parsed.pathname.slice(0, 160),
+        status: Number(status) || 0});
+      if (window.__commentUnmatchedRequests.length > 10) window.__commentUnmatchedRequests.shift();
+    } catch (_) {}
   };
   const targetOf = (url, payload) => {
     try {
@@ -130,8 +141,10 @@ const COMMENT_HOOK_JS = `(() => {
   window.fetch = function(...args) {
     const url = String((args[0] && args[0].url) || args[0] || '');
     const target = targetOf(url, args[1] && args[1].body);
+    const method = String((args[1] && args[1].method) || (args[0] && args[0].method) || 'GET');
     return oldFetch.apply(this, args).then(res => {
       if (relevant(url)) res.clone().text().then(body => add(url, res.status, body, target)).catch(() => {});
+      else recordUnmatched(url, method, res.status);
       return res;
     });
   };
@@ -139,6 +152,7 @@ const COMMENT_HOOK_JS = `(() => {
   const oldSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function(method, url, ...rest) {
     this.__commentUrl = String(url || '');
+    this.__commentMethod = String(method || 'GET');
     return oldOpen.call(this, method, url, ...rest);
   };
   XMLHttpRequest.prototype.send = function(...args) {
@@ -148,6 +162,8 @@ const COMMENT_HOOK_JS = `(() => {
         try { add(this.__commentUrl, this.status, this.responseText, target); }
         catch (_) { add(this.__commentUrl, this.status, '', target); }
       }, { once: true });
+    } else if (String(this.__commentMethod || '').toUpperCase() === 'POST') {
+      this.addEventListener('loadend', () => recordUnmatched(this.__commentUrl, this.__commentMethod, this.status), { once: true });
     }
     return oldSend.apply(this, args);
   };
@@ -194,6 +210,15 @@ function mentionsConfirmed(extras,targets,text) {
   });
 }
 
+function commentFailureDetails(entries, expected) {
+  for(const entry of Array.isArray(entries)?entries:[]) {
+    if(classifyCommentReceipts([entry],expected)!=='sent_fail')continue;
+    const body=JSON.parse(entry.body);
+    return {platformHttp:Number(entry.status),platformCode:body.status_code};
+  }
+  return {};
+}
+
 function classifyDiggReceipts(entries) {
   if (!Array.isArray(entries) || entries.length === 0) {
     return { ok: false, failed: false };
@@ -218,6 +243,6 @@ function classifyDiggReceipts(entries) {
 }
 
 module.exports = {
-  videoIdOf, profileIdOf, validateComment, classifyCommentReceipts, classifyDiggReceipts, mentionsConfirmed,
+  videoIdOf, profileIdOf, validateComment, classifyCommentReceipts, commentFailureDetails, classifyDiggReceipts, mentionsConfirmed,
   COMMENT_PROBE_JS, COMMENT_SUBMIT_JS, COMMENT_HOOK_JS,
 };

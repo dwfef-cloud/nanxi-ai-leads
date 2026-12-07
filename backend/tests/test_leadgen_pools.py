@@ -45,7 +45,7 @@ def test_slash_separated_keywords_do_not_enter_pool(db):
     res = _init(db, values=["多少钱", "/", "怎么做", "怎么联系"])
     assert res["total"] == 3
     claimed = [leadgen_pools.claim_keyword(db, "t1", f"acc{i}")["keyword"] for i in range(3)]
-    assert claimed == ["多少钱", "怎么做", "怎么联系"]
+    assert claimed == ["多少钱, 怎么做, 怎么联系"] * 3
 
 
 def test_resume_drops_legacy_punctuation_item(db):
@@ -54,8 +54,8 @@ def test_resume_drops_legacy_punctuation_item(db):
     leadgen_pools.release_pool(db, "t1", "keyword", preserve=True)
     res = leadgen_pools.init_pool(db, "t1", "keyword", ["多少钱", "怎么做"], resume=True)
     assert res["total"] == 2
-    assert leadgen_pools.claim_keyword(db, "t1", "acc1")["keyword"] in {"多少钱", "怎么做"}
-    assert leadgen_pools.claim_keyword(db, "t1", "acc2")["keyword"] in {"多少钱", "怎么做"}
+    assert leadgen_pools.claim_keyword(db, "t1", "acc1")["keyword"] == "多少钱, 怎么做"
+    assert leadgen_pools.claim_keyword(db, "t1", "acc2")["keyword"] == "多少钱, 怎么做"
 
 
 def test_parallel_account_finishes_and_readback_do_not_replace_other_results(db):
@@ -93,18 +93,14 @@ def test_old_readback_does_not_change_a_new_run_statistics(db):
 def test_claim_round_and_exhaust(db):
     _init(db, values=["a", "b"])
     first = leadgen_pools.claim_keyword(db, "t1", "acc-1")
-    assert first["keyword"] == "a" and first["resumed"] is False
-    # 同账号重复领取 = 续跑拿同一个
+    assert first["keyword"] == "a, b" and first["shared"] is True
+    # 任意账号重复领取都应拿到同一份全局词表
     again = leadgen_pools.claim_keyword(db, "t1", "acc-1")
-    assert again["keyword"] == "a" and again["resumed"] is True
+    assert again["keyword"] == "a, b"
     second = leadgen_pools.claim_keyword(db, "t1", "acc-2")
-    assert second["keyword"] == "b"
-    # 领完：报错且带明确原因
-    out = leadgen_pools.claim_keyword(db, "t1", "acc-3")
-    assert "error" in out
-    # reuseActive：池空但允许共用已领取的关键词
+    assert second["keyword"] == "a, b"
     shared = leadgen_pools.claim_keyword(db, "t1", "acc-3", reuse_active=True)
-    assert shared.get("shared") is True and shared.get("keyword") in {"a", "b"}
+    assert shared.get("shared") is True and shared.get("keyword") == "a, b"
 
 
 def test_release_preserve_then_resume(db):
@@ -174,7 +170,7 @@ def test_bridge_init_and_claim(bridge_db):
     d = ib._make_pool_init("keyword")({"leadgenTaskId": "tt", "keywords": ["k1", "k2"]})
     assert d["success"] is True and d["total"] == 2
     res = ib._claim_leadgen_keyword({"leadgenTaskId": "tt", "accountId": "ac1"})
-    assert res["keyword"] == "k1"
+    assert res["keyword"] == "k1, k2"
     # 通道返回形状：壳只检查 .error，成功时不得带 error 字段
     assert "error" not in d
 

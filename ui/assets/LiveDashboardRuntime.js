@@ -1,7 +1,7 @@
 import {x as reactive, ck as useStore} from "./index-1pPBwPwk.js";
-import {projectLiveCards} from "./LiveDashboardModel.js";
+import {projectLiveCards} from "./LiveDashboardModel.js?v=run-identity-v1";
 
-export const liveDashboard = reactive({items: [], focus: null, frames: {}, error: "", revision: 0, dismissed: new Set()});
+export const liveDashboard = reactive({items: [], executions: [], views: [], focus: null, frames: {}, error: "", revision: 0, dismissed: new Set()});
 let installed = false, inFlight = null;
 const phases = new Map(), logKeys = new Set();
 
@@ -10,18 +10,22 @@ export async function refreshLiveDashboard() {
   inFlight = (async () => {
     try {
       const result = await window.ipcRenderer.invoke("get-live-dashboard-state");
-      if (!result?.success || !Array.isArray(result.items)) throw Error(result?.error || "无法核对实况任务状态");
+      if (!result?.success || !Array.isArray(result.items) || !Array.isArray(result.executions))
+        throw Error(result?.error || "无法核对实况任务状态");
       liveDashboard.items = result.items.map(item => {
         const phase = phases.get(item.runId);
         return !item.isSessionFinished && phase ? {...item, phase} : item;
       });
+      liveDashboard.executions = result.executions;
       liveDashboard.error = "";
       if (window.__desktopShell?.viewInvoke) {
         const frames = await window.__desktopShell.viewInvoke("get-live-dashboard-frames", "[]");
         liveDashboard.frames = frames?.frames || {};
+        liveDashboard.views = Array.isArray(frames?.views) ? frames.views : [];
       }
       const store = useStore();
-      store.liveDashboardRunningCount = liveDashboard.items.filter(item => !item.isSessionFinished).length;
+      store.liveDashboardRunningCount = liveDashboard.items.filter(item => !item.isSessionFinished).length +
+        liveDashboard.executions.length;
       // Replay only the displayed run; never append a previous run to a new one.
       for (const card of projectLiveCards(liveDashboard.items)) {
         if (!card.logs?.length) continue;
@@ -48,6 +52,41 @@ export async function focusLiveTask(payload = {}) {
   useStore().activeKey = "dashboard";
   window.dispatchEvent(new CustomEvent("live-dashboard-focus", {detail: liveDashboard.focus}));
 }
+
+function taskAccountId(task) {
+  const selected = task?.configSnapshot?.selectedAccounts || task?.selectedAccounts || [];
+  const first = Array.isArray(selected) ? selected[0] : selected;
+  if (typeof first === "string" || typeof first === "number") return String(first);
+  return String(first?.accountId || first?.id || task?.accountId || "");
+}
+
+async function showSelfWarmupTask(task = {}) {
+  const store = useStore();
+  const accountId = taskAccountId(task);
+  if (task.channel === "dm") {
+    if (!store.canUseMessageCenter)
+      return {success: false, msg: "当前授权不可使用消息聚合"};
+    if (accountId) localStorage.setItem("message_center_account_id", accountId);
+    localStorage.setItem("last_menu_douyin", "messages");
+    store.activeKey = "messages";
+    return {success: true};
+  }
+  if (!accountId) return {success: false, msg: "任务配置中没有可定位的账号"};
+  await focusLiveTask({taskId: task.taskId || task.id || "", accountId});
+  return {success: true};
+}
+
+function hideSelfWarmupTask() {
+  const store = useStore();
+  localStorage.setItem("last_menu_douyin", "self-warmup");
+  store.activeKey = "self-warmup";
+  return {success: true};
+}
+
+window.__SELF_WARMUP_TASK_WINDOW__ = {
+  show: showSelfWarmupTask,
+  hide: hideSelfWarmupTask,
+};
 
 export function dismissLiveTask(card) { liveDashboard.dismissed.add(card.runId); }
 

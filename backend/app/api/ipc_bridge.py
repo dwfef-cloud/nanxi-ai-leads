@@ -152,12 +152,50 @@ def _table_exists(name: str) -> bool:
     return _one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)) is not None
 
 
+def _table_columns(name: str) -> set[str]:
+    if not _table_exists(name):
+        return set()
+    with closing(_connect()) as conn:
+        return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({name})")}
+
+
+def _video_evidence_meta(urls: list[str]) -> dict[str, dict]:
+    clean = list(dict.fromkeys(
+        str(url or "").strip() for url in urls if str(url or "").strip()))
+    columns = _table_columns("live_action_results")
+    wanted = [name for name in ("author_name", "published_at", "published_text")
+              if name in columns]
+    if not clean or not wanted:
+        return {}
+    placeholders = ",".join("?" for _ in clean)
+    rows = _rows(
+        "SELECT url, " + ", ".join(wanted) + " FROM live_action_results "
+        "WHERE action='search-video' AND url IN (" + placeholders + ") "
+        "ORDER BY created_ms DESC", tuple(clean))
+    result: dict[str, dict] = {}
+    for row in rows:
+        url = str(row.get("url") or "")
+        current = result.setdefault(url, {})
+        for name in wanted:
+            if not current.get(name) and row.get(name):
+                current[name] = str(row[name])
+    return result
+
+
 # --------------------------------------------------------------------------
 # 形状工具
 # --------------------------------------------------------------------------
 def _ts(value: Any) -> datetime:
     if isinstance(value, datetime):
         return value
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if abs(seconds) >= 100_000_000_000:
+            seconds /= 1000
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return datetime.fromtimestamp(0, tz=timezone.utc)
     text = str(value or "").strip()
     if not text:
         return datetime.fromtimestamp(0, tz=timezone.utc)
@@ -220,7 +258,7 @@ def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None) -> dict:
         "keyword": row.get("source_keyword") or "",
         "searchKeyword": row.get("source_keyword") or "",
         "videoUrl": row.get("source_url") or "",
-        "title": row.get("video") or "",
+        "title": row.get("video") or (comment if row.get("source") == "entity_author" else ""),
         "note": row.get("note") or "",
         "timeText": str(row.get("note") or "").removeprefix("平台显示时间："),
     }
@@ -380,7 +418,8 @@ def _accounts(_: dict) -> list[dict]:
         "id": r["id"], "platform": r.get("platform") or "douyin",
         "name": r.get("name") or "", "nickname": r.get("nickname") or "",
         "status": "online" if str(r.get("status")) == "active" else "offline",
-        "loginState": "logged_in", "remark": r.get("notes") or "",
+        "loginState": "logged_in" if str(r.get("status")) == "active" else "logged_out",
+        "remark": r.get("notes") or "",
         "createdAt": _iso(r.get("created_at")),
     } for r in rows]
     assert_public_safe(result)
@@ -399,6 +438,10 @@ _INTENT_GROUPS: dict[str, tuple[str, ...]] = {
 
 # 触达型筛选的 id 集合上限：超过则放弃该维度并说明，避免拼出巨型 IN 列表
 _TOUCH_ID_CAP = 20000
+
+# ISO timestamps may carry different timezone offsets; compare parsed instants and
+# use stable tie-breakers so pages, exports, and bulk actions preserve one order.
+_LEAD_ORDER = "julianday(created_at) DESC, created_at DESC, id DESC"
 
 # 本地确实没有记录源的筛选维度（有源的 touchTypes / batchFollowStatus 已真实实现）
 _NO_SOURCE_FILTERS = ("accountFlags",)
@@ -542,7 +585,7 @@ def _leads_page(args: dict) -> dict:
     clause = " WHERE " + " AND ".join(where) if where else ""
     total = _scalar(f"SELECT COUNT(*) FROM leads{clause}", tuple(params))
     rows = _rows(
-        f"SELECT * FROM leads{clause} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        f"SELECT * FROM leads{clause} ORDER BY {_LEAD_ORDER} LIMIT ? OFFSET ?",
         tuple(params) + (size, (page - 1) * size),
     )
     items = _public_rows(rows)
@@ -569,7 +612,7 @@ def _leads_ids(args: dict) -> dict:
         filters = {k: v for k, v in args.items()}
     where, params, _ = _leads_where(filters)
     clause = " WHERE " + " AND ".join(where) if where else ""
-    rows = _rows(f"SELECT id FROM leads{clause} ORDER BY created_at DESC LIMIT 100000", tuple(params))
+    rows = _rows(f"SELECT id FROM leads{clause} ORDER BY {_LEAD_ORDER} LIMIT 100000", tuple(params))
     return {"ids": [r["id"] for r in rows], "runtime": "sqlite"}
 
 
@@ -578,7 +621,7 @@ def _leads_by_ids(args: dict) -> dict:
     if not ids:
         return {"items": [], "requested": 0, "missing": 0}
     rows = _rows(
-        "SELECT * FROM leads WHERE id IN (" + ",".join("?" * len(ids)) + ")",
+        "SELECT * FROM leads WHERE id IN (" + ",".join("?" * len(ids)) + f") ORDER BY {_LEAD_ORDER}",
         tuple(ids),
     )
     items = _public_rows(rows)
@@ -592,7 +635,7 @@ def _leads_for_batch(args: dict) -> dict:
     filters = args.get("filters") if isinstance(args.get("filters"), Mapping) else {}
     where, params, _ = _leads_where(filters)
     clause = " WHERE " + " AND ".join(where) if where else ""
-    rows = _rows(f"SELECT * FROM leads{clause} ORDER BY created_at DESC LIMIT ?", tuple(params) + (limit,))
+    rows = _rows(f"SELECT * FROM leads{clause} ORDER BY {_LEAD_ORDER} LIMIT ?", tuple(params) + (limit,))
     items = _public_rows(rows)
     assert_public_safe(items)
     return {"items": items, "total": len(items), "runtime": "sqlite"}
@@ -611,7 +654,7 @@ def _export_leads(args: Any) -> dict:
         filters = {k: v for k, v in data.items() if k != "fields"}
     where, params, notes = _leads_where(filters)
     clause = " WHERE " + " AND ".join(where) if where else ""
-    rows = _rows(f"SELECT * FROM leads{clause} ORDER BY created_at DESC LIMIT 50000", tuple(params))
+    rows = _rows(f"SELECT * FROM leads{clause} ORDER BY {_LEAD_ORDER} LIMIT 50000", tuple(params))
     items = _public_rows(rows)
     assert_public_safe(items)
     out: dict[str, Any] = {"items": items, "total": len(items), "runtime": "sqlite", "mode": "live"}
@@ -684,7 +727,7 @@ def _bf_start(payload: Any) -> dict:
 
 
 def _bf_stop(payload: Any) -> dict:
-    return _batch_follow().stop_batch(payload)
+    return _batch_follow().stop_batch(DB_PATH, payload)
 
 
 # ---- 养号安全暂停（#38/#39：「处理后继续」此前打到一个未注册的通道，必报错） ----
@@ -833,6 +876,7 @@ def _reconcile_leadgen_records(records: dict[str, dict]) -> dict[str, dict]:
             leadgen_pools.update_task_record(DB_PATH, rid, records[rid])
     return records
 
+
 def _fill_task_account_names(task: dict) -> None:
     """Resolve configured account IDs so multi-account tasks do not render as "—"."""
     existing = task.get("accountNames")
@@ -873,7 +917,6 @@ def _fill_task_account_names(task: dict) -> None:
         }
     task["accountNames"] = [names_by_id.get(account_id) or account_id
                             for account_id in account_ids]
-
 
 
 def _tasks(kind: str) -> Callable[[dict], list[dict]]:
@@ -1295,6 +1338,19 @@ def _save_ai_agents(args: Any) -> Any:
 def _delete_ai_agent(args: Any) -> Any:
     pid = args[0] if isinstance(args, list) and args else args
     return ai_personas.delete_persona(DB_PATH, str(pid or ""))
+
+
+def _upsert_playbook_persona(args: Any) -> dict:
+    """行业方案库「设为IP人设」：幂等写入单个人设，不影响已有人设。
+
+    入参 args[0] 是一个人设对象（id/name/role/goal/prompt/...）。
+    同 id 再次写入视为更新，避免重复点按钮生成多张卡。
+    """
+    persona = args[0] if isinstance(args, list) and args else None
+    ok, count, pid = ai_personas.upsert_persona(DB_PATH, persona)
+    if not ok:
+        return {"success": False, "msg": "IP人设未能写入本地数据库，请重试"}
+    return {"success": True, "id": pid, "count": count}
 
 
 def _persona_test_quota(_: dict) -> dict:
@@ -2018,7 +2074,8 @@ def _check_account_pool_status(payload: Any) -> dict:
         if res.get("ok"):
             status = "online" if res.get("loggedIn") else "offline"
             # 检测结果回写账号库，界面下次刷新就是新状态
-            account_pool.set_login_status(DB_PATH, aid, status)
+            account_pool.set_login_status(DB_PATH, aid, status,
+                                          nickname=str(res.get("nickname") or ""))
             message = str(res.get("note") or "")
         else:
             status = "error"
@@ -2054,32 +2111,136 @@ _VIDEO_URL_EXPR = (
 
 
 def _processed_videos(_: dict) -> dict:
-    """已处理视频：按**视频 URL** 聚合。
+    """历史视频：按**视频 URL**合并任务访问记录与已入库线索。
 
     两个必须兼顾的现实：
     - 早期导入把视频 URL 放在 `video` 列，正常采集放在 `source_url`、`video` 存文案；
       只认一列就会出现「标题是链接」或「弹窗空着」。
+    - 评论获客会先把访问到的视频写进 live_action_results；如果该视频没有合格评论，
+      leads 中没有对应记录。历史视频要显示「看过的视频」，不能只依赖线索入库。
     - 「移除」写的是隐藏名单，值可能是 URL、video_id 或历史文案，所以过滤放在
       Python 里做（30 行以内，成本可忽略），三种形态都能命中。
     """
     hidden = _hidden_values("history")
-    rows = _rows(
-        f"SELECT {_VIDEO_URL_EXPR} AS url, MAX(video) AS video, "
-        "MIN(created_at) AS first_seen, COUNT(*) AS n FROM leads "
-        f"WHERE {_VIDEO_URL_EXPR} IS NOT NULL AND NOT {DEMO_SQL} "
-        "GROUP BY url ORDER BY first_seen DESC LIMIT 30")
-    items = [{
-        "id": hashlib.md5(str(r["url"]).encode("utf-8")).hexdigest()[:8],
-        "url": r["url"],
-        "title": str(r["video"] or "历史视频").split("\n")[0][:60],
-        "author": "", "createTime": "",
-        "collectedAt": _fmt(r["first_seen"]), "account": "",
-        "state": "已入库", "actions": {}, "leadCount": r["n"],
-    } for r in rows]
-    if hidden:
-        items = [i for i in items
-                 if str(i["url"]) not in hidden and str(i["title"]) not in hidden]
+    by_url: dict[str, dict] = {}
+    if _table_exists("leads"):
+        rows = _rows(
+            "WITH ranked AS (SELECT leads.*, " + _VIDEO_URL_EXPR + " AS url, "
+            "ROW_NUMBER() OVER (PARTITION BY " + _VIDEO_URL_EXPR + " "
+            "ORDER BY julianday(created_at) DESC, created_at DESC, id DESC) AS rn "
+            f"FROM leads WHERE {_VIDEO_URL_EXPR} IS NOT NULL AND NOT {DEMO_SQL}) "
+            "SELECT url, MAX(CASE WHEN rn=1 THEN "
+            "  CASE WHEN source='entity_author' AND TRIM(COALESCE(video,''))='' "
+            "       THEN comment ELSE video END END) AS video, "
+            "MAX(CASE WHEN source='entity_author' THEN nickname END) AS author, "
+            "MAX(CASE WHEN rn=1 THEN account END) AS account, "
+            "MAX(CASE WHEN rn=1 THEN created_at END) AS latest_seen, COUNT(*) AS n "
+            "FROM ranked GROUP BY url")
+        for row in rows:
+            url = str(row.get("url") or "")
+            if not url:
+                continue
+            row["seen_ms"] = _epoch_ms(row.get("latest_seen"))
+            by_url[url] = row
+
+    columns = _table_columns("live_action_results")
+    if {"url", "action", "created_ms"}.issubset(columns):
+        select = [name for name in ("url", "title", "author_name", "published_at",
+                                    "published_text", "account_id", "created_ms")
+                  if name in columns]
+        evidence_rows = _rows(
+            "SELECT " + ", ".join(select) + " FROM live_action_results "
+            "WHERE action='search-video' AND url LIKE 'https://www.douyin.com/video/%' "
+            "ORDER BY created_ms DESC, id DESC")
+        for row in evidence_rows:
+            url = str(row.get("url") or "").strip()
+            if not re.fullmatch(r"https://www\.douyin\.com/video/\d{6,}", url):
+                continue
+            seen_ms = int(row.get("created_ms") or 0)
+            current = by_url.get(url)
+            if current is None:
+                current = {"url": url, "video": "", "author": "", "account": "",
+                           "latest_seen": "", "seen_ms": -1, "n": 0}
+                by_url[url] = current
+            if seen_ms >= int(current.get("seen_ms") or 0):
+                current["latest_seen"] = datetime.fromtimestamp(
+                    seen_ms / 1000, tz=timezone.utc).isoformat()
+                current["seen_ms"] = seen_ms
+                current["account"] = row.get("account_id") or current.get("account") or ""
+                current["video"] = row.get("title") or current.get("video") or ""
+                current["evidence_author"] = row.get("author_name") or current.get("evidence_author") or ""
+                current["published_at"] = row.get("published_at") or current.get("published_at") or ""
+                current["published_text"] = row.get("published_text") or current.get("published_text") or ""
+
+    rows = sorted(by_url.values(), key=lambda row: (int(row.get("seen_ms") or 0),
+                                                    str(row.get("url") or "")), reverse=True)[:30]
+    account_labels = _account_labels([r.get("account") for r in rows])
+    evidence_meta = _video_evidence_meta([str(r.get("url") or "") for r in rows])
+    items = []
+    for row in rows:
+        url = str(row.get("url") or "")
+        meta = evidence_meta.get(url, {})
+        item = {
+            "id": hashlib.md5(url.encode("utf-8")).hexdigest()[:8],
+            "url": url,
+            "title": str(row.get("video") or "历史视频").split("\n")[0][:60],
+            "author": str(row.get("author") or meta.get("author_name") or
+                           row.get("evidence_author") or ""),
+            "createTime": (meta.get("published_at") or row.get("published_at") or
+                           meta.get("published_text") or row.get("published_text") or ""),
+            "publishedText": meta.get("published_text") or row.get("published_text") or "",
+            "collectedAt": _fmt(row.get("latest_seen")),
+            "account": account_labels.get(str(row.get("account") or ""),
+                                           str(row.get("account") or "")),
+            "state": "已入库" if row.get("n") else "已浏览",
+            "actions": {}, "leadCount": int(row.get("n") or 0),
+        }
+        if url not in hidden and item["title"] not in hidden:
+            items.append(item)
     return {"success": True, "total": len(items), "items": items}
+
+
+def _processed_videos_page(args: Any) -> dict:
+    """历史视频标签的分页通道；旧弹窗仍使用不分页的 get-processed-videos。"""
+    payload = args if isinstance(args, Mapping) else {}
+    page = max(1, int(payload.get("page") or 1))
+    size = max(1, min(int(payload.get("pageSize") or 20), 200))
+    result = _processed_videos({})
+    items = result.get("items") if isinstance(result, Mapping) else None
+    if not isinstance(items, list):
+        return {"success": True, "items": [], "total": 0, "page": page, "pageSize": size}
+    start = (page - 1) * size
+    return {"success": True, "items": items[start:start + size], "total": len(items),
+            "page": page, "pageSize": size}
+
+
+def _refresh_video_publish_time(args: Any) -> dict:
+    """Explicitly reread one saved video's public publish time from its page."""
+    payload = args if isinstance(args, Mapping) else {}
+    url = str(payload.get("url") or payload.get("videoUrl") or "").strip()
+    if not re.fullmatch(r"https://www\.douyin\.com/video/\d{6,}", url):
+        return {"success": False, "error": "视频地址无效"}
+    from app.runtime import browser
+
+    result = browser.execute({"type": "inspect-video", "videoUrl": url}, db_path=DB_PATH,
+                             account_id=str(payload.get("accountId") or ""))
+    if not isinstance(result, Mapping) or not result.get("ok"):
+        return {"success": False, "error": (result.get("error") if isinstance(result, Mapping)
+                                               else "视频页面读取失败") or "视频页面读取失败"}
+    item = result.get("item") if isinstance(result.get("item"), Mapping) else {}
+    published_at = str(item.get("publishedAt") or "").strip()
+    published_text = str(item.get("publishedText") or "").strip()
+    if not published_at and not published_text:
+        return {"success": False, "error": "平台页面未提供发布时间，未写入采集时间作为替代"}
+    from app.execution.live_leadgen import evidence
+
+    evidence(DB_PATH, "manual-publish-time-refresh", action="search-video",
+             title=str(item.get("title") or ""), url=url, status="metadata-refreshed",
+             account_id=str(payload.get("accountId") or ""),
+             author=str(item.get("author") or ""), published_at=published_at,
+             published_text=published_text)
+    return {"success": True, "url": url, "publishedAt": published_at,
+            "publishedText": published_text}
 
 
 def _collected_video_keys(_: dict) -> dict:
@@ -2090,15 +2251,16 @@ def _collected_video_keys(_: dict) -> dict:
     if not _table_exists("leads"):
         return {"success": True, "keys": []}
     hidden = _hidden_values("video")
-    where = "TRIM(COALESCE(video,''))<>''"
+    where = ("TRIM(COALESCE(NULLIF(video,''), "
+             "CASE WHEN source='entity_author' THEN comment ELSE '' END,''))<>''")
     params: list[Any] = []
     if hidden:
-        ids_part = sorted(v for v in hidden if not v.startswith("http"))
-        urls_part = sorted(v for v in hidden if v.startswith("http"))
-        for column, values in (("COALESCE(video_id,'')", ids_part), ("video", urls_part)):
-            if values:
-                where += f" AND {column} NOT IN (" + ",".join("?" * len(values)) + ")"
-                params.extend(values)
+        values = sorted(hidden)
+        ph = ",".join("?" * len(values))
+        where += (" AND NOT (COALESCE(video_id,'') IN (" + ph + ") OR "
+                  "COALESCE(source_url,'') IN (" + ph + ") OR "
+                  "COALESCE(video,'') IN (" + ph + "))")
+        params.extend(values * 3)
     keys: set[str] = set()
     for r in _rows(f"SELECT {_VIDEO_URL_EXPR} AS url, video_id FROM leads WHERE {where}",
                    tuple(params)):
@@ -2107,6 +2269,15 @@ def _collected_video_keys(_: dict) -> dict:
         if r["video_id"]:
             keys.add(str(r["video_id"]).strip())
     return {"success": True, "keys": sorted(keys), "total": len(keys)}
+
+
+def _account_labels(account_ids: list[Any]) -> dict[str, str]:
+    ids = list({str(value or "").strip() for value in account_ids} - {""})
+    if not ids or not _table_exists("accounts"):
+        return {}
+    ph = ",".join("?" * len(ids))
+    return {str(row.get("id") or ""): str(row.get("name") or row.get("nickname") or "")
+            for row in _rows(f"SELECT id,name,nickname FROM accounts WHERE id IN ({ph})", tuple(ids))}
 
 
 # 命中口径：与 _monitor_seen_stats / leads 库里的评级一致（a/b/high/medium/hot 算命中，
@@ -2402,7 +2573,7 @@ def _license_issue_code(args: Any) -> dict:
 _RAW_ARGS_CHANNELS = frozenset({
     "activate", "license-revoke",
     # 这些通道的入参是数组 / 字符串，不是对象：必须原样透传
-    "save-ai-agents", "delete-ai-agent", "save-account-pool",
+    "save-ai-agents", "delete-ai-agent", "upsert-playbook-persona", "save-account-pool",
     # 删除类：壳传的是 id 数组（["t1","t2"]），归一交给各 handler 自己处理
     "delete-leadgen-tasks", "delete-entity-leadgen-tasks",
     "delete-monitor-tasks", "delete-self-warmup-tasks",
@@ -2629,7 +2800,7 @@ def _lead_history(_: dict) -> list[dict]:
     sql = ("SELECT l.*, t.name AS task_name FROM leads l "
            + ("LEFT JOIN crawl_tasks t ON t.id = l.source_task_id " if has_tasks else "")
            + "WHERE l.source_task_id IS NOT NULL AND TRIM(l.source_task_id) <> '' "
-             "ORDER BY l.created_at DESC LIMIT 400")
+             "ORDER BY julianday(l.created_at) DESC, l.created_at DESC, l.id DESC LIMIT 400")
     try:
         rows = _rows(sql)
     except sqlite3.Error:
@@ -2692,6 +2863,7 @@ def _license_entitlement(_: dict) -> dict:
     旧实现写死 seats=1，商业后台明明登记了 N 席也只能登 1 个账号，
     「多账号登录」在界面上永远被拦。
     """
+    overlay = license_local.auth_overlay()
     try:
         state = license_local.load_state()
     except Exception:  # noqa: BLE001 - 授权文件损坏不应阻断账号页
@@ -2706,7 +2878,6 @@ def _license_entitlement(_: dict) -> dict:
     except ValueError:
         pass
     used = _scalar("SELECT COUNT(*) FROM accounts") if _table_exists("accounts") else 0
-    overlay = license_local.auth_overlay()
     return {
         "success": True,
         "maxConcurrentAccounts": max(seats, 1),
@@ -2836,42 +3007,66 @@ def _collected_videos_page(args: dict) -> dict:
     keyword = str(payload.get("keyword") or "").strip()
     if not _table_exists("leads"):
         return {"success": True, "items": [], "total": 0}
-    where = "TRIM(COALESCE(video,'')) <> ''"
+    video_key = ("COALESCE(NULLIF(video_id,''), NULLIF(source_url,''), NULLIF(video,''), "
+                 "CASE WHEN source='entity_author' THEN NULLIF(comment,'') END)")
+    where = ("TRIM(COALESCE(NULLIF(video,''), "
+             "CASE WHEN source='entity_author' THEN comment ELSE '' END,'')) <> ''")
     params: list[Any] = []
     # 隐藏名单（采集库「删除 / 清空」）：key = video_id 或完整 URL
     hidden = _hidden_values("video")
     if hidden:
-        ids_part = sorted(v for v in hidden if not v.startswith("http"))
-        urls_part = sorted(v for v in hidden if v.startswith("http"))
-        for column, values in (("COALESCE(video_id,'')", ids_part), ("video", urls_part)):
-            if values:
-                where += f" AND {column} NOT IN (" + ",".join("?" * len(values)) + ")"
-                params.extend(values)
+        values = sorted(hidden)
+        ph = ",".join("?" * len(values))
+        where += (" AND NOT (COALESCE(video_id,'') IN (" + ph + ") OR "
+                  "COALESCE(source_url,'') IN (" + ph + ") OR "
+                  "COALESCE(video,'') IN (" + ph + "))")
+        params.extend(values * 3)
     if keyword:
-        where += " AND (video LIKE ? OR account LIKE ? OR source_keyword LIKE ?)"
+        where += (" AND (video LIKE ? OR (source='entity_author' AND comment LIKE ?) "
+                  "OR account LIKE ? OR source_keyword LIKE ?)")
         like = f"%{keyword}%"
-        params += [like, like, like]
+        params += [like, like, like, like]
     try:
         rows = _rows(
-            "SELECT video, MAX(video_id) AS video_id, MAX(account) AS account, "
-            "       MAX(source_keyword) AS source_keyword, MIN(created_at) AS first_at, "
-            "       COUNT(*) AS comment_count, COUNT(DISTINCT nickname) AS author_count "
-            f"FROM leads WHERE {where} GROUP BY video "
-            "ORDER BY comment_count DESC LIMIT ? OFFSET ?",
+            "WITH ranked AS (SELECT *, " + video_key + " AS video_key, "
+            "ROW_NUMBER() OVER (PARTITION BY " + video_key + " "
+            "ORDER BY julianday(created_at) DESC, created_at DESC, id DESC) AS rn "
+            f"FROM leads WHERE {where}) "
+            "SELECT video_key, MAX(CASE WHEN rn=1 THEN "
+            "CASE WHEN source='entity_author' AND TRIM(COALESCE(video,''))='' "
+            "THEN comment ELSE video END END) AS video, "
+            "       MAX(CASE WHEN rn=1 THEN video_id END) AS video_id, "
+            "       MAX(CASE WHEN rn=1 THEN source_url END) AS source_url, "
+            "       MAX(CASE WHEN rn=1 THEN " + _VIDEO_URL_EXPR + " END) AS actual_url, "
+            "       MAX(CASE WHEN rn=1 THEN account END) AS account, "
+            "       MAX(CASE WHEN source='entity_author' THEN nickname END) AS author, "
+            "       MAX(CASE WHEN rn=1 THEN source_keyword END) AS source_keyword, "
+            "       MAX(CASE WHEN rn=1 THEN created_at END) AS latest_at, "
+            "       SUM(CASE WHEN source<>'entity_author' AND TRIM(COALESCE(comment,''))<>'' "
+            "                THEN 1 ELSE 0 END) AS comment_count, "
+            "       COUNT(DISTINCT nickname) AS author_count "
+            "FROM ranked GROUP BY video_key "
+            "ORDER BY julianday(latest_at) DESC, latest_at DESC, video_key DESC LIMIT ? OFFSET ?",
             tuple(params) + (size, (page - 1) * size))
-        total = _scalar(f"SELECT COUNT(DISTINCT video) FROM leads WHERE {where}",
+        total = _scalar(f"SELECT COUNT(DISTINCT {video_key}) FROM leads WHERE {where}",
                         tuple(params))
     except sqlite3.Error:
         return {"success": True, "items": [], "total": 0}
+    account_labels = _account_labels([row.get("account") for row in rows])
+    evidence_meta = _video_evidence_meta([
+        str(row.get("actual_url") or row.get("source_url") or "") for row in rows])
     items = [{
-        "key": f"video:{row.get('video_id') or row.get('video')}",
-        "videoUrl": row.get("video") or "",
+        "key": f"video:{row.get('video_id') or row.get('actual_url') or row.get('video')}",
+        "videoUrl": row.get("actual_url") or "",
         "title": row.get("video") or "",
-        "author": row.get("account") or "",
+        "author": row.get("author") or evidence_meta.get(
+            str(row.get("actual_url") or row.get("source_url") or ""), {}
+        ).get("author_name") or "",
+        "accountName": account_labels.get(str(row.get("account") or ""), str(row.get("account") or "")),
         "topic": row.get("source_keyword") or "",
         "commentCount": int(row.get("comment_count") or 0),
         "authorCount": int(row.get("author_count") or 0),
-        "collectedAt": _fmt(row.get("first_at")),
+        "collectedAt": _fmt(row.get("latest_at")),
     } for row in rows]
     return {"success": True, "items": items, "total": total}
 
@@ -2897,24 +3092,44 @@ def _collected_authors_page(args: dict) -> dict:
         params += [like, like]
     try:
         rows = _rows(
-            "SELECT nickname, MAX(region) AS region, COUNT(*) AS comment_count, "
-            "       MAX(created_at) AS last_at, COUNT(DISTINCT video) AS video_count "
-            f"FROM leads WHERE {where} GROUP BY nickname "
-            "ORDER BY comment_count DESC LIMIT ? OFFSET ?",
+            "WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY nickname "
+            "  ORDER BY julianday(created_at) DESC, created_at DESC, id DESC) AS rn "
+            f"  FROM leads WHERE {where}) "
+            "SELECT nickname, MAX(region) AS region, "
+            "       SUM(CASE WHEN source<>'entity_author' THEN 1 ELSE 0 END) AS comment_count, "
+            "       MAX(CASE WHEN rn=1 THEN created_at END) AS last_at, "
+            "       MAX(CASE WHEN rn=1 THEN CASE "
+            "         WHEN source='entity_author' AND TRIM(COALESCE(video,''))='' "
+            "         THEN comment ELSE video END END) AS latest_title, "
+            "       MAX(CASE WHEN rn=1 THEN source_url END) AS latest_video_url, "
+            "       MAX(CASE WHEN rn=1 THEN account END) AS account_name, "
+            "       MAX(CASE WHEN rn=1 THEN comment_user_id END) AS comment_user_id, "
+            "       COUNT(DISTINCT COALESCE(NULLIF(video_id,''), NULLIF(source_url,''), NULLIF(video,''))) AS video_count "
+            "FROM ranked GROUP BY nickname "
+            "ORDER BY comment_count DESC, julianday(last_at) DESC, nickname COLLATE NOCASE LIMIT ? OFFSET ?",
             tuple(params) + (size, (page - 1) * size))
         total = _scalar(f"SELECT COUNT(DISTINCT nickname) FROM leads WHERE {where}",
                         tuple(params))
     except sqlite3.Error:
         return {"success": True, "items": [], "total": 0}
+    account_labels = _account_labels([row.get("account_name") for row in rows])
     items = [{
         "key": f"author:{row.get('nickname')}",
         "nickname": row.get("nickname") or "",
         "author": row.get("nickname") or "",
+        "accountName": account_labels.get(str(row.get("account_name") or ""), str(row.get("account_name") or "")),
         "region": row.get("region") or "",
         "commentCount": int(row.get("comment_count") or 0),
         "videoCount": int(row.get("video_count") or 0),
         "lastActiveAt": _fmt(row.get("last_at")),
+        "timestamp": _epoch_ms(row.get("last_at")),
+        "latestTitle": row.get("latest_title") or "",
+        "latestVideoUrl": row.get("latest_video_url") or "",
+        "videoUrl": row.get("latest_video_url") or "",
+        "userUrl": ("https://www.douyin.com/user/" + str(row.get("comment_user_id"))
+                    if row.get("comment_user_id") else ""),
     } for row in rows]
+    assert_public_safe(items)
     return {"success": True, "items": items, "total": total}
 
 
@@ -3039,8 +3254,8 @@ def _remove_processed_videos(payload: Any) -> dict:
             if key.startswith("author:"):
                 removed += _hide_values("author", [key[len("author:"):]])
                 continue
-            removed += _hide_values("history", [str(item.get("title")
-                                                    or item.get("video") or "")])
+            removed += _hide_values("history", [str(item.get("url") or ""),
+                                                  str(item.get("title") or item.get("video") or "")])
         else:
             removed += _hide_values("history", [str(item or "")])
     return {"success": True, "removed": removed}
@@ -3059,9 +3274,11 @@ def _clear_collected_library(payload: Any) -> dict:
     if not _table_exists("leads"):
         return {"success": True, "cleared": 0}
     if kind == "video":
-        rows = _rows("SELECT video, MAX(video_id) AS video_id FROM leads "
-                     "WHERE TRIM(COALESCE(video,''))<>'' GROUP BY video")
-        values = [str(r.get("video_id") or r.get("video") or "") for r in rows]
+        rows = _rows("SELECT DISTINCT COALESCE(NULLIF(video_id,''), NULLIF(source_url,''), "
+                     "NULLIF(video,''), CASE WHEN source='entity_author' THEN NULLIF(comment,'') END) AS video_key FROM leads "
+                     "WHERE TRIM(COALESCE(NULLIF(video,''), "
+                     "CASE WHEN source='entity_author' THEN comment ELSE '' END,''))<>''")
+        values = [str(r.get("video_key") or "") for r in rows]
     else:
         rows = _rows("SELECT DISTINCT nickname FROM leads WHERE TRIM(COALESCE(nickname,''))<>''")
         values = [str(r.get("nickname") or "") for r in rows]
@@ -3522,12 +3739,18 @@ def _video_main_comments(payload: Any) -> dict:
         where += " AND account_id=?"
         params.append(account)
     if keyword:
-        where += " AND (text LIKE ? OR url LIKE ? OR title LIKE ?)"
+        where += (" AND (text LIKE ? OR url LIKE ? OR title LIKE ? OR EXISTS "
+                  "(SELECT 1 FROM live_action_results search WHERE search.action='search-video' "
+                  "AND search.url=live_action_results.url AND search.title LIKE ?))")
         like = f"%{keyword}%"
-        params += [like, like, like]
+        params += [like, like, like, like]
     total = _scalar(f"SELECT COUNT(*) FROM live_action_results WHERE {where}", tuple(params))
     rows = _rows(
-        f"SELECT id, account_id, url, text, title, status, created_ms "
+        "SELECT id, account_id, url, text, "
+        "COALESCE(NULLIF(title,''),(SELECT title FROM live_action_results search "
+        " WHERE search.action='search-video' AND search.url=live_action_results.url "
+        " AND TRIM(COALESCE(search.title,''))<>'' ORDER BY search.created_ms DESC LIMIT 1),'') AS title, "
+        f"status, created_ms "
         f"FROM live_action_results WHERE {where} "
         "ORDER BY created_ms DESC LIMIT ? OFFSET ?",
         tuple(params) + (size, (page - 1) * size))
@@ -3546,8 +3769,11 @@ def _video_main_comments(payload: Any) -> dict:
         "accountName": name_map.get(str(r.get("account_id") or ""), ""),
         "url": str(r.get("url") or ""),
         "videoUrl": str(r.get("url") or ""),
-        "videoId": (re.search(r"/video/(\d+)", str(r.get("url") or "")).group(1)
-                    if re.search(r"/video/(\d+)", str(r.get("url") or "")) else ""),
+        # The page needs a per-video grouping key, not the platform's raw ID.
+        "videoKey": hashlib.sha256((
+            str(r.get("account_id") or "") + "\0" + str(r.get("url") or "") + "\0" +
+            ("" if r.get("url") else str(r.get("id") or ""))
+        ).encode("utf-8")).hexdigest()[:20],
         "videoTitle": str(r.get("title") or ""),
         "status": str(r.get("status") or ""),
         "time": _fmt(r.get("created_ms")),
@@ -4199,7 +4425,9 @@ def _browser_probe(payload: Any) -> dict:
             want = 20
         want = max(1, min(want, 200))
         out["items"] = [{"title": i.get("title"), "author": i.get("author"),
-                         "url": i.get("url")} for i in items[:want]]
+                         "url": i.get("url"), "publishedAt": i.get("publishedAt"),
+                         "publishedText": i.get("publishedText")}
+                        for i in items[:want]]
         out["count"] = len(items)
         # 解析到 0 条时必须能看出原因（还在渲染 / 被验证码拦 / 真空结果），
         # 否则验收只能看到「count=0」，分不清是采集坏了还是关键词真没内容。
@@ -4225,7 +4453,8 @@ def _browser_probe(payload: Any) -> dict:
         out["count"] = len(items)
         # 出口不带 videoId（PLATFORM_UID_FIELDS 合规约束），只给「标题 + 作者 + 公开地址」
         out["items"] = [{"title": i.get("title"), "author": i.get("author"),
-                         "url": i.get("url"), "publishedText": i.get("publishedText")}
+                         "url": i.get("url"), "publishedAt": i.get("publishedAt"),
+                         "publishedText": i.get("publishedText")}
                         for i in items[:8]]
         if res.get("note"):
             out["note"] = res["note"]
@@ -4625,6 +4854,8 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "delete-entity-leadgen-lead-records": _delete_entity_lead_records,
     "refresh-leadgen-task-stats": _task_stats,
     "get-processed-videos": _processed_videos,
+    "get-processed-videos-page": _processed_videos_page,
+    "refresh-video-publish-time": _refresh_video_publish_time,
     "get-monitor-comment-seen-stats": _monitor_seen_stats,
     # 设置类真数据
     "get-task-config": _task_config,
@@ -4637,6 +4868,7 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     # AI 智能体人设库（真实落库）
     "save-ai-agents": _save_ai_agents,
     "delete-ai-agent": _delete_ai_agent,
+    "upsert-playbook-persona": _upsert_playbook_persona,
     "get-persona-test-quota": _persona_test_quota,
     "dev-test-persona-ai": _persona_test,
     "get-task-model-settings": lambda a: ai_personas.public_model_settings(DB_PATH),
@@ -4907,14 +5139,39 @@ def desktop_requeue_command(payload: dict = Body(default={})) -> dict:
 
 @router.post("/desktop/warmup-progress")
 def desktop_warmup_progress(payload: dict = Body(default={})) -> dict:
-    account_id = desktop_commands.warmup_progress_account(str(payload.get("id") or ""))
+    progress = desktop_commands.record_warmup_progress(str(payload.get("id") or ""))
     video_id = str(payload.get("videoId") or "")
-    if not account_id or not video_id.isdecimal() or not 6 <= len(video_id) <= 24:
+    account_id = str(progress.get("accountId") or "")
+    task_id = str(progress.get("taskId") or "")
+    if not account_id or not task_id or not video_id.isdecimal() or not 6 <= len(video_id) <= 24:
         return {"success": False}
+    message = f"养号进度：已确认浏览 {progress['videosWatched']} 屏，继续浏览推荐流"
+    task_logs.append(DB_PATH, task_id, task_id, account_id, message,
+                     run_id=str(progress.get("runId") or ""))
+    event_bus.publish("automation-data", {
+        "type": "trace-log", "taskId": task_id,
+        "payload": {"accountId": account_id, "message": message, "level": "normal"}})
     event_bus.publish("automation-data", {
         "type": "current-action", "payload": {"accountId": account_id,
-        "action": "养号中：正在播放视频", "level": "normal"}})
+        "action": f"养号中：已浏览 {progress['videosWatched']} 屏", "level": "normal"}})
     return {"success": True}
+
+
+@router.post("/desktop/warmup-judge")
+def desktop_warmup_judge(payload: dict = Body(default={})) -> dict:
+    video_id = str(payload.get("videoId") or "")
+    title = str(payload.get("title") or "").strip()[:500]
+    if not video_id.isascii() or not video_id.isdecimal() or not 6 <= len(video_id) <= 24 or not title:
+        return {"matched": None}
+    persona = desktop_commands.claim_warmup_judgment(str(payload.get("id") or ""), video_id)
+    if not persona:
+        return {"matched": None}
+    from app.execution.live_leadgen import GenerationError, classify_intent
+    try:
+        result = classify_intent(DB_PATH, persona, {"title": title}, video_only=True, quick=True)
+    except GenerationError:
+        return {"matched": None}
+    return {"matched": result.get("matched")}
 
 
 @router.post("/desktop/result")
@@ -4940,7 +5197,7 @@ def desktop_collect_once(payload: dict = Body(default={})) -> dict:
         return {"success": False, "error": "请提供一个搜索关键词"}
     if not desktop_commands.agent_alive():
         return {"success": False,
-                "error": "桌面壳执行器不在线：请先打开「阿里山AI获客」桌面应用，"
+                "error": "桌面壳执行器不在线：请先打开「红豆铺AI获客」桌面应用，"
                          "并确认抖音账号已登录"}
     try:
         video_max = max(1, min(int(payload.get("videoMax") or 3), 20))

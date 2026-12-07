@@ -1,5 +1,5 @@
 "use strict";
-// Desktop confirmation authorizes one exact cached comment. Renderer payloads
+// The desktop preflight authorizes only exact cached comments. Renderer payloads
 // never choose account/content/scope or turn on other platform writes.
 function createCommentLikeLauncher(io) {
   let busy = false;
@@ -11,9 +11,10 @@ function createCommentLikeLauncher(io) {
     try {
       if ((await io.runtime()).taskIds?.length) throw Error('请先停止正在执行的评论点赞任务');
       const selected = await io.preview(taskId);
-      if (selected.taskId !== taskId || selected.attempts !== 1 || !selected.binding)
+      if (selected.taskId !== taskId || !Array.isArray(selected.targets) ||
+          selected.targets.length < 1 || selected.targets.length > 100 ||
+          selected.attempts !== selected.targets.length || selected.targetCount !== selected.targets.length || !selected.binding)
         throw Error('无法核对真实评论，请重新读取并选择');
-      if (!await io.confirm(selected)) return {success:false,cancelled:true};
       if ((await io.runtime()).taskIds?.length) throw Error('任务状态已改变，请先停止正在执行的任务');
       const file = await io.prepare(taskId, selected.binding);
       await io.activate(file);

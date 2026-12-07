@@ -1,6 +1,9 @@
 import threading
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from app.api import task_runner
 from app.execution import leadgen_plan
@@ -18,7 +21,8 @@ BASE_CONFIG = {
 
 def _run_stream(monkeypatch, tmp_path, *, config=None, items, processed=(),
                 next_video=None, stop_after_waits=None, events=None,
-                build_errors=None, logs=None, finish_state=None):
+                build_errors=None, logs=None, finish_state=None, build_actions=None,
+                interaction_results=None, watch_results=None, read_comments_results=None):
     """跑一次顺序任务到 build 为止，返回（壳收到的指令序列, 每个视频的指定地址）。
 
     next_video: 点「下一个」的返回值；不给就当作「页面上没有切换控件」，
@@ -44,7 +48,11 @@ def _run_stream(monkeypatch, tmp_path, *, config=None, items, processed=(),
                     "ok": False, "error": "当前页没有「下一个」切换控件"}
             return next_video or {"ok": False, "error": "当前页没有「下一个」切换控件"}
         if kind == "read-comments":
+            if read_comments_results:
+                return read_comments_results.pop(0)
             return {"ok": True, "comments": []}
+        if kind == "inspect-video":
+            return {"ok": True, "item": {}}
         raise AssertionError(kind)
 
     def build(_db, payload, *_args, **_kwargs):
@@ -53,7 +61,7 @@ def _run_stream(monkeypatch, tmp_path, *, config=None, items, processed=(),
             exc = build_errors.pop(0)
             if exc is not None:
                 raise exc
-        return {"actions": [], "planStats": {"selectedVideos": 0}}
+        return {"actions": list(build_actions or []), "planStats": {"selectedVideos": 0}}
 
     def finish(_ctx, status, stats, summary, reason=""):
         if finish_state is not None:
@@ -65,14 +73,19 @@ def _run_stream(monkeypatch, tmp_path, *, config=None, items, processed=(),
         stats=dict(task_runner.EMPTY_STATS), run_id="", started_at=0,
     )
     waits = []
+    clock = [0.0]
     monkeypatch.setattr(browser, "execute", execute)
     monkeypatch.setattr(leadgen_stream, "already_processed",
                         lambda _db, _acc, url: url in set(processed))
     monkeypatch.setattr(live_workflow, "_account", lambda *_: {"id": "account", "nickname": "测试号"})
     monkeypatch.setattr(live_workflow, "_boundary", lambda *_: True)
-    monkeypatch.setattr(live_workflow, "_watch", lambda *_a, **_k: {"ok": True})
+    def watch(*_args, **_kwargs):
+        return watch_results.pop(0) if watch_results else {"ok": True}
+    monkeypatch.setattr(live_workflow, "_watch", watch)
+    monkeypatch.setattr(leadgen_stream, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     def wait_active(_ctx, seconds, **_kwargs):
         waits.append(seconds)
+        clock[0] += seconds
         if events is not None:
             events.append(("wait", seconds))
         if stop_after_waits is not None and len(waits) >= stop_after_waits:
@@ -80,6 +93,13 @@ def _run_stream(monkeypatch, tmp_path, *, config=None, items, processed=(),
             return False
         return True
     monkeypatch.setattr(live_workflow, "_wait_active", wait_active)
+    from app.execution import live_leadgen
+    def perform(_db, kind, **_kwargs):
+        if events is not None:
+            events.append(("interaction", kind))
+        return (next(interaction_results) if interaction_results is not None
+                else {"ok": True, "status": "sent_ok"})
+    monkeypatch.setattr(live_leadgen, "perform", perform)
     monkeypatch.setattr(leadgen_plan, "build", build)
     monkeypatch.setattr(leadgen_stream.settings, "normalize", lambda *_a, **_k: cfg)
     monkeypatch.setattr(task_runner, "_log", lambda _ctx, message, *_args: logs.append(message)
@@ -88,11 +108,155 @@ def _run_stream(monkeypatch, tmp_path, *, config=None, items, processed=(),
     monkeypatch.setattr(task_runner, "_finish", finish)
     monkeypatch.setattr(task_runner, "_emit", lambda *_a, **_k: None)
     monkeypatch.setattr(task_runner, "_emit_task", lambda *_a, **_k: None)
-    monkeypatch.setattr(task_runner.event_bus, "publish", lambda *_a, **_k: None)
+    def publish(kind, payload):
+        if finish_state is not None and kind == "leadgen-task-finished":
+            finish_state["event"] = payload
+
+    monkeypatch.setattr(task_runner.event_bus, "publish", publish)
 
     leadgen_stream.run(ctx, {"mode": "stream", "runTaskId": "run", "keywords": ["智能体开发"],
                              "effectiveConfig": cfg})
     return commands, builds
+
+
+@pytest.mark.parametrize("planned,expected_reason", [(225, "interaction_limit_reached"), (1, "completed")])
+def test_stream_finish_reports_attempts_and_success_separately(monkeypatch, tmp_path, planned, expected_reason):
+    urls = [f"https://www.douyin.com/video/{7000000000000000000 + i}" for i in range(planned)]
+    config = {
+        **BASE_CONFIG, "videoSources": ["specific"], "specifiedUrls": "\n".join(urls),
+        "interactionLimit": 9,
+    }
+    finish_state, logs = {}, []
+    _, builds = _run_stream(
+        monkeypatch, tmp_path, config=config, items=[], finish_state=finish_state, logs=logs,
+        build_actions=[{"type": "post-comment"}] + [{"type": "like-comment"} for _ in range(8)],
+        interaction_results=iter([{"ok": True, "status": "sent_ok"}] +
+                                 [{"status": "skipped"} for _ in range(8)]),
+    )
+
+    assert builds == urls[:1]
+    assert finish_state["status"] == "completed"
+    assert finish_state["reason"] == expected_reason
+    assert finish_state["event"]["reason"] == expected_reason
+    assert finish_state["event"]["progress"] == {
+        "videos": {"done": 1, "planned": planned},
+        "interactions": {"done": 9, "planned": 9, "success": 1, "skipped": 8},
+    }
+    assert finish_state["stats"]["streamInteractionSucceeded"] == 1
+    assert finish_state["stats"]["streamInteractionSkipped"] == 8
+    assert "互动尝试 9/9 次，成功 1 次，跳过 8 次" in finish_state["summary"]
+    assert sum(log.startswith("下一次互动间隔") for log in logs) == 8
+    if planned > 1:
+        assert f"距计划还差 {planned - 1} 条" in finish_state["summary"]
+    else:
+        assert finish_state["summary"].startswith("顺序浏览完成")
+
+
+def test_stream_comment_rejection_cools_down_writes_without_failing_task(monkeypatch, tmp_path):
+    urls = [f"https://www.douyin.com/video/740000000000000000{i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    logs, finish_state, events = [], {}, []
+    config = {**BASE_CONFIG, "videoMax": 2, "interactionLimit": 4}
+
+    commands, builds = _run_stream(
+        monkeypatch, tmp_path, config=config,
+        items=[{"url": url, "title": f"视频 {index}"} for index, url in enumerate(urls)], logs=logs,
+        finish_state=finish_state, events=events,
+        build_actions=[{"type": "post-comment", "text": "已审核评论"},
+                       {"type": "like-comment", "commentId": "123"}],
+        interaction_results=iter([{"ok": False, "status": "sent_fail",
+                                   "code": "comment_receipt_failed", "platformCode": 2105}]),
+    )
+
+    assert builds == urls
+    assert finish_state["status"] == "completed"
+    assert finish_state["stats"]["attempted"] == 1
+    assert finish_state["stats"]["failed"] == 1
+    assert finish_state["stats"]["skipped"] == 3
+    assert [event for event in events if event[0] == "interaction"] == [
+        ("interaction", "post-comment")]
+    assert sum(command["type"] == "read-comments" for command in commands) == 2
+    assert any("5 分钟写入冷却" in message for message in logs)
+    assert sum("写入冷却中" in message for message in logs) == 3
+
+
+def test_stream_stops_immediately_when_platform_says_account_stopped(monkeypatch, tmp_path):
+    url = "https://www.douyin.com/video/7400000000000000001"
+    logs, finish_state, events = [], {}, []
+    config = {**BASE_CONFIG, "videoMax": 1, "interactionLimit": 2}
+
+    _run_stream(
+        monkeypatch, tmp_path, config=config,
+        items=[{"url": url, "title": "视频"}], logs=logs,
+        finish_state=finish_state, events=events,
+        build_actions=[{"type": "post-comment", "text": "已审核评论"},
+                       {"type": "like-comment", "commentId": "123"}],
+        interaction_results=iter([{"ok": False, "status": "sent_fail", "code": "comment_receipt_failed",
+                                   "platformCode": 3002121,
+                                   "error": "平台拒绝本次评论（HTTP 200，平台错误码 3002121）；本轮写入已停止"}]),
+    )
+
+    assert finish_state["status"] == "failed"
+    assert [event for event in events if event[0] == "interaction"] == [
+        ("interaction", "post-comment")]
+    assert "平台明确拒绝本次评论" in finish_state["summary"]
+    assert any("已终止本轮后续写入" in message for message in logs)
+
+
+def test_stream_uncertain_comment_is_not_retried_and_does_not_fail_task(monkeypatch, tmp_path):
+    urls = [f"https://www.douyin.com/video/740000000000000000{i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    logs, finish_state, events = [], {}, []
+    config = {**BASE_CONFIG, "videoMax": 2, "interactionLimit": 4}
+
+    commands, builds = _run_stream(
+        monkeypatch, tmp_path, config=config,
+        items=[{"url": url, "title": f"视频 {index}"} for index, url in enumerate(urls)], logs=logs,
+        finish_state=finish_state, events=events,
+        build_actions=[{"type": "post-comment", "text": "已审核评论"},
+                       {"type": "like-comment", "commentId": "123"}],
+        interaction_results=iter([{"ok": False, "status": "uncertain",
+                                   "code": "comment_receipt_missing"}]),
+    )
+
+    assert builds == urls
+    assert finish_state["status"] == "completed"
+    assert finish_state["stats"]["attempted"] == 1
+    assert finish_state["stats"]["uncertain"] == 1
+    assert finish_state["stats"]["skipped"] == 4
+    assert [event for event in events if event[0] == "interaction"] == [
+        ("interaction", "post-comment")]
+    assert sum(command["type"] == "read-comments" for command in commands) == 2
+    assert any("结果待核验" in message and "不重试" in message for message in logs)
+    assert sum("写入冷却中" in message for message in logs) == 3
+
+
+def test_stream_uncertain_follow_is_skipped_and_cools_down_writes_without_failing_task(monkeypatch, tmp_path):
+    urls = [f"https://www.douyin.com/video/740000000000000000{i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    logs, finish_state, events = [], {}, []
+    config = {**BASE_CONFIG, "videoMax": 2, "interactionLimit": 4, "followLimit": 1}
+
+    commands, builds = _run_stream(
+        monkeypatch, tmp_path, config=config,
+        items=[{"url": url, "title": f"视频 {index}"} for index, url in enumerate(urls)], logs=logs,
+        finish_state=finish_state, events=events,
+        build_actions=[{"type": "follow-user", "recipientId": "123456789"},
+                       {"type": "post-comment", "text": "后续评论"}],
+        interaction_results=iter([{"ok": False, "status": "uncertain",
+                                    "code": "follow_state_unknown_no_retry"}]),
+    )
+
+    assert builds == urls
+    assert finish_state["status"] == "completed"
+    assert finish_state["stats"]["attempted"] == 1
+    assert finish_state["stats"]["uncertain"] == 1
+    assert finish_state["stats"]["skipped"] == 4
+    assert [event for event in events if event[0] == "interaction"] == [
+        ("interaction", "follow-user")]
+    assert sum(command["type"] == "read-comments" for command in commands) == 2
+    assert any("关注结果待核验" in message and "不重试" in message for message in logs)
+    assert any("5 分钟写入冷却" in message for message in logs)
 
 
 def test_stream_watches_video_then_reads_comments_before_planning(monkeypatch, tmp_path):
@@ -153,6 +317,91 @@ def test_stream_watches_video_then_reads_comments_before_planning(monkeypatch, t
     assert events[3] == ("browser", "read-comments")
 
 
+def test_unconfirmed_playback_skips_one_video_and_continues(monkeypatch, tmp_path):
+    urls = [f"https://www.douyin.com/video/740000000000000000{i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    logs, finish_state = [], {}
+    commands, builds = _run_stream(
+        monkeypatch, tmp_path, items=urls,
+        config={**BASE_CONFIG, "videoMax": 2, "interactionLimit": 1,
+                "stayMin": 1, "stayMax": 1},
+        next_video={"ok": True, "videoUrl": urls[1], "title": "下一条"},
+        watch_results=[{"ok": False, "code": "video_playback_unconfirmed",
+                        "error": "未确认目标视频正在播放",
+                        "diag": {"recoveries": 3, "watchedSeconds": 0, "readyState": 4}},
+                       {"ok": True}],
+        build_actions=[{"type": "post-comment", "text": "相关讨论"}],
+        logs=logs, finish_state=finish_state)
+
+    assert builds == [urls[1]]
+    assert finish_state["status"] == "completed"
+    assert finish_state["stats"]["skipped"] == 1
+    assert "播放未确认" in " ".join(logs)
+    assert "恢复 3 次" in " ".join(logs)
+    assert sum(command["type"] == "read-comments" for command in commands) == 1
+
+
+@pytest.mark.parametrize(("failure", "expected_log"), [
+    ({"ok": False, "code": "video_identity_unconfirmed", "error": "目标视频身份不一致"},
+     "当前视频身份持续无法确认"),
+    ({"ok": False, "code": "comment_panel_unconfirmed", "error": "评论区未展开"},
+     "评论区多次尝试后仍未能确认展开"),
+])
+def test_recoverable_comment_read_failure_skips_current_video_and_continues(
+        monkeypatch, tmp_path, failure, expected_log):
+    urls = [f"https://www.douyin.com/video/740000000000000000{i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    logs, finish_state = [], {}
+    commands, builds = _run_stream(
+        monkeypatch, tmp_path, items=urls,
+        config={**BASE_CONFIG, "videoMax": 2, "interactionLimit": 1},
+        next_video={"ok": True, "videoUrl": urls[1], "title": "下一条"},
+        read_comments_results=[failure, {"ok": True, "comments": []}],
+        build_actions=[{"type": "post-comment", "text": "相关讨论"}],
+        logs=logs, finish_state=finish_state)
+
+    assert builds == [urls[1]]
+    assert finish_state["status"] == "completed"
+    assert finish_state["stats"]["skipped"] == 1
+    assert expected_log in " ".join(logs)
+    assert sum(command["type"] == "read-comments" for command in commands) == 2
+
+
+def test_comment_read_authentication_failure_stops_stream(monkeypatch, tmp_path):
+    url = "https://www.douyin.com/video/7400000000000000001"
+    finish_state = {}
+    _run_stream(
+        monkeypatch, tmp_path, items=[url],
+        read_comments_results=[{"ok": False, "loginWall": True,
+                                "error": "抖音账号未登录（检测到登录墙）"}],
+        finish_state=finish_state)
+
+    assert finish_state["status"] == "failed"
+    assert finish_state["reason"] == "stream_failed"
+    assert "未登录" in finish_state["summary"]
+
+
+def test_lone_surrogate_in_video_title_does_not_abort_stream(monkeypatch, tmp_path):
+    urls = [f"https://www.douyin.com/video/740000000000000000{i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    finish_state = {}
+    _run_stream(
+        monkeypatch, tmp_path,
+        items=[{"url": urls[0], "title": "坏字符\ud83d标题"},
+               {"url": urls[1], "title": "正常标题"}],
+        config={**BASE_CONFIG, "videoMax": 2, "interactionLimit": 3},
+        finish_state=finish_state,
+        build_actions=[{"type": "like-video"}],
+    )
+
+    assert finish_state["status"] == "completed"
+    assert finish_state["reason"] == "completed"
+    with sqlite3.connect(tmp_path / "lead.db") as con:
+        titles = [row[0] for row in con.execute(
+            "SELECT title FROM live_action_results WHERE action='search-video' ORDER BY id")]
+    assert "坏字符\ufffd标题" in titles
+
+
 def test_retryable_generation_failure_skips_one_video_and_continues(monkeypatch, tmp_path):
     from app.execution.live_leadgen import GenerationError
 
@@ -169,6 +418,44 @@ def test_retryable_generation_failure_skips_one_video_and_continues(monkeypatch,
     assert builds[1] == urls[1]
     assert any("已跳过本条并继续下一条" in message for message in logs)
     assert commands[-1]["type"] == "read-comments"
+
+
+def test_page_script_timeout_skips_one_video_and_continues(monkeypatch, tmp_path):
+    from app.execution.leadgen_plan import PageScriptTimeout
+
+    urls = [f"https://www.douyin.com/video/{7400000000000000000 + i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    logs, finish_state = [], {}
+    commands, builds = _run_stream(
+        monkeypatch, tmp_path, items=urls,
+        config={**BASE_CONFIG, "videoMax": 2, "interactionLimit": 1},
+        next_video={"ok": True, "videoUrl": urls[1], "title": "下一条"},
+        build_errors=[PageScriptTimeout("inspect-profile", "页面脚本执行超时（8s）"), None],
+        logs=logs, finish_state=finish_state)
+
+    assert builds == [urls[0], urls[1]]
+    assert finish_state["status"] == "completed"
+    assert finish_state["stats"]["skipped"] == 1
+    assert any("页面读取超时（inspect-profile）" in message for message in logs)
+    assert sum(command["type"] == "read-comments" for command in commands) == 2
+
+
+def test_comment_read_timeout_skips_video_and_continues(monkeypatch, tmp_path):
+    urls = [f"https://www.douyin.com/video/{7400000000000000000 + i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    logs, finish_state = [], {}
+    commands, builds = _run_stream(
+        monkeypatch, tmp_path, items=urls,
+        config={**BASE_CONFIG, "videoMax": 2, "interactionLimit": 1},
+        next_video={"ok": True, "videoUrl": urls[1], "title": "下一条"},
+        read_comments_results=[{"ok": False, "error": "页面脚本执行超时（90s）"},
+                               {"ok": True, "comments": []}],
+        logs=logs, finish_state=finish_state)
+
+    assert builds == [urls[1]]
+    assert finish_state["status"] == "completed"
+    assert finish_state["stats"]["skipped"] == 1
+    assert any("评论区读取超时" in message and "未执行互动" in message for message in logs)
 
 
 def test_nonrecoverable_generation_failure_stops_before_next_video(monkeypatch, tmp_path):
@@ -220,12 +507,14 @@ def test_generation_failure_classification_distinguishes_retryable_from_configur
         return HTTPError("https://model.example/v1", code, "provider failure", {}, None)
 
     assert _generation_failure_recoverable(URLError("temporary network failure")) is True
+    assert _generation_failure_recoverable(TimeoutError("model response timed out")) is True
     assert _generation_failure_recoverable(http_error(429)) is True
     assert _generation_failure_recoverable(http_error(503)) is True
     assert _generation_failure_recoverable(http_error(401)) is False
     assert _generation_failure_recoverable(http_error(403)) is False
     assert _generation_failure_recoverable(http_error(404)) is False
     assert _generation_failure_recoverable(RuntimeError("model credential is missing")) is False
+    assert _generation_failure_recoverable(RuntimeError("unexpected provider response")) is True
 
     cloudflare = RuntimeError("provider rejected request")
     cloudflare.safe_reason = "Cloudflare error code 1010"
@@ -355,8 +644,8 @@ FEED_CONFIG = {
 
 def _run_feed(monkeypatch, tmp_path, *, feed_pages, next_videos=None,
               processed=(), build_actions=None, config=None,
-              watch_log=None, classify=None, order_log=None,
-              stop_after_waits=None):
+              watch_log=None, classify=None, order_log=None, video_metadata=None,
+              stop_after_waits=None, logs=None):
     """跑一次推荐页单遍式任务，返回（壳收到的指令序列, build 的地址序列, 视频间隔等待秒数序列）。
 
     feed_pages: read-source-videos 每次调用的返回 items（按调用次序弹出）。
@@ -382,6 +671,8 @@ def _run_feed(monkeypatch, tmp_path, *, feed_pages, next_videos=None,
             return {"ok": False, "error": "当前页没有「下一个」切换控件"}
         if kind == "read-comments":
             return {"ok": True, "comments": []}
+        if kind == "inspect-video":
+            return {"ok": True, "item": dict(video_metadata or {})}
         raise AssertionError(kind)
 
     def build(_db, payload, *_args, comment_cache=None, **_kwargs):
@@ -395,6 +686,7 @@ def _run_feed(monkeypatch, tmp_path, *, feed_pages, next_videos=None,
         stats=dict(task_runner.EMPTY_STATS), run_id="", started_at=0,
     )
     waits: list[int] = []
+    clock = [0.0]
 
     monkeypatch.setattr(browser, "execute", execute)
     monkeypatch.setattr(leadgen_stream, "already_processed",
@@ -403,9 +695,11 @@ def _run_feed(monkeypatch, tmp_path, *, feed_pages, next_videos=None,
     monkeypatch.setattr(live_workflow, "_boundary", lambda *_: True)
     monkeypatch.setattr(live_workflow, "_watch",
                         lambda _ctx, _a, _s, **_kwargs: (watch_log.append(_s) if watch_log is not None else None)
-                        or {"ok": True})
+                        or clock.__setitem__(0, clock[0] + _s) or {"ok": True})
+    monkeypatch.setattr(leadgen_stream, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     def wait_active(_ctx, seconds, **_kwargs):
         waits.append(seconds)
+        clock[0] += seconds
         if order_log is not None:
             order_log.append("wait")
         if stop_after_waits is not None and len(waits) >= stop_after_waits:
@@ -413,12 +707,20 @@ def _run_feed(monkeypatch, tmp_path, *, feed_pages, next_videos=None,
             return False
         return True
     monkeypatch.setattr(live_workflow, "_wait_active", wait_active)
+    from app.execution import live_leadgen
+    def perform(_db, kind, **_kwargs):
+        if order_log is not None:
+            order_log.append("interaction:" + kind)
+        return {"ok": True, "status": "sent_ok"}
+    monkeypatch.setattr(live_leadgen, "perform", perform)
     if classify is not None:
         import app.execution.live_leadgen as live_leadgen
         monkeypatch.setattr(live_leadgen, "classify_intent", classify)
     monkeypatch.setattr(leadgen_plan, "build", build)
     monkeypatch.setattr(leadgen_stream.settings, "normalize", lambda *_a, **_k: cfg)
-    for name in ("_log", "_action", "_finish", "_emit", "_emit_task"):
+    monkeypatch.setattr(task_runner, "_log",
+                        lambda _ctx, message, *_a, **_k: logs.append(message) if logs is not None else None)
+    for name in ("_action", "_finish", "_emit", "_emit_task"):
         monkeypatch.setattr(task_runner, name, lambda *_a, **_k: None)
     monkeypatch.setattr(task_runner.event_bus, "publish", lambda *_a, **_k: None)
 
@@ -461,29 +763,28 @@ def test_feed_swipes_past_processed_without_staying(monkeypatch, tmp_path):
     assert builds == [FEED_URLS[0], FEED_URLS[2], FEED_URLS[3]]
 
 
-def test_feed_waits_between_videos_even_without_actions(monkeypatch, tmp_path):
-    """AI 拒绝、一条动作都没产生的视频，同样按设置的间隔等待 ——
-    旧实现只在动作后等待，拒绝跳过的视频 77 秒就切下一条。"""
+def test_feed_does_not_apply_interaction_interval_between_videos_without_actions(monkeypatch, tmp_path):
+    """没有产生互动动作时不等待互动间隔，视频之间正常切换。"""
     config = {**FEED_CONFIG, "videoMax": 2, "intervalMin": 180, "intervalMax": 300}
     pages = [[{"url": FEED_URLS[0], "title": "第一条"}]]
     nexts = [{"ok": True, "videoUrl": FEED_URLS[1], "title": "第二条"}]
     _events, _builds, waits = _run_feed(monkeypatch, tmp_path, feed_pages=pages,
                                         next_videos=nexts, config=config,
                                         build_actions=[])
-    assert len(waits) == 1  # 最后一条之后不再等待
-    assert 180 <= waits[0] <= 300
+    assert waits == []
 
 
-def test_feed_switches_video_before_waiting_between_videos(monkeypatch, tmp_path):
-    """互动间隔应发生在已切换到的下一条视频上，避免界面长时间停在上一条。"""
+def test_feed_applies_interval_between_interaction_actions_not_video_changes(monkeypatch, tmp_path):
+    """间隔发生在两次互动之间；同视频连续动作也遵守，换视频本身不等待。"""
     order = []
     pages = [[{"url": FEED_URLS[0], "title": "第一条"}]]
-    nexts = [{"ok": True, "videoUrl": FEED_URLS[1], "title": "第二条"}]
-    _run_feed(monkeypatch, tmp_path, feed_pages=pages, next_videos=nexts,
-              config={**FEED_CONFIG, "videoMax": 2, "intervalMin": 180, "intervalMax": 300},
+    _run_feed(monkeypatch, tmp_path, feed_pages=pages,
+              config={**FEED_CONFIG, "videoMax": 1, "intervalMin": 30, "intervalMax": 30},
+              build_actions=[{"type": "like-video"}, {"type": "post-comment", "text": "相关讨论"}],
               order_log=order)
 
-    assert order.index("next-video") < order.index("wait") < order.index("read-comments", order.index("next-video"))
+    assert order.index("interaction:like-video") < order.index("wait") < order.index("interaction:post-comment")
+    assert order.count("wait") == 1
 
 
 def test_feed_retries_in_place_when_next_arrow_fails(monkeypatch, tmp_path):
@@ -523,9 +824,8 @@ def test_feed_recovers_after_live_or_non_video_item(monkeypatch, tmp_path):
     assert builds == FEED_URLS[:2]
 
 
-def test_persona_mismatch_swipes_after_preview_window(monkeypatch, tmp_path):
-    """人设不符（用户 2026-11-20 口径）：只看预判窗口（3-8 秒）就划走——
-    不读评论区、不进计划、不等互动间隔，像真人一样连续快滑。"""
+def test_persona_mismatch_gets_short_preview_but_no_full_dwell_or_comments(monkeypatch, tmp_path):
+    """人设不符的视频只快速预览 3-8 秒，不读评论也不进入完整停留。"""
     watches = []
     pages = [[{"url": FEED_URLS[0], "title": "剧情视频"}]]
     nexts = [{"ok": True, "videoUrl": u, "title": "下一条"} for u in FEED_URLS[1:4]]
@@ -536,15 +836,41 @@ def test_persona_mismatch_swipes_after_preview_window(monkeypatch, tmp_path):
     # 全程不读评论、不生成计划
     assert [c["type"] for c in events].count("read-comments") == 0
     assert builds == []
-    # 每条只看预判窗口
-    assert len(watches) == 3 and all(3 <= s <= 8 for s in watches)
+    assert watches and all(3 <= seconds <= 8 for seconds in watches)
     # 快滑之间只有 1-3 秒的小停顿，不等 180-300 秒的互动间隔
     assert waits and all(1 <= s <= 3 for s in waits)
 
 
-def test_persona_match_keeps_full_flow(monkeypatch, tmp_path):
-    """人设相符：预判窗口 + 剩余停留合计仍在设置的 10-20 秒区间，
-    之后照常读评论、进计划。"""
+def test_persona_classifier_error_fails_closed_after_short_preview(monkeypatch, tmp_path):
+    watches = []
+    pages = [[{"url": FEED_URLS[0], "title": "有标题的视频"}]]
+    config = {**FEED_CONFIG, "videoMax": 1,
+              "enablePersonaVideoFilter": True, "aiReplyMode": "ai"}
+    events, builds, _waits = _run_feed(monkeypatch, tmp_path, feed_pages=pages,
+        config=config, watch_log=watches,
+        classify=lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("模型不可用")))
+
+    assert watches and all(3 <= seconds <= 8 for seconds in watches)
+    assert [command["type"] for command in events].count("read-comments") == 0
+    assert builds == []
+
+
+def test_missing_video_text_does_not_pass_persona_filter(monkeypatch, tmp_path):
+    watches = []
+    pages = [[{"url": FEED_URLS[0]}]]
+    config = {**FEED_CONFIG, "videoMax": 1,
+              "enablePersonaVideoFilter": True, "aiReplyMode": "ai"}
+    events, builds, _waits = _run_feed(monkeypatch, tmp_path, feed_pages=pages,
+        config=config, watch_log=watches,
+        classify=lambda *_a, **_k: pytest.fail("缺少标题/简介时不应调用 AI"))
+
+    assert watches and all(3 <= seconds <= 8 for seconds in watches)
+    assert [command["type"] for command in events].count("read-comments") == 0
+    assert builds == []
+
+
+def test_persona_match_keeps_full_dwell_then_reads_comments(monkeypatch, tmp_path):
+    """标题/简介初筛通过后，完整执行视频停留，再读取评论区。"""
     watches = []
     pages = [[{"url": FEED_URLS[0], "title": "获客相关视频"}]]
     nexts = [{"ok": True, "videoUrl": u, "title": "下一条"} for u in FEED_URLS[1:2]]
@@ -555,13 +881,25 @@ def test_persona_match_keeps_full_flow(monkeypatch, tmp_path):
         classify=lambda *_a, **_k: {"matched": True, "reason": "符合"})
     assert [c["type"] for c in events].count("read-comments") == 2
     assert builds == FEED_URLS[:2]
-    # 相符视频分两段看：预判窗口 + 剩余停留，每条合计仍在设置的 10-20 秒区间
-    assert len(watches) == 4
-    assert all(10 <= watches[i] + watches[i + 1] <= 20 for i in (0, 2))
+    assert len(watches) == 2
+    assert all(10 <= seconds <= 20 for seconds in watches)
 
 
-def test_hard_filter_swipes_quickly_without_ai_call(monkeypatch, tmp_path):
-    """开屏快判（排除标题词/超时间窗）：3-8 秒划走，不调 AI、不读评论。"""
+def test_ad_video_uses_only_metadata_screening_without_preview_or_comments(monkeypatch, tmp_path):
+    pages = [[{"url": FEED_URLS[0], "title": "品牌合作推广", "isAd": True}]]
+    nexts = [{"ok": True, "videoUrl": FEED_URLS[1], "title": "正常视频"}]
+    watches = []
+    config = {**FEED_CONFIG, "videoMax": 1, "skipAdVideos": True}
+    events, builds, _waits = _run_feed(monkeypatch, tmp_path, feed_pages=pages,
+        next_videos=nexts, config=config, watch_log=watches)
+
+    assert len(watches) == 1 and 10 <= watches[0] <= 20
+    assert [command["type"] for command in events].count("read-comments") == 1
+    assert builds == [FEED_URLS[1]]
+
+
+def test_hard_filter_skips_before_dwell_and_comment_read(monkeypatch, tmp_path):
+    """排除标题词/超时间窗在评论读取前完成，不调人设 AI。"""
     watches = []
     ai_calls = []
     pages = [[{"url": FEED_URLS[0], "title": "剧情视频", "publishedText": "2020-01-01"}]]
@@ -574,9 +912,49 @@ def test_hard_filter_swipes_quickly_without_ai_call(monkeypatch, tmp_path):
         classify=lambda *_a, **_k: ai_calls.append(1) or {"matched": True, "reason": ""})
     assert [c["type"] for c in events].count("read-comments") == 0
     assert builds == []
-    assert watches and all(3 <= s <= 8 for s in watches)
+    assert watches == []
     assert ai_calls == []  # 开屏快判是本地筛选，不花 AI 额度
     assert waits and all(1 <= s <= 3 for s in waits)
+
+
+def test_publish_time_filter_log_shows_read_value_window_and_decision(monkeypatch, tmp_path):
+    pages = [[{"url": FEED_URLS[0], "title": "剧情视频", "publishedText": "2020-01-01"}]]
+    logs = []
+    config = {**FEED_CONFIG, "videoMax": 1, "recommendVideoTimeFilter": "3d"}
+    events, builds, _waits = _run_feed(monkeypatch, tmp_path, feed_pages=pages,
+        config=config, logs=logs)
+
+    assert [command["type"] for command in events].count("read-comments") == 0
+    assert builds == []
+    assert any("视频发布时间为 2020-01-01，超出筛选范围（近3天）" in message
+               for message in logs)
+
+
+def test_unknown_publish_time_is_skipped_before_comment_read(monkeypatch, tmp_path):
+    pages = [[{"url": FEED_URLS[0], "title": "符合关键词的视频", "description": "简介提到智能体开发"}]]
+    config = {**FEED_CONFIG, "videoMax": 1, "recommendVideoTimeFilter": "3d"}
+    events, builds, _waits = _run_feed(monkeypatch, tmp_path, feed_pages=pages, config=config)
+    assert [command["type"] for command in events].count("inspect-video") == 1
+    assert [command["type"] for command in events].count("read-comments") == 0
+    assert builds == []
+
+
+def test_detail_publish_time_overrides_inaccurate_feed_card_text(monkeypatch, tmp_path):
+    pages = [[{"url": FEED_URLS[0], "title": "符合关键词的视频", "publishedText": "2020-01-01"}]]
+    config = {**FEED_CONFIG, "videoMax": 1, "recommendVideoTimeFilter": "3d"}
+    events, builds, _waits = _run_feed(monkeypatch, tmp_path, feed_pages=pages, config=config,
+                                       video_metadata={"publishedText": "刚刚"})
+    assert [command["type"] for command in events].count("inspect-video") == 1
+    assert [command["type"] for command in events].count("read-comments") == 1
+    assert builds == [FEED_URLS[0]]
+
+
+def test_title_filter_skips_before_comment_read(monkeypatch, tmp_path):
+    pages = [[{"url": FEED_URLS[0], "title": "不相关剧情", "description": "这条简介没有目标主题"}]]
+    config = {**FEED_CONFIG, "videoMax": 1, "includeTitleKeywords": ["智能体开发"]}
+    events, builds, _waits = _run_feed(monkeypatch, tmp_path, feed_pages=pages, config=config)
+    assert [command["type"] for command in events].count("read-comments") == 0
+    assert builds == []
 
 
 def test_wait_active_emits_and_clears_ephemeral_countdown(monkeypatch):
@@ -657,18 +1035,18 @@ def test_ad_video_skips_without_dwell_or_comment_read(monkeypatch, tmp_path):
     assert builds == [normal_url]
 
 
-def test_search_interval_starts_after_next_video_is_confirmed(monkeypatch, tmp_path):
-    urls = [f"https://www.douyin.com/video/740000000000000000{i}" for i in (1, 2)]
+def test_search_interval_is_between_interactions_not_video_changes(monkeypatch, tmp_path):
+    urls = ["https://www.douyin.com/video/7400000000000000001"]
     events = []
     monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
-    config = {**BASE_CONFIG, "videoMax": 2, "interactionLimit": 2,
+    config = {**BASE_CONFIG, "videoMax": 1, "interactionLimit": 2,
               "intervalMin": 30, "intervalMax": 30}
-    _run_stream(monkeypatch, tmp_path, config=config, items=urls,
-        next_video={"ok": True, "videoUrl": urls[1], "title": "下一条"}, events=events)
-    next_index = events.index(("browser", "next-video"))
+    _run_stream(monkeypatch, tmp_path, config=config, items=urls, events=events,
+        build_actions=[{"type": "like-video"}, {"type": "post-comment", "text": "相关讨论"}])
     wait_index = events.index(("wait", 30))
-    comments_index = events.index(("browser", "read-comments"), next_index + 1)
-    assert next_index < wait_index < comments_index
+    first_action = events.index(("interaction", "like-video"))
+    second_action = events.index(("interaction", "post-comment"))
+    assert first_action < wait_index < second_action
 
 
 def test_empty_comment_list_is_a_normal_video_result(monkeypatch, tmp_path):

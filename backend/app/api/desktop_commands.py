@@ -45,8 +45,9 @@ AGENT_ALIVE_WINDOW_S = 30.0
 # 养号浏览一条指令就要 40+ 秒，误判的后果是任务中途连续失败（真机 2026-11-14 复现）。
 _INFLIGHT: dict[str, float] = {}
 _INFLIGHT_TIMEOUTS: dict[str, float] = {}
-# 在飞指令的最长容忍时间：壳侧单条硬超时 6 分钟，留 1 分钟余量，防泄漏导致永远 alive
+# 在飞指令默认最长容忍时间：壳侧单条硬超时 6 分钟，留 1 分钟余量，防泄漏导致永远 alive
 INFLIGHT_MAX_S = 420.0
+MANUAL_VERIFY_MAX_S = 8 * 60 * 60
 
 # 派发即执行记账：cmd_id -> accountId。壳取走一条就占住该账号，回传结果后释放；
 # 取指时跳过「账号正忙」的指令（留在队列里，等它的上一条跑完再派），
@@ -61,7 +62,7 @@ _TAKEN: dict[str, dict] = {}
 def _reap_running_locked(now: float) -> None:
     """执行中记账的泄漏兜底：壳崩溃后收不到回执，超时释放账号，别把队列卡死。"""
     for cmd_id, ts in list(_RUNNING_AT.items()):
-        if now - ts > INFLIGHT_MAX_S:
+        if now - ts > _INFLIGHT_TIMEOUTS.get(cmd_id, INFLIGHT_MAX_S):
             _RUNNING.pop(cmd_id, None)
             _RUNNING_AT.pop(cmd_id, None)
             _TAKEN.pop(cmd_id, None)
@@ -84,13 +85,23 @@ def publish(command: dict) -> str:
     with _EVENT:
         _QUEUE.append(payload)
         _INFLIGHT[cmd_id] = time.time()
+        if command.get("type") in {"inspect-video", "watch-video"}:
+            # Video pages can pause for a user-completed verification challenge.
+            # Keep the account slot reserved for the same bounded window as the
+            # shell command and backend result wait.
+            _INFLIGHT_TIMEOUTS[cmd_id] = MANUAL_VERIFY_MAX_S
         if command.get("type") == "watch-video":
             try:
                 seconds = float(command.get("seconds", 0))
                 if 0 <= seconds <= 3600:
-                    _INFLIGHT_TIMEOUTS[cmd_id] = max(INFLIGHT_MAX_S, seconds + 180)
+                    _INFLIGHT_TIMEOUTS[cmd_id] = max(MANUAL_VERIFY_MAX_S, seconds + 180)
             except (ValueError, TypeError):
                 pass
+        if command.get("type") == "warmup-watch" and (command.get("titleKeywords") or command.get("persona")):
+            deadline_ms = command.get("deadlineMs")
+            if isinstance(deadline_ms, (int, float)):
+                remaining = min(8 * 60 * 60, deadline_ms / 1000 - time.time())
+                _INFLIGHT_TIMEOUTS[cmd_id] = max(INFLIGHT_MAX_S, remaining + 120)
         _EVENT.notify_all()
     return cmd_id
 
@@ -257,6 +268,40 @@ def warmup_progress_account(cmd_id: str) -> str:
         if str(cmd.get("type") or "") != "warmup-watch":
             return ""
         return str(cmd.get("accountId") or "")
+
+
+def record_warmup_progress(cmd_id: str) -> dict:
+    """Count a newly confirmed video without retaining its platform identifier."""
+    with _LOCK:
+        cmd = _TAKEN.get(str(cmd_id))
+        if (not cmd or str(cmd_id) not in _RUNNING
+                or str(cmd.get("type") or "") != "warmup-watch"):
+            return {}
+        count = int(cmd.get("_warmupProgressCount") or 0) + 1
+        cmd["_warmupProgressCount"] = count
+        return {
+            "accountId": str(cmd.get("accountId") or ""),
+            "taskId": str(cmd.get("taskId") or ""),
+            "runId": str(cmd.get("runId") or ""),
+            "videosWatched": max(0, int(cmd.get("watchedBefore") or 0)) + count,
+        }
+
+
+def claim_warmup_judgment(cmd_id: str, video_id: str) -> dict:
+    """限于当前养号指令，且同一个视频只调一次模型。"""
+    with _LOCK:
+        cmd = _TAKEN.get(cmd_id)
+        if (not cmd or not _RUNNING.get(cmd_id) or cmd.get("type") != "warmup-watch"
+                or cmd_id in _CANCELLED or not isinstance(cmd.get("persona"), dict) or not cmd["persona"]
+                or not isinstance(cmd.get("deadlineMs"), (int, float))
+                or time.time() * 1000 >= cmd["deadlineMs"]):
+            return {}
+        judged = cmd.setdefault("_judged", set())
+        limit = cmd.get("scrolls")
+        if not isinstance(limit, int) or video_id in judged or len(judged) >= min(20, limit):
+            return {}
+        judged.add(video_id)
+        return dict(cmd["persona"])
 
 
 def peek_queue() -> list[dict]:

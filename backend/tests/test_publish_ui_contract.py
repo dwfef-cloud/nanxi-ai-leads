@@ -36,6 +36,13 @@ CONFIG_KEYS = [
     "publishMode", "staggerMinSec", "staggerMaxSec",
     "coverEnabled", "coverMode", "coverLandscapePath", "coverPortraitPath",
     "runAt", "schedule", "items", "filePath", "filePaths", "media",
+    "publishOptions", "accountOptions", "optionOverrides",
+    "topicsEnabled", "topics", "visibilityEnabled", "visibility",
+    "downloadEnabled", "allowDownload", "declarationEnabled", "declaration",
+    "collectionEnabled", "collectionName", "mentionsEnabled", "mentions",
+    "activityEnabled", "activityName", "musicEnabled", "musicName", "musicAuthor",
+    "locationEnabled", "locationName", "locationAddress", "hotspotEnabled", "hotspotName",
+    "syncEnabled", "syncTargets",
 ]
 
 # 前端有、后端没接的键 —— 每条都必须对应清单里的一条「部分实现」，不能悄悄沉底。

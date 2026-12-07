@@ -91,6 +91,44 @@ def stop(run_id: str) -> bool:
     return True
 
 
+def active_run_ids() -> set[str]:
+    with _STATE_LOCK:
+        return set(_STOP)
+
+
+def mark_stale_stopped(db_path, run_id: str) -> bool:
+    """Close a persisted active run when its in-memory worker no longer exists."""
+    if is_running(run_id):
+        return False
+    with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
+        cur = con.execute(
+            "UPDATE batch_follow_runs SET status='stopped', ended_ms=? "
+            "WHERE id=? AND status IN ('running','paused','pending','preparing','queued')",
+            (_now_ms(), run_id),
+        )
+        return cur.rowcount > 0
+
+
+def reconcile_stale_runs(db_path, *, grace_ms: int = 30_000) -> int:
+    """Mark old DB rows stopped after restart without touching live workers."""
+    cutoff = _now_ms() - max(0, int(grace_ms))
+    live_ids = active_run_ids()
+    with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
+        rows = con.execute(
+            "SELECT id FROM batch_follow_runs WHERE status IN "
+            "('running','paused','pending','preparing','queued') AND started_ms<?",
+            (cutoff,),
+        ).fetchall()
+        stale_ids = [str(row[0]) for row in rows if str(row[0]) not in live_ids]
+        if stale_ids:
+            con.executemany(
+                "UPDATE batch_follow_runs SET status='stopped', ended_ms=? "
+                "WHERE id=? AND status IN ('running','paused','pending','preparing','queued')",
+                [(_now_ms(), run_id) for run_id in stale_ids],
+            )
+        return len(stale_ids)
+
+
 # --------------------------------------------------------------- 文案
 def _pick_line(raw: Any) -> str:
     """话术框里可以写多行，每行一条；随机取一条，避免所有人收到同一句。"""
@@ -128,8 +166,8 @@ def _comment_text(db_path, cfg: Mapping[str, Any], account_id: str, *, nickname:
             return "", str(generated.get("reason") or "AI 未生成可发送的评论")
         return str(generated.get("text") or ""), ""
     text = _fill(_pick_line(cfg.get("commentTemplate")), nickname)
-    if not 5 <= len(text) <= 200:
-        return "", "评论话术为空或长度不在 5 到 200 字之间"
+    if not 5 <= len(text) <= 60:
+        return "", "评论话术为空或长度不在 5 到 60 字之间"
     return text, ""
 
 
@@ -492,13 +530,21 @@ def start(db_path, payload: Any) -> dict:
     with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
         con.row_factory = sqlite3.Row
         rows = con.execute(
-            f"SELECT id,nickname FROM accounts WHERE id IN ({','.join('?' * len(account_ids))})",
+            f"SELECT id,name,nickname FROM accounts WHERE id IN ({','.join('?' * len(account_ids))})",
             account_ids).fetchall()
-    nicknames = {str(r["id"]): str(r["nickname"] or "") for r in rows}
-    missing = [a for a in account_ids if not nicknames.get(a)]
-    if missing:
+    nicknames = {
+        str(r["id"]): str(r["nickname"] or r["name"] or "").strip()
+        for r in rows
+    }
+    missing_accounts = [a for a in account_ids if a not in nicknames]
+    missing_nicknames = [a for a in account_ids if a in nicknames and not nicknames[a].strip()]
+    if missing_accounts:
         return {"ok": False,
-                "reason": "账号信息不完整（缺少登录昵称），请先在账号管理里重新同步：" + "、".join(missing)}
+                "reason": "执行账号未同步到本地账号池，请先在账号管理里同步：" + "、".join(missing_accounts)}
+    if missing_nicknames:
+        return {"ok": False,
+                "reason": "账号已存在，但账号名称和登录昵称都为空。请在账号管理里补全账号信息：" +
+                          "、".join(missing_nicknames)}
 
     # 同名账号并行会让页面身份核对互相干扰，串行排队
     with _STATE_LOCK:

@@ -10,15 +10,39 @@ test('first-frame gate rejects stale, hidden, stopped and disconnected previews'
   }
 });
 
-test('dashboard projection isolates real runs, keeps short finishes and respects new account owners',async()=>{
+test('dashboard projection keeps actual run identities and never invents preview cards',async()=>{
   const code=fs.readFileSync(path.resolve(__dirname,'../../ui/assets/LiveDashboardModel.js'),'utf8');
-  const {projectLiveCards,liveStatusText}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+  const {projectLiveCards,projectExecutionCards,liveStatusText,preferredDashboardLogId}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
   const current={mode:'live',taskKind:'comment_like',taskId:'t',runId:'new',accountId:'a',startedAt:200,
     status:'failed',isSessionFinished:true,stats:{commentLikeSuccess:0,commentLikeUncertain:1}};
   const items=[{...current,runId:'old',startedAt:100},{...current,mode:'offline',runId:'offline',startedAt:300},current];
-  const cards=projectLiveCards(items);assert.equal(cards.length,1);assert.equal(cards[0].runId,'new');
+  const cards=projectLiveCards(items);assert.equal(cards.length,2);assert.equal(cards[0].runId,'new');
+  assert.notEqual(cards[0].id,cards[1].id);
   assert.equal(cards[0].displayStats.commentLikeStats.success,0);assert.equal(liveStatusText(cards[0]),'结果待核验');
-  assert.equal(projectLiveCards(items,new Set(['a'])).length,0);
+  assert.equal(projectLiveCards(items,new Set(['new'])).length,1);
   assert.equal(projectLiveCards([current],new Set(),new Set(['new'])).length,0);
   assert.equal(liveStatusText({...current,status:'completed',stats:{commentLikeSkipped:1}}),'未执行');
+  const accounts=[{id:'a',name:'同名账号',nickname:'甲'}, {id:'b',name:'同名账号',nickname:'乙'}];
+  const runs=[
+    {kind:'entity',taskId:'task-1',runId:'run-1',accountId:'a',stats:{leads:2},logs:[{message:'甲的日志'}]},
+    {kind:'entity',taskId:'task-1',runId:'run-2',accountId:'b',stats:{leads:3},logs:[{message:'乙的日志'}]},
+    {kind:'leadgen',taskId:'task-2',runId:'run-3',accountId:'a',stats:{videos:4},logs:[{message:'甲的另一次运行'}]},
+  ];
+  const projected=projectExecutionCards(runs,accounts,['entity_a','entity_b','entity_unused'],[],[
+    {viewKey:'entity_a',accountId:'a',runId:'task-1'},
+    {viewKey:'entity_b',accountId:'b',runId:'task-1'},
+  ]);
+  assert.equal(projected.length,3);
+  assert.equal(new Set(projected.map(card=>card.id)).size,3);
+  assert.deepEqual(projected.map(card=>card.logs[0].message),['甲的日志','乙的日志','甲的另一次运行']);
+  assert.deepEqual(projected.map(card=>card.displayStats.entityStats.collected),[2,3,0]);
+  assert.equal(projected[0].viewKey,'entity_a');
+  assert.equal(projected[1].viewKey,'entity_b');
+  assert.equal(projected[2].viewKey,'douyin_a');
+  assert.equal(projected.find(card=>card.viewKey==='entity_unused'),undefined);
+  const logCards=[{id:'old-run',isSessionFinished:true},{id:'active-run',isSessionFinished:false}];
+  assert.equal(preferredDashboardLogId(logCards,'old-run'),'active-run');
+  assert.equal(preferredDashboardLogId(logCards,null),'active-run');
+  assert.equal(preferredDashboardLogId(logCards,'active-run'),'active-run');
+  assert.equal(preferredDashboardLogId([{id:'finished',isSessionFinished:true}],'finished'),null);
 });

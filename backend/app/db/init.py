@@ -96,6 +96,8 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE accounts ADD COLUMN today_sent INTEGER NOT NULL DEFAULT 0")
     if not _has_column("accounts", "today_success"):
         conn.execute("ALTER TABLE accounts ADD COLUMN today_success INTEGER NOT NULL DEFAULT 0")
+    if not _has_column("accounts", "profile_dir"):
+        conn.execute("ALTER TABLE accounts ADD COLUMN profile_dir TEXT NOT NULL DEFAULT ''")
 
     # scheduler_config 表（如不存在则创建）
     if not _has_table("scheduler_config"):

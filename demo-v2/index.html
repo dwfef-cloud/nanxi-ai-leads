@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>南溪获客 · 新前端 Demo</title>
+<style>
+  :root{
+    --bg:#f4f6fa; --panel:#ffffff; --line:#e5e9f0; --line-soft:#eef1f6;
+    --text:#1b2431; --muted:#6b7688; --hint:#9aa4b4;
+    --primary:#2563eb; --primary-dark:#1d4ed8; --primary-soft:#eaf1fe;
+    --ok:#12a06a; --ok-soft:#e6f7f0; --warn:#c4860b; --warn-soft:#fdf3dd;
+    --danger:#d13b3b; --danger-soft:#fdeaea; --sidebar:#111a2b; --sidebar-sub:#8b97ab;
+    --radius:10px; --shadow:0 1px 3px rgba(16,24,40,.05),0 1px 2px rgba(16,24,40,.04);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+  .app{display:flex;min-height:100vh}
+
+  .sidebar{width:210px;flex:none;background:var(--sidebar);color:#fff;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+  .brand{padding:22px 20px 18px;border-bottom:1px solid rgba(255,255,255,.07)}
+  .brand-name{font-size:16px;font-weight:600;letter-spacing:.5px}
+  .brand-sub{font-size:12px;color:var(--sidebar-sub);margin-top:3px}
+  .nav{padding:14px 10px;flex:1}
+  .nav-group{font-size:11px;color:#5c6a80;padding:14px 12px 8px;letter-spacing:1px}
+  .nav-item{display:flex;align-items:center;gap:11px;padding:11px 12px;border-radius:8px;color:#b9c3d3;cursor:pointer;margin-bottom:3px;font-size:13.5px;transition:background .15s,color .15s;user-select:none}
+  .nav-item:hover{background:rgba(255,255,255,.06);color:#fff}
+  .nav-item.active{background:var(--primary);color:#fff;font-weight:500}
+  .nav-idx{font-size:11px;opacity:.6;width:16px;flex:none}
+  .nav-badge{margin-left:auto;background:rgba(255,255,255,.14);font-size:11px;padding:1px 7px;border-radius:20px}
+  .nav-item.active .nav-badge{background:rgba(255,255,255,.25)}
+  .side-foot{padding:14px 20px;border-top:1px solid rgba(255,255,255,.07);font-size:11.5px;color:#5c6a80;line-height:1.7}
+  .side-foot b{color:#8b97ab;font-weight:500}
+
+  .main{flex:1;min-width:0;display:flex;flex-direction:column}
+  .statusbar{height:48px;background:var(--panel);border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 28px;gap:14px;position:sticky;top:0;z-index:20}
+  .status-dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex:none;box-shadow:0 0 0 3px var(--ok-soft)}
+  .status-text{font-size:12.5px;color:var(--muted)}
+  .status-text b{color:var(--text);font-weight:500}
+  .status-reconcile{font-size:12px;color:var(--ok);background:var(--ok-soft);padding:3px 9px;border-radius:20px}
+  .status-spacer{flex:1}
+  .status-btn{border:1px solid var(--line);background:#fff;color:var(--muted);font-size:12px;padding:5px 12px;border-radius:7px;cursor:pointer}
+  .status-btn:hover{border-color:var(--primary);color:var(--primary)}
+  .status-time{font-size:12px;color:var(--hint);font-variant-numeric:tabular-nums}
+
+  .content{padding:26px 28px 40px;max-width:1320px;width:100%;margin:0 auto}
+  .view{display:none;animation:fade .2s ease}
+  .view.active{display:block}
+  @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+
+  .page-head{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:20px;gap:16px}
+  .page-title{font-size:21px;font-weight:600;letter-spacing:-.3px}
+  .page-desc{font-size:13px;color:var(--muted);margin-top:4px}
+  .merge-note{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--primary);background:var(--primary-soft);padding:5px 11px;border-radius:20px;margin-top:9px}
+  .merge-note b{font-weight:600}
+  .btn{border:1px solid var(--line);background:#fff;color:var(--text);font-size:13px;padding:8px 14px;border-radius:8px;cursor:pointer;white-space:nowrap;transition:all .15s}
+  .btn:hover{border-color:var(--primary);color:var(--primary)}
+  .btn-primary{background:var(--primary);border-color:var(--primary);color:#fff}
+  .btn-primary:hover{background:var(--primary-dark);border-color:var(--primary-dark);color:#fff}
+  .btn-soft{background:var(--primary-soft);border-color:transparent;color:var(--primary)}
+  .btn-soft:hover{background:#dce8fd;color:var(--primary-dark)}
+  .btn-group{display:flex;gap:8px}
+
+  .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:20px}
+  .metric{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow)}
+  .metric-label{font-size:12.5px;color:var(--muted)}
+  .metric-value{font-size:28px;font-weight:600;margin-top:8px;line-height:1;font-variant-numeric:tabular-nums}
+  .metric-trend{font-size:12px;margin-top:8px;color:var(--muted)}
+  .trend-up{color:var(--ok)}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+  .card-head{padding:15px 18px;border-bottom:1px solid var(--line-soft);display:flex;align-items:center;justify-content:space-between}
+  .card-title{font-size:14px;font-weight:600}
+  .card-sub{font-size:12px;color:var(--hint)}
+  .card-body{padding:6px 18px}
+
+  .grid-2{display:grid;grid-template-columns:1.35fr 1fr;gap:16px;margin-bottom:16px}
+
+  .run-item{padding:13px 0;border-bottom:1px solid var(--line-soft)}
+  .run-item:last-child{border-bottom:none}
+  .run-top{display:flex;align-items:center;gap:9px}
+  .run-avatar{width:30px;height:30px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:#fff}
+  .run-name{font-size:13.5px;font-weight:500}
+  .run-action{font-size:12px;color:var(--muted)}
+  .run-right{margin-left:auto;text-align:right}
+  .pill{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;padding:3px 9px;border-radius:20px;white-space:nowrap}
+  .pill-run{background:var(--ok-soft);color:var(--ok)}
+  .pill-sched{background:var(--warn-soft);color:var(--warn)}
+  .pill-idle{background:#f0f2f6;color:var(--muted)}
+  .pill-off{background:#f0f2f6;color:var(--hint)}
+  .pill-fail{background:var(--danger-soft);color:var(--danger)}
+  .run-meta{font-size:11.5px;color:var(--hint);margin-top:7px;display:flex;gap:16px}
+  .progress{height:4px;background:var(--line-soft);border-radius:4px;margin-top:9px;overflow:hidden}
+  .progress>i{display:block;height:100%;background:var(--ok);border-radius:4px}
+
+  .hist-item{display:flex;gap:11px;padding:11px 0;border-bottom:1px solid var(--line-soft)}
+  .hist-item:last-child{border-bottom:none}
+  .hist-dot{width:9px;height:9px;border-radius:50%;margin-top:5px;flex:none}
+  .hist-main{flex:1;min-width:0}
+  .hist-name{font-size:13px;font-weight:500}
+  .hist-detail{font-size:11.5px;color:var(--muted);margin-top:2px}
+  .hist-time{font-size:11.5px;color:var(--hint);white-space:nowrap}
+
+  .funnel{display:flex;gap:8px;align-items:flex-end;padding:18px;height:150px}
+  .funnel-col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:6px;height:100%}
+  .funnel-bar{width:100%;max-width:64px;background:var(--primary);border-radius:6px 6px 0 0;transition:height .3s}
+  .funnel-num{font-size:13px;font-weight:600;color:var(--text)}
+  .funnel-label{font-size:11.5px;color:var(--muted);margin-top:2px}
+
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}
+  .tab{border:1px solid var(--line);background:#fff;color:var(--muted);font-size:12.5px;padding:7px 13px;border-radius:20px;cursor:pointer;transition:all .15s}
+  .tab:hover{border-color:var(--primary);color:var(--primary)}
+  .tab.active{background:var(--primary);border-color:var(--primary);color:#fff}
+  .tab .cnt{opacity:.7;font-size:11px;margin-left:4px}
+
+  .toolbar{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+  .search{border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:13px;width:220px;background:#fff;color:var(--text)}
+  .search::placeholder{color:var(--hint)}
+
+  table{width:100%;border-collapse:collapse}
+  th{text-align:left;font-size:12px;color:var(--muted);font-weight:500;padding:11px 14px;border-bottom:1px solid var(--line);background:#fafbfd}
+  td{padding:13px 14px;border-bottom:1px solid var(--line-soft);font-size:13px}
+  tr:last-child td{border-bottom:none}
+  tbody tr{transition:background .12s}
+  tbody tr:hover{background:#fafbfe}
+  .tname{font-weight:500}
+  .tsub{font-size:11.5px;color:var(--hint);margin-top:2px}
+  .link{color:var(--primary);cursor:pointer;font-size:12.5px}
+  .link:hover{text-decoration:underline}
+  .row-actions{display:flex;gap:12px}
+
+  .acct-layout{display:grid;grid-template-columns:1fr 340px;gap:16px;align-items:start}
+  .acct-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:16px 18px}
+  .acct{padding:14px;border:1px solid var(--line);border-radius:9px;cursor:pointer;transition:all .15s;background:#fff}
+  .acct:hover{border-color:#b9cdf5;background:#fbfcff}
+  .acct.active{border-color:var(--primary);box-shadow:0 0 0 2px var(--primary-soft)}
+  .acct-top{display:flex;align-items:center;gap:10px}
+  .acct-avatar{width:38px;height:38px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:600;color:#fff}
+  .acct-name{font-size:13.5px;font-weight:500}
+  .acct-id{font-size:11.5px;color:var(--hint);margin-top:1px}
+  .acct-tags{display:flex;gap:6px;margin-top:12px;flex-wrap:wrap}
+  .acct-stat{display:flex;gap:18px;margin-top:12px;padding-top:11px;border-top:1px solid var(--line-soft)}
+  .acct-stat div{font-size:11.5px;color:var(--muted)}
+  .acct-stat b{display:block;font-size:14px;color:var(--text);font-weight:600;margin-bottom:1px}
+  .detail-tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);padding:0 16px}
+  .dtab{padding:12px 8px;font-size:12.5px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
+  .dtab.active{color:var(--primary);border-bottom-color:var(--primary);font-weight:500}
+  .dtab.disabled{color:var(--hint);cursor:not-allowed}
+  .detail-body{padding:16px}
+  .kv{display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--line-soft);font-size:12.5px}
+  .kv:last-child{border-bottom:none}
+  .kv span{color:var(--muted)}
+  .kv b{font-weight:500;text-align:right;max-width:60%}
+  .persona-card{background:var(--primary-soft);border-radius:8px;padding:12px;margin-bottom:12px}
+  .persona-name{font-size:13px;font-weight:600;color:var(--primary-dark)}
+  .persona-desc{font-size:12px;color:var(--muted);margin-top:5px;line-height:1.6}
+
+  .lead-layout{display:grid;grid-template-columns:300px minmax(0,1fr) 300px;gap:14px;align-items:start}
+  .lead-list{padding:10px}
+  .lead-item{padding:11px;border-radius:8px;cursor:pointer;margin-bottom:4px;transition:background .12s}
+  .lead-item:hover{background:#f6f8fc}
+  .lead-item.active{background:var(--primary-soft)}
+  .lead-item-top{display:flex;align-items:center;gap:9px}
+  .lead-av{width:32px;height:32px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:#fff}
+  .lead-nick{font-size:13px;font-weight:500;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .intent{font-size:11px;padding:2px 7px;border-radius:20px;font-weight:500}
+  .intent-hi{background:var(--danger-soft);color:var(--danger)}
+  .intent-mid{background:var(--warn-soft);color:var(--warn)}
+  .intent-low{background:#f0f2f6;color:var(--muted)}
+  .lead-sub{font-size:11.5px;color:var(--hint);margin-top:5px;margin-left:41px}
+  .detail-hero{padding:18px;border-bottom:1px solid var(--line-soft)}
+  .detail-hero-top{display:flex;align-items:center;gap:12px}
+  .detail-av{width:48px;height:48px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:600;color:#fff}
+  .detail-nick{font-size:16px;font-weight:600}
+  .detail-meta{font-size:12px;color:var(--muted);margin-top:3px}
+  .detail-section{padding:16px 18px;border-bottom:1px solid var(--line-soft)}
+  .detail-section:last-child{border-bottom:none}
+  .section-title{font-size:12px;color:var(--hint);letter-spacing:.5px;margin-bottom:11px}
+  .timeline{position:relative;padding-left:16px}
+  .timeline:before{content:"";position:absolute;left:4px;top:4px;bottom:4px;width:1px;background:var(--line)}
+  .tl-item{position:relative;padding:0 0 12px 4px;font-size:12.5px}
+  .tl-item:last-child{padding-bottom:0}
+  .tl-item:before{content:"";position:absolute;left:-15px;top:5px;width:7px;height:7px;border-radius:50%;background:var(--primary)}
+  .tl-time{color:var(--hint);font-size:11px}
+  .reach-box{padding:16px}
+  .reached-tag{background:var(--ok-soft);color:var(--ok);font-size:12.5px;padding:10px 12px;border-radius:8px;margin-bottom:14px;text-align:center}
+  .script-opt{border:1px solid var(--line);border-radius:8px;padding:11px;margin-bottom:9px;cursor:pointer;font-size:12.5px;line-height:1.6}
+  .script-opt:hover{border-color:var(--primary)}
+  .script-opt.active{border-color:var(--primary);background:#fbfcff}
+  .script-label{font-size:11px;color:var(--hint);margin-bottom:4px}
+  .reach-result{margin-top:12px;font-size:12px;color:var(--muted);text-align:center}
+
+  .set-layout{display:grid;grid-template-columns:190px 1fr;gap:16px;align-items:start}
+  .set-nav{padding:10px}
+  .set-nav-item{padding:10px 12px;font-size:13px;border-radius:7px;cursor:pointer;color:var(--muted);margin-bottom:2px}
+  .set-nav-item:hover{background:#f6f8fc}
+  .set-nav-item.active{background:var(--primary-soft);color:var(--primary);font-weight:500}
+  .set-body{padding:6px 18px}
+  .set-row{display:flex;align-items:center;justify-content:space-between;padding:15px 0;border-bottom:1px solid var(--line-soft);gap:16px}
+  .set-row:last-child{border-bottom:none}
+  .set-row.disabled{opacity:.5}
+  .set-row-label{font-size:13.5px;font-weight:500}
+  .set-row-desc{font-size:12px;color:var(--muted);margin-top:3px}
+  .toggle{width:38px;height:21px;border-radius:20px;background:#cfd6e0;position:relative;cursor:pointer;flex:none;transition:background .15s}
+  .toggle:after{content:"";position:absolute;width:15px;height:15px;border-radius:50%;background:#fff;top:3px;left:3px;transition:left .15s}
+  .toggle.on{background:var(--primary)}
+  .toggle.on:after{left:20px}
+  .soon-tag{font-size:11px;color:var(--hint);background:#f0f2f6;padding:3px 9px;border-radius:20px;white-space:nowrap}
+
+  .modal-mask{position:fixed;inset:0;background:rgba(16,24,40,.45);display:none;align-items:center;justify-content:center;z-index:100;padding:20px}
+  .modal-mask.show{display:flex}
+  .modal{background:#fff;border-radius:14px;width:min(620px,100%);max-height:88vh;overflow:auto;box-shadow:0 20px 60px rgba(16,24,40,.25)}
+  .modal-head{padding:18px 22px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;background:#fff}
+  .modal-title{font-size:16px;font-weight:600}
+  .modal-close{font-size:22px;color:var(--hint);cursor:pointer;line-height:1}
+  .modal-body{padding:20px 22px}
+  .form-grid{display:grid;grid-template-columns:1fr 1fr;gap:15px}
+  .field{display:flex;flex-direction:column;gap:6px}
+  .field.full{grid-column:1/-1}
+  .field label{font-size:12.5px;color:var(--muted)}
+  .field input,.field select,.field textarea{border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:13px;color:var(--text);background:#fff;font-family:inherit}
+  .field input:focus,.field select:focus,.field textarea:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-soft)}
+  .field .req{color:var(--danger)}
+  .form-section{font-size:12px;color:var(--hint);letter-spacing:.5px;margin:18px 0 12px;padding-top:16px;border-top:1px solid var(--line-soft)}
+  .form-section:first-child{margin-top:0;padding-top:0;border-top:none}
+  .modal-foot{padding:16px 22px;border-top:1px solid var(--line);display:flex;justify-content:flex-end;gap:9px;position:sticky;bottom:0;background:#fff}
+
+  .toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--sidebar);color:#fff;padding:11px 18px;border-radius:9px;font-size:13px;opacity:0;pointer-events:none;transition:all .25s;z-index:200;box-shadow:0 8px 24px rgba(16,24,40,.2)}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .demo-chip{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--warn);background:var(--warn-soft);padding:4px 10px;border-radius:20px;margin-left:10px}
+
+  @media(max-width:1100px){.metrics{grid-template-columns:repeat(2,1fr)}.grid-2{grid-template-columns:1fr}.acct-layout{grid-template-columns:1fr}.lead-layout{grid-template-columns:1fr}.set-layout{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-name">南溪获客</div>
+      <div class="brand-sub">新前端概念 Demo</div>
+    </div>
+    <nav class="nav">
+      <div class="nav-group">日常主循环</div>
+      <div class="nav-item" data-view="workspace"><span class="nav-idx">01</span>工作台<span class="nav-badge">4</span></div>
+      <div class="nav-item" data-view="accounts"><span class="nav-idx">02</span>账号中心<span class="nav-badge">8</span></div>
+      <div class="nav-item active" data-view="tasks"><span class="nav-idx">03</span>获客任务中心</div>
+      <div class="nav-item" data-view="leads"><span class="nav-idx">04</span>线索工作台<span class="nav-badge">12</span></div>
+      <div class="nav-group">观测与支撑</div>
+      <div class="nav-item" data-view="settings"><span class="nav-idx">05</span>系统设置</div>
+    </nav>
+    <div class="side-foot">
+      <b>聚合前</b> 22 个平铺页面<br>
+      <b>聚合后</b> 5 个任务中心<br>
+      <span style="color:#3f8b63">● 运行态与后端对账</span>
+    </div>
+  </aside>
+
+  <div class="main">
+    <div class="statusbar">
+      <span class="status-dot"></span>
+      <span class="status-text"><b>2 个任务运行中</b> · 状态来自后端，非本地缓存</span>
+      <span class="status-reconcile">✓ 已对账</span>
+      <span class="status-spacer"></span>
+      <span class="status-time" id="clock">--:--:--</span>
+      <button class="status-btn" id="reconcileBtn">刷新对账</button>
+    </div>
+
+    <div class="content">
+
+      <!-- 01 工作台 -->
+      <section class="view" id="view-workspace">
+        <div class="page-head">
+          <div>
+            <div class="page-title">工作台 · 驾驶舱</div>
+            <div class="page-desc">三者都是「观测」，共用一个实时事件流</div>
+            <div class="merge-note">聚合自 <b>实况大屏 + 执行历史 + 消息中心</b></div>
+          </div>
+          <span class="demo-chip">竞品痛点：状态不可信 → 这里统一对账</span>
+        </div>
+        <div class="metrics">
+          <div class="metric"><div class="metric-label">今日新增线索</div><div class="metric-value">128</div><div class="metric-trend trend-up">↑ 12% 较昨日</div></div>
+          <div class="metric"><div class="metric-label">今日已触达</div><div class="metric-value">86</div><div class="metric-trend">评论 52 · 私信 34</div></div>
+          <div class="metric"><div class="metric-label">今日已加微</div><div class="metric-value">23</div><div class="metric-trend trend-up">↑ 5 较昨日</div></div>
+          <div class="metric"><div class="metric-label">运行中任务</div><div class="metric-value">2</div><div class="metric-trend">4 个账号在执行</div></div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><span class="card-title">实时执行</span><span class="card-sub">实况画面来自桌面壳 BrowserView</span></div>
+            <div class="card-body" id="workspaceRuns"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><span class="card-title">执行历史</span><span class="card-sub">每次运行的证据</span></div>
+            <div class="card-body" id="workspaceHist"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><span class="card-title">获客漏斗 · 近 7 天</span><span class="card-sub">数据来自后端单一事实源</span></div>
+          <div class="funnel" id="funnel"></div>
+        </div>
+      </section>
+
+      <!-- 02 账号中心 -->
+      <section class="view" id="view-accounts">
+        <div class="page-head">
+          <div>
+            <div class="page-title">账号中心</div>
+            <div class="page-desc">都是「一个账号」的不同侧面：列表为主视图，点进去用 Tab 切人设 / 数据 / 养号，不用在菜单间跳</div>
+            <div class="merge-note">聚合自 <b>账号池 + 账号数据 + 账号养号 + AI 人设</b></div>
+          </div>
+          <div class="btn-group"><button class="btn">批量导入 Cookie</button><button class="btn btn-primary" id="addAccountBtn">＋ 添加账号</button></div>
+        </div>
+        <div class="acct-layout">
+          <div class="card">
+            <div class="card-head"><span class="card-title">账号池 <span style="color:var(--hint);font-weight:400">8</span></span><span class="card-sub">点账号查看详情</span></div>
+            <div class="acct-grid" id="acctGrid"></div>
+          </div>
+          <div class="card" id="acctDetail"></div>
+        </div>
+      </section>
+
+      <!-- 03 获客任务中心 -->
+      <section class="view active" id="view-tasks">
+        <div class="page-head">
+          <div>
+            <div class="page-title">获客任务中心 <span class="demo-chip">最大一块收益</span></div>
+            <div class="page-desc">6 个页面配置字段高度重叠（账号、关键词、阈值、冷却、排期），只是「动作」不同 → 统一任务引擎 + 类型标签</div>
+            <div class="merge-note">聚合自 <b>关键词获客 + 评论获客 + 评论点赞 + 监控 + 养号 + 作品发布</b></div>
+          </div>
+          <button class="btn btn-primary" id="newTaskBtn">＋ 新建任务</button>
+        </div>
+        <div class="tabs" id="taskTabs"></div>
+        <div class="toolbar">
+          <input class="search" placeholder="搜索任务名称…" id="taskSearch">
+          <span style="font-size:12.5px;color:var(--hint)" id="taskCount"></span>
+        </div>
+        <div class="card">
+          <table>
+            <thead><tr><th style="width:34%">任务</th><th>类型</th><th>账号</th><th>状态</th><th>今日进度</th><th style="text-align:right">操作</th></tr></thead>
+            <tbody id="taskBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 04 线索工作台 -->
+      <section class="view" id="view-leads">
+        <div class="page-head">
+          <div>
+            <div class="page-title">线索工作台</div>
+            <div class="page-desc">原链路被切成多个页面，用户要反复跳 → 合成「左列表 / 中详情 / 右触达」三栏，一个页面走完</div>
+            <div class="merge-note">聚合自 <b>线索池 + 线索详情 + 采集库 + 批量跟进 + 导出</b></div>
+          </div>
+          <button class="btn">＋ 导入线索</button>
+        </div>
+        <div class="lead-layout">
+          <div class="card">
+            <div class="card-head"><span class="card-title">线索列表</span><span class="card-sub">12 条</span></div>
+            <div class="lead-list" id="leadList"></div>
+          </div>
+          <div class="card" id="leadDetail"></div>
+          <div class="card">
+            <div class="card-head"><span class="card-title">触达</span></div>
+            <div class="reach-box" id="reachBox"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 05 系统设置 -->
+      <section class="view" id="view-settings">
+        <div class="page-head">
+          <div>
+            <div class="page-title">系统设置</div>
+            <div class="page-desc">合并，且未开通项直接标灰，别让用户点了才提示「功能未开通」</div>
+            <div class="merge-note">聚合自 <b>设置 + 授权 + 更新 + 帮助客服</b></div>
+          </div>
+        </div>
+        <div class="set-layout">
+          <div class="card">
+            <div class="set-nav" id="setNav"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><span class="card-title" id="setTitle">通用</span></div>
+            <div class="set-body" id="setBody"></div>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="modalMask">
+  <div class="modal">
+    <div class="modal-head"><span class="modal-title">新建任务</span><span class="modal-close" id="modalClose">×</span></div>
+    <div class="modal-body">
+      <div class="form-section">基础配置</div>
+      <div class="form-grid">
+        <div class="field full"><label>任务名称 <span class="req">*</span></label><input id="fName" placeholder="例：餐饮同行主评引流"></div>
+        <div class="field"><label>任务类型 <span class="req">*</span>（聚合后在此选择动作）</label>
+          <select id="fType"><option>评论获客</option><option>关键词获客</option><option>评论点赞</option><option>监控任务</option><option>养号</option><option>作品发布</option></select>
+        </div>
+        <div class="field"><label>执行账号 <span class="req">*</span></label><select id="fAcct"><option>4 个账号</option><option>2 个账号</option><option>单账号</option></select></div>
+      </div>
+      <div class="form-section">目标与筛选</div>
+      <div class="form-grid">
+        <div class="field"><label>目标来源</label><select id="fSource"><option>关键词搜索</option><option>话题</option><option>指定视频</option><option>博主主页</option></select></div>
+        <div class="field"><label>关键词 / 话题</label><input id="fKeyword" placeholder="例：火锅, 餐饮创业"></div>
+        <div class="field"><label>筛选口径</label><select id="fFilter"><option>评论区活跃度（推荐）</option><option>发布时间范围</option></select></div>
+        <div class="field"><label>视频数量上限</label><input id="fVideo" type="number" value="20"></div>
+      </div>
+      <div class="form-section">动作配额与节奏</div>
+      <div class="form-grid">
+        <div class="field"><label>互动总上限</label><input id="fInteract" type="number" value="30"></div>
+        <div class="field"><label>关注上限</label><input id="fFollow" type="number" value="10"></div>
+        <div class="field"><label>私信上限</label><input id="fDm" type="number" value="5"></div>
+        <div class="field"><label>冷却时间（秒）</label><input id="fCooldown" value="300–600"></div>
+        <div class="field full"><label>AI 人设</label><select id="fPersona"><option>餐饮老板娘 · 亲切自用型</option><option>探店达人 · 客观推荐型</option><option>不绑定人设</option></select></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="saveOnlyBtn">仅保存</button>
+      <button class="btn btn-primary" id="saveAndStartBtn">保存并启动</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  "use strict";
+  var $ = function(s){return document.querySelector(s)};
+  var $$ = function(s){return Array.prototype.slice.call(document.querySelectorAll(s))};
+
+  var colors = ["#2563eb","#12a06a","#c4860b","#8b5cf6","#d13b3b","#0891b2","#db2777","#475569"];
+  function colorFor(name){var s=0;for(var i=0;i<name.length;i++)s+=name.charCodeAt(i);return colors[s%colors.length]}
+  function initials(name){return name.slice(0,1)}
+
+  var accounts = [
+    {name:"小马餐饮日记",id:"@xiaoma_food",status:"在线",persona:"餐饮老板娘",nurture:"养号中",conc:"2/3"},
+    {name:"火锅研究所",id:"@hotpot_lab",status:"在线",persona:"探店达人",nurture:"未开启",conc:"1/3"},
+    {name:"创业那些事",id:"@chuangye_daily",status:"在线",persona:"餐饮老板娘",nurture:"已暂停",conc:"0/3"},
+    {name:"阿香的厨房",id:"@axiang_kitchen",status:"待登录",persona:"未绑定",nurture:"未开启",conc:"0/3"},
+    {name:"城市美食地图",id:"@city_foodmap",status:"在线",persona:"探店达人",nurture:"养号中",conc:"1/3"},
+    {name:"小本生意经",id:"@smallbiz_notes",status:"在线",persona:"未绑定",nurture:"未开启",conc:"0/3"},
+    {name:"探店老张",id:"@laozhang_eats",status:"风控观察",persona:"探店达人",nurture:"已暂停",conc:"0/3"},
+    {name:"夜宵情报局",id:"@late_night_food",status:"在线",persona:"餐饮老板娘",nurture:"未开启",conc:"0/3"}
+  ];
+
+  var tasks = [
+    {name:"餐饮同行主评引流 · 第三批",type:"评论获客",acct:"4 个账号",status:"运行中",progress:"18 / 30",pct:60},
+    {name:"火锅关键词潜客采集",type:"关键词获客",acct:"2 个账号",status:"已排期",progress:"每日 08:00",pct:0},
+    {name:"探店视频评论点赞",type:"评论点赞",acct:"3 个账号",status:"运行中",progress:"42 / 60",pct:70},
+    {name:"竞品直播间监控",type:"监控任务",acct:"2 个账号",status:"已排期",progress:"每 30 分钟",pct:0},
+    {name:"新号日常养号",type:"养号",acct:"6 个账号",status:"已完成",progress:"6 轮 / 8 屏",pct:100},
+    {name:"周末作品发布",type:"作品发布",acct:"1 个账号",status:"已暂停",progress:"2 / 5",pct:40},
+    {name:"烧烤话题潜客采集",type:"关键词获客",acct:"3 个账号",status:"失败",progress:"0 / 20",pct:0}
+  ];
+  var taskTypes = ["全部","评论获客","关键词获客","评论点赞","监控任务","养号","作品发布"];
+  var activeType = "全部";
+
+  var leads = [
+    {name:"爱吃火锅的小李",source:"火锅关键词",intent:"高",status:"已触达",time:"10:32",last:"评论回复 · 想了解加盟"},
+    {name:"餐饮创业老王",source:"餐饮同行主评",intent:"高",status:"已加微",time:"10:18",last:"已加微信 · 待跟进"},
+    {name:"美食探店阿May",source:"探店关键词",intent:"中",status:"待触达",time:"09:56",last:"采集入库"},
+    {name:"想开店的静静",source:"评论区采集",intent:"高",status:"已触达",time:"09:41",last:"私信已发 · 待回复"},
+    {name:"夜宵爱好者",source:"夜宵话题",intent:"低",status:"待触达",time:"09:22",last:"采集入库"},
+    {name:"小本创业咨询",source:"关键词搜索",intent:"中",status:"已回复",time:"昨天",last:"私信回复 · 问成本"}
+  ];
+
+  function toast(msg){var t=$("#toast");t.textContent=msg;t.classList.add("show");clearTimeout(t._t);t._t=setTimeout(function(){t.classList.remove("show")},2200)}
+
+  function renderTabs(){
+    var box=$("#taskTabs");box.innerHTML="";
+    taskTypes.forEach(function(tp){
+      var n = tp==="全部" ? tasks.length : tasks.filter(function(t){return t.type===tp}).length;
+      var el=document.createElement("div");el.className="tab"+(tp===activeType?" active":"");
+      el.innerHTML=tp+'<span class="cnt">'+n+'</span>';
+      el.onclick=function(){activeType=tp;renderTabs();renderTasks()};
+      box.appendChild(el);
+    });
+  }
+  function pillFor(s){var c=s==="运行中"?"pill-run":s==="已排期"?"pill-sched":s==="失败"?"pill-fail":s==="已暂停"?"pill-idle":"pill-idle";return '<span class="pill '+c+'">'+s+'</span>'}
+  function renderTasks(){
+    var kw=($("#taskSearch").value||"").trim();
+    var list=tasks.filter(function(t){return (activeType==="全部"||t.type===activeType)&&t.name.indexOf(kw)>=0});
+    $("#taskCount").textContent="共 "+list.length+" 个任务";
+    var body=$("#taskBody");body.innerHTML="";
+    if(!list.length){body.innerHTML='<tr><td colspan="6" style="text-align:center;color:var(--hint);padding:30px">该类型下暂无任务</td></tr>';return}
+    list.forEach(function(t){
+      var tr=document.createElement("tr");
+      tr.innerHTML='<td><div class="tname">'+t.name+'</div><div class="tsub">统一任务引擎 · 动作可切换</div></td>'+
+        '<td>'+t.type+'</td><td>'+t.acct+'</td><td>'+pillFor(t.status)+'</td>'+
+        '<td><div style="font-size:12px;color:var(--muted);margin-bottom:5px">'+t.progress+'</div><div class="progress"><i style="width:'+t.pct+'%;background:'+(t.status==="失败"?"var(--danger)":"var(--ok)")+'"></i></div></td>'+
+        '<td><div class="row-actions"><span class="link">实况</span><span class="link">编辑</span><span class="link">'+(t.status==="运行中"?"停止":"启动")+'</span></div></td>';
+      tr.querySelectorAll(".link").forEach(function(l){l.onclick=function(){toast("Demo：这是对「"+t.name+"」的操作入口")}});
+      body.appendChild(tr);
+    });
+  }
+
+  function renderWorkspace(){
+    var runs=[
+      {n:"小马餐饮日记",a:"评论获客 · 主评引流",s:"运行中",d:"18 / 30 次互动",p:60},
+      {n:"探店老张",a:"评论点赞 · 批量点赞",s:"运行中",d:"42 / 60 次点赞",p:70}
+    ];
+    var box=$("#workspaceRuns");box.innerHTML="";
+    runs.forEach(function(r){
+      var d=document.createElement("div");d.className="run-item";
+      d.innerHTML='<div class="run-top"><div class="run-avatar" style="background:'+colorFor(r.n)+'">'+initials(r.n)+'</div>'+
+        '<div><div class="run-name">'+r.n+'</div><div class="run-action">'+r.a+'</div></div>'+
+        '<div class="run-right">'+pillFor(r.s)+'</div></div>'+
+        '<div class="run-meta"><span>'+r.d+'</span><span>引擎：桌面壳</span></div>'+
+        '<div class="progress"><i style="width:'+r.p+'%"></i></div>';
+      box.appendChild(d);
+    });
+    var hist=[
+      {n:"新号日常养号",d:"6 轮 / 浏览 8 屏 / 点赞 1 次",t:"12:04 完成",c:"var(--ok)"},
+      {n:"餐饮同行主评引流 · 第二批",d:"已发表 24 / 已触达 11 / 已加微 3",t:"11:38 完成",c:"var(--ok)"},
+      {n:"烧烤话题潜客采集",d:"失败：执行器超时",t:"10:15 失败",c:"var(--danger)"},
+      {n:"周末作品发布",d:"手动暂停 · 已发 2 条",t:"09:50 暂停",c:"var(--warn)"}
+    ];
+    var hb=$("#workspaceHist");hb.innerHTML="";
+    hist.forEach(function(h){
+      var d=document.createElement("div");d.className="hist-item";
+      d.innerHTML='<div class="hist-dot" style="background:'+h.c+'"></div><div class="hist-main"><div class="hist-name">'+h.n+'</div><div class="hist-detail">'+h.d+'</div></div><div class="hist-time">'+h.t+'</div>';
+      hb.appendChild(d);
+    });
+    var funnel=[{l:"采集",v:128},{l:"触达",v:86},{l:"回复",v:41},{l:"加微",v:23},{l:"成交",v:6}];
+    var fb=$("#funnel");fb.innerHTML="";
+    funnel.forEach(function(f,i){
+      var c=document.createElement("div");c.className="funnel-col";
+      c.innerHTML='<div class="funnel-num">'+f.v+'</div><div class="funnel-bar" style="height:'+(18+f.v/128*80)+'%;opacity:'+(1-i*.1)+'"></div><div class="funnel-label">'+f.l+'</div>';
+      fb.appendChild(c);
+    });
+  }
+
+  var acctDetailTab="人设";
+  function renderAccounts(){
+    var grid=$("#acctGrid");grid.innerHTML="";
+    accounts.forEach(function(a,i){
+      var d=document.createElement("div");d.className="acct"+(i===0?" active":"");
+      var sc=a.status==="在线"?"pill-run":a.status==="待登录"?"pill-idle":"pill-fail";
+      d.innerHTML='<div class="acct-top"><div class="acct-avatar" style="background:'+colorFor(a.name)+'">'+initials(a.name)+'</div>'+
+        '<div><div class="acct-name">'+a.name+'</div><div class="acct-id">'+a.id+'</div></div><span class="pill '+sc+'" style="margin-left:auto">'+a.status+'</span></div>'+
+        '<div class="acct-tags"><span class="pill pill-idle">'+a.persona+'</span><span class="pill '+(a.nurture==="养号中"?"pill-run":"pill-idle")+'">'+a.nurture+'</span></div>'+
+        '<div class="acct-stat"><div><b>'+a.conc+'</b>并发占用</div><div><b>96</b>健康分</div><div><b>12</b>今日触达</div></div>';
+      d.onclick=function(){
+        $$(".acct").forEach(function(x){x.classList.remove("active")});d.classList.add("active");
+        renderAcctDetail(a);
+      };
+      grid.appendChild(d);
+    });
+    renderAcctDetail(accounts[0]);
+  }
+  function renderAcctDetail(a){
+    var tabs=["人设","数据","养号","Cookie/代理"];
+    var box=$("#acctDetail");
+    var th='<div class="card-head"><div><div class="card-title">'+a.name+'</div><div class="card-sub">'+a.id+'</div></div></div><div class="detail-tabs">';
+    tabs.forEach(function(t){
+      var dis=t==="Cookie/代理";
+      th+='<div class="dtab '+(t===acctDetailTab?"active":"")+(dis?" disabled":"")+'">'+t+(dis?" · 未开通":"")+'</div>';
+    });
+    th+='</div><div class="detail-body" id="acctDetailBody"></div>';
+    box.innerHTML=th;
+    var body=box.querySelector("#acctDetailBody");
+    if(acctDetailTab==="人设"){
+      body.innerHTML='<div class="persona-card"><div class="persona-name">'+a.persona+'</div><div class="persona-desc">'+(a.persona==="未绑定"?"尚未绑定 AI 人设，评论内容不会自动生成。":"以第一人称口吻写评论，语气亲切、像真实用户自用分享，避免广告词。")+'</div></div>'+
+        '<div class="kv"><span>试测额度</span><b>剩余 18 / 20 次</b></div><div class="kv"><span>最近试跑</span><b>今天 10:12 · 通过</b></div><div class="kv"><span>内容风格</span><b>自用分享型</b></div>';
+    }else if(acctDetailTab==="数据"){
+      body.innerHTML='<div class="kv"><span>健康分</span><b>96 / 100</b></div><div class="kv"><span>今日触达</span><b>12 次</b></div><div class="kv"><span>本周加微</span><b>8 个</b></div><div class="kv"><span>登录态</span><b>'+a.status+'</b></div>';
+    }else if(acctDetailTab==="养号"){
+      body.innerHTML='<div class="kv"><span>养号时长</span><b>60–120 分钟</b></div><div class="kv"><span>视频停留</span><b>8–25 秒</b></div><div class="kv"><span>点赞概率</span><b>10%</b></div><div class="kv"><span>当前状态</span><b>'+a.nurture+'</b></div>';
+    }
+    var dtabs=box.querySelectorAll(".dtab");
+    dtabs.forEach(function(el,idx){
+      if(el.classList.contains("disabled")){el.onclick=function(){toast("竞品此通道未开通 · 新前端标灰处理")};return}
+      el.onclick=function(){acctDetailTab=tabs[idx];renderAcctDetail(a)};
+    });
+  }
+
+  var selLead=0;
+  function renderLeads(){
+    var list=$("#leadList");list.innerHTML="";
+    leads.forEach(function(l,i){
+      var d=document.createElement("div");d.className="lead-item"+(i===selLead?" active":"");
+      var ic=l.intent==="高"?"intent-hi":l.intent==="中"?"intent-mid":"intent-low";
+      d.innerHTML='<div class="lead-item-top"><div class="lead-av" style="background:'+colorFor(l.name)+'">'+initials(l.name)+'</div><div class="lead-nick">'+l.name+'</div><span class="intent '+ic+'">'+l.intent+'意向</span></div><div class="lead-sub">'+l.source+' · '+l.status+'</div>';
+      d.onclick=function(){selLead=i;renderLeads()};
+      list.appendChild(d);
+    });
+    var l=leads[selLead];
+    var ic=l.intent==="高"?"intent-hi":l.intent==="中"?"intent-mid":"intent-low";
+    $("#leadDetail").innerHTML='<div class="detail-hero"><div class="detail-hero-top"><div class="detail-av" style="background:'+colorFor(l.name)+'">'+initials(l.name)+'</div>'+
+      '<div><div class="detail-nick">'+l.name+'</div><div class="detail-meta">来源：'+l.source+' · <span class="intent '+ic+'">'+l.intent+'意向</span></div></div></div></div>'+
+      '<div class="detail-section"><div class="section-title">线索状态</div><div class="kv"><span>当前阶段</span><b>'+l.status+'</b></div><div class="kv"><span>最近互动</span><b>'+l.last+'</b></div><div class="kv"><span>入库时间</span><b>'+l.time+'</b></div></div>'+
+      '<div class="detail-section"><div class="section-title">行为轨迹</div><div class="timeline">'+
+      '<div class="tl-item"><span class="tl-time">'+l.time+'</span> · '+l.last+'</div>'+
+      '<div class="tl-item"><span class="tl-time">'+l.time+'</span> · 进入线索池，意向评分 '+l.intent+'</div>'+
+      '<div class="tl-item"><span class="tl-time">今日</span> · 由「'+l.source+'」任务采集</div></div></div>';
+    var reached = l.status==="已加微";
+    $("#reachBox").innerHTML=(reached?'<div class="reached-tag">✓ 已加微信 · 转客户跟进</div>':'')+
+      '<div class="script-label" style="margin-bottom:8px">选择话术</div>'+
+      '<div class="script-opt active"><div class="script-label">自用分享型 · 转化 18%</div>朋友也在做餐饮，用了这个方案后成本低了不少，需要的话我把资料发你？</div>'+
+      '<div class="script-opt"><div class="script-label">客观推荐型 · 转化 11%</div>最近看到几个不错的案例，整理了一份对比，可以发你参考下。</div>'+
+      '<button class="btn btn-primary" style="width:100%;margin-top:6px" id="sendReach">'+(reached?"继续跟进":"发送私信")+'</button>'+
+      '<div class="reach-result" id="reachResult">'+(reached?"":"发送前会做去重与频控校验")+'</div>';
+    $("#sendReach").onclick=function(){toast("Demo：真实发送会走后端去重 + 频控 + 话术埋点")};
+    $$(".script-opt").forEach(function(o){o.onclick=function(){$$(".script-opt").forEach(function(x){x.classList.remove("active")});o.classList.add("active")}});
+  }
+
+  var setGroups={
+    "通用":[["界面语言","简体中文",1],["启动时恢复上次任务","开启",1],["数据自动备份","每天 02:00",1]],
+    "AI 模型":[["服务商","DashScope 官方直连",1],["主备双通道","已启用（主：qwen-plus）",1],["模型接口 403 熔断","自动降级",1],["API Key","已配置",1]],
+    "合规与风控":[["安全模式","未激活",1],["每日发送上限","50 次 / 账号",1],["冷却时间","300–600 秒",1],["不确定结果自动暂停","开启",1]],
+    "消息通知":[["新私信提醒","开启",1],["任务失败告警","开启",1],["成交提醒","开启",1]],
+    "授权": [["授权状态","演示授权 · 有效",1]],
+    "更新":[["版本","v2.0.0-demo",0],["检查更新","未开通",0],["自动下载安装","未开通",0]],
+    "帮助":[["使用文档","未开通",0],["在线客服","未开通",0]]
+  };
+  var selSet="通用";
+  function renderSettings(){
+    var nav=$("#setNav");nav.innerHTML="";
+    Object.keys(setGroups).forEach(function(g){
+      var d=document.createElement("div");d.className="set-nav-item"+(g===selSet?" active":"");d.textContent=g;
+      d.onclick=function(){selSet=g;renderSettings()};nav.appendChild(d);
+    });
+    $("#setTitle").textContent=selSet;
+    var body=$("#setBody");body.innerHTML="";
+    setGroups[selSet].forEach(function(row){
+      var d=document.createElement("div");d.className="set-row"+(row[2]?"":" disabled");
+      if(row[2]){
+        d.innerHTML='<div><div class="set-row-label">'+row[0]+'</div><div class="set-row-desc">'+row[1]+'</div></div><div class="toggle '+(row[1].indexOf("开启")>=0||row[1].indexOf("已")>=0||row[1].indexOf("启用")>=0?"on":"")+'"></div>';
+        var tg=d.querySelector(".toggle");tg.onclick=function(){tg.classList.toggle("on");toast("设置已切换（Demo）")};
+      }else{
+        d.innerHTML='<div><div class="set-row-label">'+row[0]+'</div><div class="set-row-desc">'+row[1]+'</div></div><span class="soon-tag">未开通</span>';
+      }
+      body.appendChild(d);
+    });
+  }
+
+  $$(".nav-item").forEach(function(n){
+    n.onclick=function(){
+      $$(".nav-item").forEach(function(x){x.classList.remove("active")});n.classList.add("active");
+      $$(".view").forEach(function(v){v.classList.remove("active")});
+      $("#view-"+n.getAttribute("data-view")).classList.add("active");
+    };
+  });
+
+  $("#taskSearch").oninput=renderTasks;
+  $("#newTaskBtn").onclick=function(){$("#modalMask").classList.add("show")};
+  $("#modalClose").onclick=function(){$("#modalMask").classList.remove("show")};
+  $("#modalMask").onclick=function(e){if(e.target===$("#modalMask"))$("#modalMask").classList.remove("show")};
+  $("#saveOnlyBtn").onclick=function(){
+    var n=$("#fName").value.trim();if(!n){toast("请填写任务名称");$("#fName").focus();return}
+    tasks.unshift({name:n,type:$("#fType").value,acct:$("#fAcct").value,status:"已保存",progress:"未启动",pct:0});
+    activeType="全部";renderTabs();renderTasks();$("#modalMask").classList.remove("show");toast("已保存（未启动）："+n);
+  };
+  $("#saveAndStartBtn").onclick=function(){
+    var n=$("#fName").value.trim();if(!n){toast("请填写任务名称");$("#fName").focus();return}
+    tasks.unshift({name:n,type:$("#fType").value,acct:$("#fAcct").value,status:"运行中",progress:"0 / "+($("#fInteract").value||30),pct:3});
+    activeType="全部";renderTabs();renderTasks();$("#modalMask").classList.remove("show");toast("已保存并启动："+n+"（状态来自后端）");
+  };
+  $("#addAccountBtn").onclick=function(){toast("Demo：添加账号入口（竞品 cookie 通道未开通，这里会走新实现）")};
+  $("#reconcileBtn").onclick=function(){
+    var r=$("#reconcileBtn");r.textContent="对账中…";
+    setTimeout(function(){r.textContent="刷新对账";toast("已与后端对账：2 个任务运行中，无僵尸记录")},600);
+  };
+
+  function tick(){var d=new Date();$("#clock").textContent=d.toTimeString().slice(0,8)+" · 刚刚对账"}
+  tick();setInterval(tick,1000);
+
+  renderWorkspace();renderAccounts();renderTasks();renderLeads();renderSettings();
+})();
+</script>
+</body>
+</html>

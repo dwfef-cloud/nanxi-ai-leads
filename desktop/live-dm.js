@@ -79,6 +79,10 @@ function chatDiagProbe(command,nickname) {
 ${PANEL_FIND_JS}
     const links=panel?Array.from(panel.querySelectorAll('a[href*="/user/"]')).map(a=>({href:a.href.split('?')[0],text:(a.innerText||'').trim(),hrefOk:a.href.split('?')[0]===target,textOk:(a.innerText||'').trim()===name})):[];
     const sends=panel?Array.from(panel.querySelectorAll('button,[role="button"]')).filter(e=>visible(e)&&(e.innerText||e.getAttribute('aria-label')||'').trim()==='发送').length:0;
+    const pr=panel?.getBoundingClientRect();
+    const headers=panel?Array.from(panel.querySelectorAll('h1,h2,h3,[role="heading"],[class*="header"],[class*="Header"]'))
+      .filter(e=>visible(e)&&e.getBoundingClientRect().top>=pr.top-4&&e.getBoundingClientRect().bottom<=pr.top+140)
+      .map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()).filter(Boolean).slice(0,8):[];
     // 编辑器祖先链：定位失败时最想知道的是「真正的面板长什么样、有多宽」。
     const chain=[];
     if(editor)for(let n=editor.parentElement;n&&n!==document.body&&chain.length<6;n=n.parentElement){
@@ -93,6 +97,7 @@ ${PANEL_FIND_JS}
       editorTag:editor?editor.tagName.toLowerCase():'', editorPlaceholder:editor?(editor.getAttribute('placeholder')||''):'',
       panelFound:!!panel, panelSize:panel?(Math.round(panel.getBoundingClientRect().width)+'x'+Math.round(panel.getBoundingClientRect().height)):'',
       recipientLinks:links.slice(0,3), sendButtons:sends,
+      recipientHeaderCandidates:headers,
       panelButtons:panelBtns, ancestorChain:chain,
       panelSize2:panel?(Math.round(panel.getBoundingClientRect().width)+'x'+Math.round(panel.getBoundingClientRect().height)):'',
       panelLinkCount:panel?panel.querySelectorAll('a[href*="/user/"]').length:0,
@@ -131,17 +136,23 @@ function chatProbe(command,nickname) {
     const editor=editors[0];
 ${PANEL_FIND_JS}
     if(!panel)return null;
-    // 收件人身份仍然严格核对：面板内必须**恰好一个**指向该用户主页、且文案等于昵称的链接。
-    // 只放宽「怎么找到面板」，不放宽「发给谁」——侧边栏里同名联系人不能当成收件人凭证，
-    // 所以链接必须在 panel 内、且唯一。
+    // 私信面板可能不把收件人渲染成主页链接；用编辑框所在面板顶部的当前会话标题核验。
+    // 不接受侧栏联系人行：标题必须位于编辑框上方、文字与目标昵称完全一致。
     const links=Array.from(panel.querySelectorAll('a[href*="/user/"]')).filter(e=>visible(e)&&e.href.split('?')[0]===target&&(e.innerText||'').trim()===name);
-    if(links.length!==1)return null;
+    const er=editor.getBoundingClientRect();
+    const headerCandidates=Array.from(panel.querySelectorAll('h1,h2,h3,[role="heading"],[class*="header"],[class*="Header"]'))
+      .filter(e=>{const r=e.getBoundingClientRect(),pr=panel.getBoundingClientRect();
+        return visible(e)&&r.top>=pr.top-4&&r.bottom<=pr.top+140&&r.bottom<=er.top;})
+      .filter(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()===name);
+    const recipient=links.length===1||headerCandidates.length===1;
+    if(!recipient)return null;
     const buttons=Array.from(panel.querySelectorAll('button,[role="button"]')).filter(e=>visible(e)&&(e.innerText||e.getAttribute('aria-label')||'').trim()==='发送');
     const point=e=>{if(!e||e.disabled||e.getAttribute('aria-disabled')==='true')return null;
       const r=e.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,hit=document.elementFromPoint(x,y);
       return hit&&(hit===e||e.contains(hit))?{x,y}:null;};
+    const submit=buttons.length===1?point(buttons[0]):null;
     return {draft:String(editor.value==null?editor.innerText||'':editor.value).trim(),
-      editor:point(editor),submit:buttons.length===1?point(buttons[0]):null,focused:document.activeElement===editor};
+      editor:point(editor),submit,sendByEnter:!submit,recipient:true,focused:document.activeElement===editor};
   })()`;
 }
 
@@ -241,7 +252,7 @@ async function executeDm(command,io,guard) {
       if(openedEditors>0)break;   // 面板开着只是定位不合格：停止，交给诊断
       trace('dm-click-retry',`attempt=${attempt+1} editors=0`);
     }
-    if(!chat?.editor||!chat.submit){
+    if(!chat?.editor||(!chat.submit&&!chat.sendByEnter)){
       try{diag('dm-chat-diag',await io.evaluate(chatDiagProbe(command,guard.scope.nickname)));}
       catch(e){trace('dm-chat-diag-failed',String((e&&e.message)||e).slice(0,200));}
       trace('dm-chat-giveup',`editors=${openedEditors}`);
@@ -253,10 +264,12 @@ async function executeDm(command,io,guard) {
     if(!guard.active())return skipped('stopped');
     await io.click(chat.editor.x,chat.editor.y);await io.type(command.text);
     chat=await io.evaluate(probe);
-    if(!chat?.focused||chat.draft!==command.text||!chat.submit||!guard.active())return skipped('dm_draft_or_recipient_changed');
+    if(!chat?.focused||chat.draft!==command.text||(!chat.submit&&!chat.sendByEnter)||!guard.active())return skipped('dm_draft_or_recipient_changed');
+    if(!chat.submit&&!io.key)return skipped('dm_send_control_unavailable');
     if(!guard.claim())return skipped('acceptance_attempt_consumed');
     submitted=true;
-    await io.click(chat.submit.x,chat.submit.y);
+    if(chat.submit)await io.click(chat.submit.x,chat.submit.y);
+    else await io.key('ENTER');
     for(let i=0;i<20;i++) {
       await io.sleep(500);
       const receipts=await io.evaluate('(window.__leadDmReceipts||[]).filter(e=>e.seq>'+Number(seq)+')');

@@ -661,8 +661,8 @@ const _t = {
  key: "action",
  width: 420 }],
  le = {
- simulated_success: "模拟成功",
- success: "真实点赞确认",
+ simulated_success: "测试通过",
+ success: "点赞确认",
  already_liked: "已赞/去重",
  not_found: "未找到",
  failed: "失败/未执行",
@@ -700,7 +700,7 @@ const _t = {
  activeSimulations = p([]),
  offlineTools = p(false),
  nativeReal = !!window.__desktopShell?.commentLikeReal,
- liveStatus = p({available:false,note:"真实点赞未授权"}),
+ liveStatus = p({available:false,note:"暂不可执行"}),
  E = t => activeSimulations.value.includes(t.id);
 
         async function G(quiet = false) {
@@ -710,7 +710,7 @@ const _t = {
             const [tasks, runtime] = await Promise.all([I("get-entity-leadgen-tasks"), I("get-comment-like-runtime")]);
             const t = (tasks || []).map(record => projectCommentLikeTask(record, runtime.taskModes?.[record.id], offlineTools.value));
             activeSimulations.value = runtime.taskIds || [];
-            liveStatus.value = runtime.live || {available:false,note:"真实点赞未授权"};
+            liveStatus.value = runtime.live || {available:false,note:"暂不可执行"};
 
             P.value = (t || []).filter(e => {
  var l,
@@ -845,7 +845,7 @@ const _t = {
 
             N.value = !1,
  await G(),
- t ? await confirmLive(D) : _.success("任务已保存，可开始真机模拟");
+            t ? await confirmLive(D) : _.success("任务已保存，可开始执行");
 
         }
         catch (r) {
@@ -865,7 +865,7 @@ const _t = {
 
             try {
 
-                if(mode === "offline" && !offlineTools.value)throw new Error("离线模拟仅可在离线测试入口运行");
+                if(mode === "offline" && !offlineTools.value)throw new Error("测试模式仅可在测试入口运行");
                 const r = await I(mode === "live" ? (nativeReal ? "start-comment-like-real" : "start-comment-like-live") : "start-comment-like-simulation", {taskId:t.id, executionMode:mode});
 
                 if(r?.cancelled)return;
@@ -873,7 +873,7 @@ const _t = {
                 if (!(r != null && r.success))
                     throw new Error((r == null ? void 0 : r.error) || "启动失败");
 
-                _.success(mode === "live" ? "真机模拟已启动，将在桌面评论区执行真实点赞" : "离线测试已启动，未执行真实点赞"),
+                _.success(mode === "live" ? "点赞任务已启动，正在按所选评论执行并核对结果" : "测试任务已启动，未执行点赞"),
  await G();
 
             }
@@ -893,7 +893,7 @@ const _t = {
  if(offlineTools.value)return te(task,"offline");
  if(nativeReal)return te(task,"live");
  if(!liveStatus.value.available || liveStatus.value.taskId!==task.id || liveStatus.value.expiresAt<=Date.now())
- throw new Error("请使用新版桌面客户端，确认账号和评论后开始真机模拟");
+ throw new Error("请使用新版桌面客户端，确认账号和评论后开始执行");
  const config = task.configSnapshot || {};
  let targets = config.commentLikeManualTargets || [];
  if((config.commentLikeSource || "local") === "local") {
@@ -905,10 +905,10 @@ const _t = {
  targets.push(...(result.items || []));
  }
  }
- if(targets.length !== 1 || config.selectedAccounts?.length !== 1)throw new Error("本轮真机验证请选择一个执行账号和一条评论");
+ if(targets.length !== 1 || config.selectedAccounts?.length !== 1)throw new Error("本轮请选择一个执行账号和一条评论");
  const target = targets[0];
- wt.confirm({title:"核对并开始一次真实评论点赞？",content:`视频：${target.videoUrl}；作者：${target.authorName}；评论：${target.content}。仅允许当前所选账号的一次尝试；刷新后仍已赞才计成功，结果不确定不重试。`,okText:"开始真机点赞",onOk:()=>te(task,"live")});
- }catch(error){_.error(error.message || "无法核对真机目标，请重新选择");}
+ wt.confirm({title:"核对并执行评论点赞？",content:`视频：${target.videoUrl}；作者：${target.authorName}；评论：${target.content}。仅对当前所选评论尝试一次；结果不明确时停止，不自动重试。`,okText:"确认并执行",onOk:()=>te(task,"live")});
+ }catch(error){_.error(error.message || "无法核对目标评论，请重新选择");}
  }
         async function Ue(t) {
  try {
@@ -1166,9 +1166,9 @@ const _t = {
  "评论点赞"),
  n("p",
  null,
- "使用已登录账号，在桌面视频评论区执行真实点赞，并核对刷新后的结果。")],
+ "在视频评论区核对所选目标并执行点赞，结果以平台回执和页面状态为准。")],
  -1)),
- s(l,
+ n("div",{class:"heading-actions",style:{display:"flex",alignItems:"center",gap:"12px",flexWrap:"wrap",justifyContent:"flex-end"}},[s(l,
  {
  type: "primary",
  onClick: ce },
@@ -1177,13 +1177,7 @@ const _t = {
  -1)])]),
  _: 1 }),
  s(l,{type:"link",onClick:async()=>{offlineTools.value=!offlineTools.value;ne.value=false;await G();}},
- {default:u(()=>[c(offlineTools.value?"返回真机操作":"离线测试记录")]),_:1})]),
- s(h,
- {
- class: "page-note",
- type: "info",
- "show-icon": "",
- message: offlineTools.value ? "离线测试：此处只验证流程，不会操作平台，也不增加真实点赞。" : "真机模拟会真实操作已登录账号。每次核对一个账号和一条评论；已赞跳过，刷新后仍保留才计成功，结果不明确不重试。" }),
+ {default:u(()=>[c(offlineTools.value?"返回任务":"执行记录")]),_:1})])]),
  s(b,
  {
  "data-source": P.value,
@@ -1219,7 +1213,7 @@ const _t = {
  1),
  n("div",
  Nt,
- (offlineTools.value ? "离线测试 · " : "真机模拟 · ") + m(d.startedAt ? Z(d.startedAt) : "尚未执行"),
+ (offlineTools.value ? "测试 · " : "执行 · ") + m(d.startedAt ? Z(d.startedAt) : "尚未执行"),
  1)],
  64)) : a.key === "status" ? (v(),
  O(r,
@@ -1227,7 +1221,7 @@ const _t = {
  key: 1,
  color: E(d) ? "blue" : d.status === "completed" ? "green" : d.status === "failed" ? "red" : "default" },
  {
- default: u(() => [c(m(E(d) ? (d.executionMode === "live" ? "真机运行中" : "离线测试中") : ({completed:d.executionMode === "live" ? "真机完成" : "离线测试完成", stopped:"已停止", failed:"执行失败", interrupted:"中断待检查"})[d.status] || (offlineTools.value ? "待测试" : "待真机执行")),
+ default: u(() => [c(m(E(d) ? (d.executionMode === "live" ? "执行中" : "测试中") : ({completed:d.executionMode === "live" ? "已完成" : "测试完成", stopped:"已停止", failed:"执行失败", interrupted:"中断待检查"})[d.status] || (offlineTools.value ? "待测试" : "待执行")),
  1)]),
  _: 2 },
  1032,
@@ -1247,7 +1241,7 @@ const _t = {
  key: 3 },
  [n("span",
  Ot,
- (d.executionMode === "live" ? "真实新增 " : "模拟新增 ") + m(((Ve = d.stats) == null ? void 0 : Ve.commentLikeSuccess) || 0),
+ (d.executionMode === "live" ? "新增点赞 " : "测试新增 ") + m(((Ve = d.stats) == null ? void 0 : Ve.commentLikeSuccess) || 0),
  1),
  n("div",
  Et,
@@ -1279,7 +1273,7 @@ const _t = {
  disabled: g.value,
  onClick: ae => confirmLive(d) },
  {
- default: u(() => [c(offlineTools.value ? "离线测试" : "真机模拟")]),
+ default: u(() => [c(offlineTools.value ? "测试" : "执行")]),
  _: 1 },
  8,
  ["disabled",
@@ -1434,7 +1428,7 @@ const _t = {
  n("p",
  {
  class: "muted" },
- "先读取视频评论并勾选真实目标，再选择已登录的执行账号。点击真机模拟后核对账号、视频和正文，确认后执行真实点赞。")],
+ "先读取视频评论并勾选目标，再选择执行账号。开始执行前会核对账号、视频和评论正文。")],
  -1)),
  s(Ae,
  null,
@@ -1649,7 +1643,7 @@ const _t = {
  e[40] || (e[40] = n("p",
  {
  class: "muted" },
- "本轮真机验证每次一个账号、一条评论；已赞跳过。",
+ "每次只处理一条评论；已点赞的目标会跳过。",
  -1))]),
  n("div",
  null,
@@ -1686,13 +1680,13 @@ const _t = {
  e[43] || (e[43] = n("p",
  {
  class: "muted" },
- "真机操作会打开目标视频并定位评论；点击停止会中断后续操作。",
+ "执行时会在推荐信息流中定位目标视频和评论；点击停止会中断后续操作。",
  -1))])])])]),
  n("footer",
  Yt,
  [n("span",
  Zt,
- m(i.value.selectedAccounts.length) + " 个执行账号 · " + m(V(i.value)) + " 条评论 · " + (offlineTools.value ? "离线测试，不执行点赞" : "确认后真实执行（本轮每次一条）"),
+ m(i.value.selectedAccounts.length) + " 个执行账号 · " + m(V(i.value)) + " 条评论 · " + (offlineTools.value ? "测试模式，不执行点赞" : "确认后按所选评论逐条执行"),
  1),
  s(Ae,
  null,
@@ -1720,7 +1714,7 @@ const _t = {
  loading: U.value,
  onClick: e[9] || (e[9] = a => ee(!0)) },
  {
- default: u(() => [c(offlineTools.value ? "保存并离线测试" : "保存并真机模拟")]),
+ default: u(() => [c(offlineTools.value ? "保存并测试" : "保存并执行")]),
  _: 1 },
  8,
  ["loading"])]),
@@ -1854,7 +1848,7 @@ const _t = {
  C(T,
  {
  key: 3 },
- [c((d.mode === "live" ? "[真机] " : "[模拟] ") + m(d.reason),
+ [c((d.mode === "live" ? "[执行] " : "[测试] ") + m(d.reason),
  1)],
  64)) : j("",
  !0)]),
@@ -1866,7 +1860,7 @@ const _t = {
  e[50] || (e[50] = n("p",
  {
  class: "muted" },
- "真实结果以提交回执和刷新后的状态为准。已赞不取消，结果不明确不重试；历史离线测试不计入真实统计。",
+ "执行结果以提交回执和页面状态为准。已点赞不取消，结果不明确时停止且不自动重试；历史测试记录不计入执行统计。",
  -1))]),
  _: 1 },
  8,

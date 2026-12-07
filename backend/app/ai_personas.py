@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib import error, request
+from urllib.parse import urlsplit
 
 # 试跑次数：免费=0（未激活不可用）；试用 20 次/月；商业/专业 200 次/月
 QUOTA_LIMIT = {"free": 0, "trial": 20, "pro": 200}
@@ -150,6 +151,50 @@ def save_personas(db_path: str | Path, personas: Any) -> tuple[bool, int]:
     return ok, len(items)
 
 
+def upsert_persona(db_path: str | Path, persona: Any) -> tuple[bool, int, str]:
+    """按 id 幂等新增或覆盖单个人设，保留其他所有人设与配置字段。
+
+    供「行业方案库 → 设为IP人设」使用：不能走 save_personas 整表覆盖，
+    否则会把用户已建的人设抹掉。同 id 重复写入视为更新（覆盖字段）。
+
+    返回 (是否成功, 写入后总条数, 人设 id)。
+    """
+    cleaned = _clean_personas([persona])
+    if not cleaned:
+        return False, -1, ""
+    row = cleaned[0]
+    pid = row["id"]
+    try:
+        con = _connect(db_path)
+        try:
+            raw = _kv_get(con, _CFG_CATEGORY, _CFG_KEY)
+            try:
+                cfg = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                cfg = {}
+            if not isinstance(cfg, dict):
+                cfg = {}
+            personas = [p for p in (cfg.get("personas") or [])
+                        if isinstance(p, dict)]
+            idx = next((i for i, p in enumerate(personas)
+                        if str(p.get("id")) == pid), -1)
+            if idx >= 0:
+                merged = dict(personas[idx])
+                merged.update(row)
+                personas[idx] = merged
+            else:
+                personas.append(row)
+            cfg["personas"] = personas
+            _kv_set(con, _CFG_CATEGORY, _CFG_KEY,
+                    json.dumps(cfg, ensure_ascii=False))
+            count = len(personas)
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False, -1, pid
+    return True, count, pid
+
+
 def delete_persona(db_path: str | Path, persona_id: str) -> bool:
     """按 id 删除人设，同时清掉绑定关系与测试样例，避免留下悬空引用。"""
     pid = str(persona_id or "").strip()
@@ -248,6 +293,14 @@ def _consume_quota(db_path: str | Path, quota: dict) -> dict:
 # --------------------------------------------------------------------------
 # 模型调用（OpenAI 兼容 /chat/completions，凭据取自 system_settings.ai）
 # --------------------------------------------------------------------------
+DEFAULT_MODEL_SETTINGS = {
+    "provider": "openai",
+    "base_url": "https://sub.sailapi.top/v1",
+    "model": "gpt-6.1-sol",
+    "timeout": "180",
+}
+
+
 def _llm_settings(db_path: str | Path) -> dict:
     keys = ("provider", "api_key", "base_url", "model", "timeout")
     out: dict[str, str] = {}
@@ -261,7 +314,10 @@ def _llm_settings(db_path: str | Path) -> dict:
         finally:
             con.close()
     except sqlite3.Error:
-        return {}
+        pass
+    for key, value in DEFAULT_MODEL_SETTINGS.items():
+        if not out.get(key):
+            out[key] = value
     return out
 
 
@@ -278,7 +334,62 @@ def public_model_settings(db_path: str | Path) -> dict:
     cfg = _llm_settings(db_path)
     return {"provider": cfg.get("provider", "openai"), "model": cfg.get("model", ""),
             "base_url": cfg.get("base_url", ""), "hasKey": bool(cfg.get("api_key")),
-            "timeout": cfg.get("timeout", "60")}
+            "timeout": cfg.get("timeout", "180")}
+
+
+def model_config_chain(db_path: str | Path) -> list[dict]:
+    primary = _llm_settings(db_path)
+    chain = [{**primary, "label": "主模型"}]
+    if not Path(db_path).exists():
+        return chain
+    try:
+        con = _connect(db_path)
+        try:
+            for slot in (1, 2):
+                prefix = f"fallback_{slot}_"
+                cfg = {field: _kv_get(con, "ai", prefix + field)
+                       for field in ("label", "base_url", "model", "api_key")}
+                if all(cfg.get(field) for field in ("base_url", "model", "api_key")):
+                    chain.append({**cfg, "provider": "openai",
+                                  "timeout": primary.get("timeout", "180")})
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+    if not primary.get("api_key") and len(chain) > 1:
+        return chain[1:]
+    return chain
+
+
+def save_model_fallbacks(db_path: str | Path, providers: list[dict]) -> dict:
+    """Store up to two private fallback credentials without returning them."""
+    if not isinstance(providers, list) or len(providers) != 2:
+        return {"success": False, "error": "需要按顺序配置两个备用模型"}
+    values: dict[str, str] = {}
+    for slot, provider in enumerate(providers, 1):
+        if not isinstance(provider, dict):
+            return {"success": False, "error": "备用模型配置格式无效"}
+        label = str(provider.get("label") or f"备用模型{slot}").strip()
+        base = str(provider.get("base_url") or "").strip().rstrip("/")
+        model = str(provider.get("model") or "").strip()
+        api_key = str(provider.get("api_key") or "").strip()
+        parts = urlsplit(base)
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                or parts.query or parts.fragment or not model or not api_key):
+            return {"success": False, "error": f"{label}需要 HTTPS 地址、模型名称和密钥"}
+        prefix = f"fallback_{slot}_"
+        values.update({prefix + "label": label, prefix + "base_url": base,
+                       prefix + "model": model, prefix + "api_key": api_key})
+    con = _connect(db_path)
+    try:
+        with con:
+            for key, value in values.items():
+                con.execute("INSERT INTO system_settings(category,key,value) VALUES('ai',?,?) "
+                            "ON CONFLICT(category,key) DO UPDATE SET value=excluded.value, "
+                            "updated_at=CURRENT_TIMESTAMP", (key, value))
+    finally:
+        con.close()
+    return {"success": True, "count": len(providers)}
 
 
 def save_model_settings(db_path: str | Path, payload: dict) -> dict:
@@ -355,9 +466,16 @@ def _build_prompt(payload: dict) -> str:
                      + discussion + "\n")
 
     head += (
-        "\n只返回 JSON，不要 markdown 代码块，不要额外解释：\n"
+        "\n写作要求：先抓住视频或原评论里一个具体观点、问题或细节，再决定是否回应；"
+        "不要只写泛泛夸奖，不要固定套用‘先夸赞再提建议’的结构，也不要为了互动强行提问。"
+        "像普通用户顺着话题聊天，优先说具体感受或有用的小观察；少用抽象总结和报告腔，"
+        "避免‘从X到Y’‘落到业务里’‘往往才是关键’‘归根结底’等像结论汇报的句式。"
+        "表情符号不是必需；确实符合语气时才偶尔加一个，从常见聊天表情中自然变化，"
+        "不要每条都加，也不要连续多条重复同一个。评论正文末尾不要加句号、感叹号等收尾标点；"
+        "表达清楚、自然、简洁，避免口号、套话和重复视频标题；不得编造个人经历、使用体验或未确认的事实。\n"
+        "只返回 JSON，不要 markdown 代码块，不要额外解释：\n"
         '{"should_like": true/false, "should_reply": true/false, '
-        '"reply_content": "评论或回复正文（20-60字，口语化）", '
+        '"reply_content": "评论或回复正文（5-60字，口语化）", '
         '"thought": "一句话说明你的判断依据"}\n'
         "禁止：任何联系方式、引流话术、营销用语、夸大宣传。"
     )
@@ -384,20 +502,26 @@ def _http_error_message(exc: error.HTTPError) -> str:
     return f"模型返回 HTTP {exc.code}：请核对服务地址、模型名称和凭据权限；未发表评论"
 
 
-def _call_chat(cfg: dict, prompt: str) -> str:
+def _call_chat(cfg: dict, prompt: str, *, attempts: int = _RETRY_ATTEMPTS) -> str:
     key = str(cfg.get("api_key") or "").strip()
     if not key:
         raise RuntimeError("未配置模型凭据（system_settings.ai.api_key 为空）")
     model = str(cfg.get("model") or "qwen-plus").strip()
     try:
-        timeout = int(cfg.get("timeout") or 60)
+        timeout = int(cfg.get("timeout") or 180)
     except (TypeError, ValueError):
-        timeout = 60
-    body = json.dumps({
+        timeout = 180
+    payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.7,
-    }, ensure_ascii=False).encode("utf-8")
+    }
+    # Ollama's Qwen 3.5 OpenAI-compatible endpoint otherwise enters a long
+    # reasoning pass for these short comment-generation requests.
+    if urlsplit(str(cfg.get("base_url") or "")).hostname in {"localhost", "127.0.0.1", "::1"}:
+        payload["reasoning_effort"] = "none"
+        payload["response_format"] = {"type": "json_object"}
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = request.Request(
         _endpoint(cfg), data=body, method="POST",
         headers={"Authorization": f"Bearer {key}",
@@ -406,14 +530,14 @@ def _call_chat(cfg: dict, prompt: str) -> str:
                  "User-Agent": _BROWSER_UA})
     raw = ""
     last: Exception | None = None
-    for attempt in range(1, _RETRY_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         try:
             with request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", "replace")
             break
         except error.HTTPError as exc:
             last = exc
-            if exc.code not in _RETRY_CODES or attempt == _RETRY_ATTEMPTS:
+            if exc.code not in _RETRY_CODES or attempt == attempts:
                 err = RuntimeError(_http_error_message(exc))
                 err.safe_reason = str(err)  # 供 generation_error() 直接透出
                 raise err from exc
@@ -421,7 +545,7 @@ def _call_chat(cfg: dict, prompt: str) -> str:
             time.sleep(_RETRY_BACKOFF * attempt)
         except error.URLError as exc:
             last = exc
-            if attempt == _RETRY_ATTEMPTS:
+            if attempt == attempts:
                 raise RuntimeError(f"模型连接失败：{exc.reason}") from exc
             time.sleep(_RETRY_BACKOFF * attempt)
     if not raw and last is not None:

@@ -99,6 +99,8 @@
     btn.title = "查看每一次执行的触发方式、结果与每轮统计";
     btn.innerHTML = '<span class="eh-dot"></span><span>执行历史</span>';
     btn.addEventListener("click", open);
+    btn.hidden = true;
+    btn.style.display = "none";
     document.body.appendChild(btn);
   }
 

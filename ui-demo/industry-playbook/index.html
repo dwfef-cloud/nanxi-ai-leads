@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>行业获客方案库 · 红豆铺AI获客</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="atmosphere" aria-hidden="true"></div>
+  <div class="grain" aria-hidden="true"></div>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">红豆</div>
+        <div>
+          <div class="brand-name">红豆铺AI获客</div>
+          <div class="brand-sub">行业获客方案库</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-view="overview" type="button"><span class="nav-index">01</span><span>总览</span></button>
+        <button class="nav-item" data-view="industries" type="button"><span class="nav-index">02</span><span>行业方案库</span></button>
+        <button class="nav-item" data-view="keywords" type="button"><span class="nav-index">03</span><span>关键词工作台</span></button>
+        <button class="nav-item" data-view="comments" type="button"><span class="nav-index">04</span><span>评论话术库</span></button>
+        <button class="nav-item" data-view="delivery" type="button"><span class="nav-index">05</span><span>产品化交付</span></button>
+        <button class="nav-item" data-view="compliance" type="button"><span class="nav-index">06</span><span>合规与来源</span></button>
+        <button class="nav-item" data-view="search" type="button"><span class="nav-index">07</span><span>全局搜索</span></button>
+        <button class="nav-item" data-view="export" type="button"><span class="nav-index">08</span><span>导出与复用</span></button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="data-dot" aria-hidden="true"></div>
+        <div>
+          <strong>数据已加载</strong>
+          <span id="data-status">等待本地数据…</span>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <div class="eyebrow">INDUSTRY PLAYBOOK / 行业获客方案库</div>
+          <h1 id="view-title">总览</h1>
+        </div>
+        <div class="topbar-right">
+          <label class="global-search" for="global-search">
+            <span aria-hidden="true">⌕</span>
+            <input id="global-search" type="search" placeholder="搜索行业、关键词、评论…" autocomplete="off">
+          </label>
+          <button class="ghost-btn" id="theme-toggle" type="button" aria-label="切换明暗主题">主题</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <section class="view active" id="view-overview" data-view="overview" aria-labelledby="view-title">
+          <div class="hero-grid">
+            <article class="hero-panel panel reveal">
+              <div class="hero-kicker">从 33 个行业里，先挑出最容易成交的那几个</div>
+              <h2 class="hero-title">把评论区里<br><span>正在找服务的人</span>筛出来</h2>
+              <p class="hero-copy">这套方案库把行业痛点、高意向关键词、评论话术和销售交付资料放在同一张工作台上。先看懂客户，再决定怎么开口。</p>
+              <div class="hero-actions">
+                <button class="primary-btn" data-go="industries" type="button">进入行业方案库 <span aria-hidden="true">→</span></button>
+                <button class="ghost-btn" data-go="comments" type="button">查看 1200 条评论</button>
+              </div>
+            </article>
+
+            <aside class="hero-rail reveal">
+              <div class="rail-head">首批样板</div>
+              <button class="sample-card" data-industry="家装整装" type="button">
+                <span class="sample-rank">01</span>
+                <span><strong>家装整装</strong><small>同城高客单 · 关键词最完整</small></span>
+              </button>
+              <button class="sample-card" data-industry="口腔牙科" type="button">
+                <span class="sample-rank">02</span>
+                <span><strong>口腔牙科</strong><small>高合规 · 到店预约型</small></span>
+              </button>
+              <button class="sample-card" data-industry="招商加盟/连锁招商" type="button">
+                <span class="sample-rank">03</span>
+                <span><strong>招商加盟</strong><small>B2B 分层 · 意向线索典型</small></span>
+              </button>
+            </aside>
+          </div>
+
+          <div class="stat-row" id="stat-row" aria-label="数据概览"></div>
+
+          <div class="two-col">
+            <section class="panel reveal">
+              <div class="section-head">
+                <div>
+                  <div class="section-kicker">PRIORITY A</div>
+                  <h3>优先落地的行业</h3>
+                </div>
+                <button class="text-btn" data-go="industries" type="button">查看全部 →</button>
+              </div>
+              <div class="priority-list" id="priority-list"></div>
+            </section>
+
+            <section class="panel reveal">
+              <div class="section-head">
+                <div>
+                  <div class="section-kicker">WORKFLOW</div>
+                  <h3>从数据到客户</h3>
+                </div>
+              </div>
+              <ol class="flow-list">
+                <li><span>01</span><div><strong>选行业</strong><p>按优先级和赛道筛出适合试点的行业。</p></div></li>
+                <li><span>02</span><div><strong>拿关键词</strong><p>用高意向问题定位正在求助的人。</p></div></li>
+                <li><span>03</span><div><strong>发评论</strong><p>先共鸣、再提问，不硬推产品。</p></div></li>
+                <li><span>04</span><div><strong>做承接</strong><p>按行业交付包演示、试用、成交。</p></div></li>
+              </ol>
+            </section>
+          </div>
+        </section>
+
+        <section class="view" id="view-industries" data-view="industries">
+          <div class="panel filter-panel reveal">
+            <div class="filter-grid">
+              <label>搜索行业<input type="search" data-filter="industry-search" placeholder="如：家装、口腔、加盟"></label>
+              <label>优先级<select data-filter="industry-priority"><option value="">全部</option><option>A</option><option>B</option><option>C</option></select></label>
+              <label>赛道<select data-filter="industry-segment"><option value="">全部</option></select></label>
+              <button class="ghost-btn" data-clear="industries" type="button">重置</button>
+            </div>
+          </div>
+          <div class="panel table-panel reveal">
+            <div class="table-meta"><span id="industry-count">0 个行业</span><span>点击行业查看详情</span></div>
+            <div class="table-scroll"><table class="data-table" id="industry-table"></table></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-keywords" data-view="keywords">
+          <div class="panel filter-panel reveal">
+            <div class="filter-grid">
+              <label>搜索关键词<input type="search" data-filter="keyword-search" placeholder="如：多少钱、哪家好"></label>
+              <label>行业<select data-filter="keyword-industry"><option value="">全部</option></select></label>
+              <label>类型<select data-filter="keyword-type"><option value="">全部</option></select></label>
+              <label>意向<select data-filter="keyword-level"><option value="">全部</option></select></label>
+            </div>
+          </div>
+          <div class="panel table-panel reveal">
+            <div class="table-meta"><span id="keyword-count">0 条关键词</span><button class="text-btn" id="copy-keywords" type="button">复制当前结果</button></div>
+            <div class="table-scroll"><table class="data-table" id="keyword-table"></table></div>
+            <div class="pager" id="keyword-pager"></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-comments" data-view="comments">
+          <div class="panel filter-panel reveal">
+            <div class="filter-grid">
+              <label>搜索评论<input type="search" data-filter="comment-search" placeholder="搜索评论内容或关键词"></label>
+              <label>行业<select data-filter="comment-industry"><option value="">全部</option></select></label>
+              <label>话术类型<select data-filter="comment-type"><option value="">全部</option></select></label>
+              <button class="ghost-btn" data-clear="comments" type="button">重置</button>
+            </div>
+          </div>
+          <div class="panel comment-panel reveal">
+            <div class="table-meta"><span id="comment-count">0 条评论</span><button class="text-btn" id="copy-comments" type="button">复制当前页</button></div>
+            <div class="comment-list" id="comment-list"></div>
+            <div class="pager" id="comment-pager"></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-delivery" data-view="delivery">
+          <div class="panel filter-panel reveal">
+            <div class="filter-grid">
+              <label>搜索交付方案<input type="search" data-filter="delivery-search" placeholder="如：老板、演示、套餐"></label>
+              <label>行业<select data-filter="delivery-industry"><option value="">全部</option></select></label>
+              <button class="ghost-btn" data-clear="delivery" type="button">重置</button>
+            </div>
+          </div>
+          <div class="delivery-grid" id="delivery-grid"></div>
+        </section>
+
+        <section class="view" id="view-compliance" data-view="compliance">
+          <div class="two-col compliance-col">
+            <section class="panel reveal">
+              <div class="section-head"><div><div class="section-kicker">RISK CONTROL</div><h3>合规红线</h3></div></div>
+              <div class="table-scroll"><table class="data-table" id="compliance-table"></table></div>
+            </section>
+            <section class="panel reveal">
+              <div class="section-head"><div><div class="section-kicker">REFERENCES</div><h3>公开来源</h3></div></div>
+              <div class="source-list" id="source-list"></div>
+            </section>
+          </div>
+        </section>
+
+        <section class="view" id="view-search" data-view="search">
+          <div class="panel reveal">
+            <div class="section-head"><div><div class="section-kicker">CROSS SEARCH</div><h3>全局搜索</h3></div></div>
+            <div class="global-box">
+              <input id="cross-search" type="search" placeholder="输入行业、痛点、关键词、评论片段…" autocomplete="off">
+              <div class="search-tabs" id="search-tabs">
+                <button class="chip active" data-type="all" type="button">全部</button>
+                <button class="chip" data-type="industry" type="button">行业</button>
+                <button class="chip" data-type="keyword" type="button">关键词</button>
+                <button class="chip" data-type="comment" type="button">评论</button>
+                <button class="chip" data-type="delivery" type="button">交付</button>
+              </div>
+            </div>
+            <div class="search-results" id="search-results"></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-export" data-view="export">
+          <div class="export-grid">
+            <section class="panel reveal">
+              <div class="section-head"><div><div class="section-kicker">PACKAGE BUILDER</div><h3>生成行业获客包</h3></div></div>
+              <div class="form-stack">
+                <label>选择行业<select id="export-industry"></select></label>
+                <fieldset>
+                  <legend>包含模块</legend>
+                  <label class="check"><input type="checkbox" data-module="industry" checked><span>行业痛点与摸底问题</span></label>
+                  <label class="check"><input type="checkbox" data-module="keywords" checked><span>高意向关键词</span></label>
+                  <label class="check"><input type="checkbox" data-module="comments" checked><span>评论话术（前30条）</span></label>
+                  <label class="check"><input type="checkbox" data-module="delivery" checked><span>产品化交付方案</span></label>
+                  <label class="check"><input type="checkbox" data-module="compliance" checked><span>合规红线</span></label>
+                </fieldset>
+                <div class="export-actions">
+                  <button class="primary-btn" id="export-md" type="button">导出 Markdown</button>
+                  <button class="ghost-btn" id="export-json" type="button">导出 JSON</button>
+                </div>
+              </div>
+            </section>
+            <section class="panel reveal">
+              <div class="section-head"><div><div class="section-kicker">PREVIEW</div><h3>导出内容预览</h3></div></div>
+              <pre class="export-preview" id="export-preview">选择一个行业后，这里会显示将要导出的内容结构。</pre>
+            </section>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <aside class="drawer" id="drawer" aria-label="详情面板" aria-hidden="true">
+    <div class="drawer-head">
+      <div><div class="section-kicker" id="drawer-kicker">DETAIL</div><h2 id="drawer-title">详情</h2></div>
+      <button class="icon-btn" id="drawer-close" type="button" aria-label="关闭详情">×</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="data/data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

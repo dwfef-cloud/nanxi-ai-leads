@@ -83,13 +83,15 @@ def test_real_mode_off_by_default(env):
 def test_collected_comment_keeps_original_relative_time_and_deduplicates(env):
     item = {"commentId": "1234567890123", "nickname": "需求用户", "text": "正好想搭建自己的智能体",
             "videoUrl": "https://www.douyin.com/video/7400000000000000001",
+            "caption": "AI客服智能体搭建实录",
             "publishedText": "3月前·福建"}
     assert collector.ingest_comments(env, [item], "智能体开发")["inserted"] == 1
     assert collector.ingest_comments(env, [item], "智能体开发")["duplicated"] == 1
     with sqlite3.connect(env) as con:
-        note, region = con.execute("SELECT note,region FROM leads").fetchone()
+        note, region, video = con.execute("SELECT note,region,video FROM leads").fetchone()
     assert note == "平台显示时间：3月前·福建"
     assert region == "福建"
+    assert video == "AI客服智能体搭建实录"
 
 
 # --------------------------------------------------------------------------

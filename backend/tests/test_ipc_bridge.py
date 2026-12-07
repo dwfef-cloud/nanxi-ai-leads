@@ -46,6 +46,27 @@ def test_contract_baseline_is_complete():
     assert "get-account-pool" in CHANNELS
 
 
+def test_remote_bridge_access_requires_gateway_token(monkeypatch):
+    monkeypatch.setattr(bridge_server, "REMOTE_BRIDGE_TOKEN", "")
+    remote = TestClient(bridge_server.app, client=("198.51.100.20", 41000))
+    assert remote.get("/bridge-info").status_code == 403
+
+    monkeypatch.setattr(bridge_server, "REMOTE_BRIDGE_TOKEN", "test-gateway-token")
+    assert remote.get("/bridge-info").status_code == 401
+    assert remote.get("/bridge-info", headers={
+        "X-Leads-Bridge-Token": "wrong-token",
+    }).status_code == 401
+    assert remote.get("/bridge-info", headers={
+        "X-Leads-Bridge-Token": "test-gateway-token",
+    }).status_code == 200
+
+
+def test_local_bridge_access_does_not_require_gateway_token(monkeypatch):
+    monkeypatch.setattr(bridge_server, "REMOTE_BRIDGE_TOKEN", "test-gateway-token")
+    local = TestClient(bridge_server.app, client=("127.0.0.1", 41001))
+    assert local.get("/bridge-info").status_code == 200
+
+
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_every_demo_channel_answers(client, channel):
     packet = _post(client, channel)

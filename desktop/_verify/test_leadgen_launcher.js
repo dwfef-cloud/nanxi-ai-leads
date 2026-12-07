@@ -31,6 +31,8 @@ test('double click cannot replace a pending streaming authorization',async()=>{
 test('shipped bridge routes leadgen to streaming desktop start while nurture stays on existing HTTP path',async()=>{
   const calls=[];const shell={leadgenReal:true,leadgenPlanVersion:4,viewInvoke:async(...args)=>{calls.push(['native',...args]);return {success:true};}};
   const window={ipcRenderer:{invoke:()=>{}},location:{search:''},localStorage:{getItem:()=>null},
+    confirm:()=>assert.fail('leadgen startup must not open a confirmation dialog'),
+    alert:()=>assert.fail('leadgen validation must not open a blocking alert'),
     __DESKTOP_SHELL__:true,__desktopShell:shell};
   const fetch=async(url,opts)=>{calls.push(['http',url,JSON.parse(opts.body)]);return {ok:true,json:async()=>({success:true,data:{success:true}})};};
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,'../../ui/live-bridge.js'),'utf8'),
@@ -39,4 +41,19 @@ test('shipped bridge routes leadgen to streaming desktop start while nurture sta
   await window.ipcRenderer.invoke('start-task',{...payload,taskMode:'nurture'});
   assert.equal(calls[0][1],'/ipc/validate-leadgen-config');
   assert.equal(calls[1][1],'start-leadgen-real');assert.equal(calls[2][1],'/ipc/start-task');
+});
+test('failed leadgen preflight returns an inline error without an alert or native launch',async()=>{
+  let nativeCalls=0;
+  const shell={leadgenReal:true,leadgenPlanVersion:4,viewInvoke:async()=>{nativeCalls++;throw Error('must not launch');}};
+  const window={ipcRenderer:{invoke:()=>{}},location:{search:''},localStorage:{getItem:()=>null},
+    alert:()=>assert.fail('validation errors must not open a blocking alert'),
+    confirm:()=>assert.fail('leadgen startup must not open a confirmation dialog'),
+    __DESKTOP_SHELL__:true,__desktopShell:shell};
+  const fetch=async()=>({ok:true,json:async()=>({success:true,data:{success:false,errors:['配置错误']}})});
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,'../../ui/live-bridge.js'),'utf8'),
+    {window,fetch,URLSearchParams,console:{info(){},warn(){}},Map,Set});
+  const result=await window.ipcRenderer.invoke('start-task',{...payload,taskMode:'interaction'});
+  assert.equal(result.success,false);
+  assert.match(result.error,/配置错误/);
+  assert.equal(nativeCalls,0);
 });

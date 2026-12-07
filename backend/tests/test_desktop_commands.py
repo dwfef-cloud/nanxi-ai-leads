@@ -55,9 +55,15 @@ def test_long_configured_watch_stays_alive_but_expires_after_its_own_deadline():
         dc._INFLIGHT[cmd_id] = time.time() - 1800
     assert dc.agent_alive()
     with dc._LOCK:
-        dc._INFLIGHT[cmd_id] = time.time() - 3800
+        dc._INFLIGHT[cmd_id] = time.time() - (8 * 60 * 60 + 1)
     assert not dc.agent_alive()
     assert cmd_id not in dc._INFLIGHT_TIMEOUTS
+
+
+def test_video_verification_commands_keep_their_account_slot_during_manual_wait():
+    for kind in ("inspect-video", "watch-video"):
+        cmd_id = dc.publish({"type": kind, "seconds": 5})
+        assert dc._INFLIGHT_TIMEOUTS[cmd_id] == 8 * 60 * 60
 
 
 def test_stop_cancels_taken_command_and_ignores_late_success():
@@ -80,13 +86,61 @@ def test_timeout_is_delivered_to_desktop_without_cancelling_other_command():
 
 
 def test_video_progress_cannot_update_another_or_stopped_command():
-    cid = dc.publish({"type": "warmup-watch", "accountId": "account-a"})
+    cid = dc.publish({"type": "warmup-watch", "accountId": "account-a",
+                      "taskId": "task-a", "runId": "run-a", "watchedBefore": 4})
     assert dc.warmup_progress_account(cid) == ""
     dc.next_command()
     assert dc.warmup_progress_account(cid) == "account-a"
+    assert dc.record_warmup_progress(cid) == {
+        "accountId": "account-a", "taskId": "task-a", "runId": "run-a", "videosWatched": 5}
+    assert dc.record_warmup_progress(cid)["videosWatched"] == 6
     assert dc.warmup_progress_account("another") == ""
     dc.wait_result(cid, stop_check=lambda: True)
     assert dc.warmup_progress_account(cid) == ""
+    assert dc.record_warmup_progress(cid) == {}
+
+
+def test_warmup_progress_writes_a_safe_live_log(monkeypatch):
+    from app.api import ipc_bridge, task_logs
+    from app.api import event_bus
+
+    cid = dc.publish({"type": "warmup-watch", "accountId": "account-a",
+                      "taskId": "task-a", "runId": "run-a"})
+    dc.next_command()
+    logged = []
+    published = []
+    monkeypatch.setattr(task_logs, "append", lambda *args, **kwargs: logged.append((args, kwargs)))
+    monkeypatch.setattr(event_bus, "publish", lambda *args, **kwargs: published.append((args, kwargs)))
+
+    result = ipc_bridge.desktop_warmup_progress({"id": cid, "videoId": "123456789"})
+
+    assert result == {"success": True}
+    assert (logged[0][0][1], logged[0][0][3], logged[0][0][4]) == (
+        "task-a", "account-a", "养号进度：已确认浏览 1 屏，继续浏览推荐流")
+    assert all("123456789" not in str(item) for item in logged + published)
+
+
+def test_warmup_judge_reads_only_dispatched_persona_and_rejects_duplicates(monkeypatch):
+    from app.api import ipc_bridge
+    from app.execution import live_leadgen
+
+    persona = {"aiRole": "测试人设"}
+    cid = dc.publish({"type": "warmup-watch", "accountId": "account-a",
+                      "deadlineMs": int(time.time() * 1000) + 10_000, "persona": persona, "scrolls": 2})
+    payload = {"id": cid, "videoId": "123456789", "title": "工作流教程",
+               "persona": {"aiRole": "不得使用请求中的人设"}}
+    calls = []
+    def classify(db_path, profile, video, **settings):
+        calls.append((profile, video, settings))
+        return {"matched": True}
+    monkeypatch.setattr(live_leadgen, "classify_intent", classify)
+    assert ipc_bridge.desktop_warmup_judge(payload) == {"matched": None}
+    dc.next_command()
+    assert ipc_bridge.desktop_warmup_judge(payload) == {"matched": True}
+    assert ipc_bridge.desktop_warmup_judge(payload) == {"matched": None}
+    dc.wait_result(cid, stop_check=lambda: True)
+    assert ipc_bridge.desktop_warmup_judge({**payload, "videoId": "123456790"}) == {"matched": None}
+    assert calls == [(persona, {"title": "工作流教程"}, {"video_only": True, "quick": True})]
 
 
 # --------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import math
 
 from app import leadgen_pools
 from app.runtime import browser, registry
@@ -62,15 +63,19 @@ def preparing_records():
 def _account(db_path, account_id):
     with sqlite3.connect(str(db_path)) as con:
         con.row_factory = sqlite3.Row
-        row = con.execute("SELECT id,nickname,platform FROM accounts WHERE id=?", (account_id,)).fetchone()
-    if not row or row["platform"] != "douyin" or not row["nickname"]:
+        row = con.execute("SELECT id,name,nickname,platform,status FROM accounts WHERE id=?", (account_id,)).fetchone()
+    if not row or row["platform"] != "douyin" or row["status"] != "active":
         raise ValueError("请选择一个已登录的抖音账号")
-    return dict(row)
+    account = dict(row)
+    account["nickname"] = str(account.get("nickname") or account.get("name") or "").strip()
+    if not account["nickname"]:
+        raise ValueError("账号已登录，但未读取到账号昵称；请先在账号池补全昵称")
+    return account
 
 
-def checked_text(text):
-    if not isinstance(text, str) or text != text.strip() or not 5 <= len(text) <= 200:
-        raise ValueError("发送正文需要 5 到 200 个字符，请检查主评、回复或私信文案")
+def checked_text(text, *, maximum=200):
+    if not isinstance(text, str) or text != text.strip() or not 5 <= len(text) <= maximum:
+        raise ValueError(f"发送正文需要 5 到 {maximum} 个字符，请检查文案")
     return text
 
 
@@ -180,11 +185,42 @@ def _boundary(ctx):
     if ctx.pause.is_set():
         runner._action(ctx, "已暂停；继续后执行剩余清单")
         runner._emit_task(ctx, "log", message="已暂停，未开始后续动作", level="normal")
+        runner._emit_task(ctx, "paused", status="paused")
         while ctx.pause.is_set():
             if ctx.stop.wait(0.1):
                 return False
         runner._action(ctx, "继续执行已确认的剩余清单")
+        runner._emit_task(ctx, "resumed", status="running")
     return not ctx.stop.is_set()
+
+
+WRITE_FAILURE_COOLDOWN_SECONDS = 300
+
+
+def _write_failure_cooldown_deadline():
+    return time.monotonic() + WRITE_FAILURE_COOLDOWN_SECONDS
+
+
+def _account_stopped_message(result):
+    result = result or {}
+    error = str(result.get("error") or "")
+    if result.get("status") == "sent_fail" and result.get("code") == "comment_receipt_failed":
+        return "平台明确拒绝本次评论；已终止本轮后续写入，请先在抖音账号页面核验平台提示"
+    if "当前账号已停止" in error:
+        return "平台提示当前账号已停止；已终止后续写入，请先在抖音账号页面核验状态"
+    return ""
+
+
+def _write_failure_gate(ctx, deadline):
+    """Skip writes after an unverified or rejected write until the cooldown expires."""
+    if deadline is None:
+        return "allow", None
+    if time.monotonic() < deadline:
+        return "cooldown", deadline
+
+    from app.api import task_runner as runner
+    runner._log(ctx, "写入异常后的 5 分钟冷却已结束，自动恢复后续互动", "warning")
+    return "allow", None
 
 
 def _wait_active(ctx, seconds, next_action="继续当前浏览流程"):
@@ -196,7 +232,8 @@ def _wait_active(ctx, seconds, next_action="继续当前浏览流程"):
 
     def publish(active, value=0, paused=False):
         payload = {"active": active, "action": next_action,
-                   "remainingSeconds": max(0, int(value)), "paused": paused}
+                   "remainingSeconds": max(0, int(value)), "paused": paused,
+                   "startedAt": int(ctx.started_at * 1000)}
         runner._emit_task(ctx, "countdown", **payload)
         runner._emit("countdown", ctx.task_id, ctx.account_id, **payload)
 
@@ -235,7 +272,8 @@ def _watch(ctx, action, seconds, next_action="继续浏览当前视频"):
 
     def publish(active, paused=False):
         payload = {"action": next_action,
-                   "remainingSeconds": max(0, int(remaining + 0.999)), "paused": paused}
+                   "remainingSeconds": max(0, int(remaining + 0.999)), "paused": paused,
+                   "startedAt": int(ctx.started_at * 1000)}
         runner._emit_task(ctx, "countdown", active=active, **payload)
         runner._emit("countdown", ctx.task_id, ctx.account_id, active=active, **payload)
 
@@ -292,6 +330,18 @@ def run_reviewed(ctx, scope):
         searched, verified, reached, visited, comment_context_read = set(), set(), set(), set(), set()
         ctx.stats.update(attempted=0, remaining=len(actions))
         attempted = 0
+        next_interaction_due = None
+        comment_write_cooldown_until = None
+
+        def wait_for_interaction():
+            if next_interaction_due is None:
+                return True
+            remaining = math.ceil(next_interaction_due - time.monotonic())
+            if remaining <= 0:
+                return True
+            runner._log(ctx, f"下一次互动还需等待 {remaining} 秒")
+            return _wait_active(ctx, remaining, next_action="执行下一项互动操作")
+
         for item in scope.get("skippedActions", []):
             ctx.stats["skipped"] += 1
             runner._log(ctx, item["type"] + " 已跳过：" + item["reason"])
@@ -299,6 +349,19 @@ def run_reviewed(ctx, scope):
         for index, action in enumerate(actions):
             if not _boundary(ctx):
                 break
+            write_gate, comment_write_cooldown_until = _comment_rejection_write_gate(
+                ctx, comment_write_cooldown_until)
+            if write_gate == "stopped":
+                break
+            if write_gate == "cooldown":
+                ctx.stats["skipped"] += 1
+                completed = index + 1
+                ctx.stats["remaining"] = len(actions) - completed
+                runner._log(ctx, action["type"] + " 已跳过：评论拒绝后的 5 分钟写入冷却中")
+                checkpoint(ctx.db_path, scope["scopeId"], ctx.account_id, ctx.leadgen_id,
+                           actions, completed, "running")
+                runner._emit_task(ctx, "stats", stats=dict(ctx.stats))
+                continue
             if scope.get("expiresAt", 0) <= time.time():
                 raise ValueError("确认清单已过期，请重新核对剩余目标；不会继续发送")
             # 入口是「关注流 / 推荐流 / 喜欢列表 / 话题页」时，关键词那一套核验不成立：
@@ -334,8 +397,6 @@ def run_reviewed(ctx, scope):
                     and action["keyword"] != "指定视频" and action["videoUrl"] not in verified):
                 raise ValueError("关键词搜索未再找到已确认视频，未继续执行")
             if not _boundary(ctx):
-                break
-            if attempted and not _wait_active(ctx, random.randint(config["intervalMin"], config["intervalMax"])):
                 break
             if action["videoUrl"] not in visited and config["stayMax"]:
                 runner._action(ctx, "正在进入视频并按配置停留")
@@ -379,6 +440,8 @@ def run_reviewed(ctx, scope):
                     break
                 if not browse.get("ok"):
                     runner._log(ctx, "评论前随机浏览未完成，跳过浏览继续评论", "normal")
+            if not wait_for_interaction():
+                break
             runner._action(ctx, f"正在执行第{index + 1}/{len(actions)}项：" + action["type"])
             checkpoint(ctx.db_path, scope["scopeId"], ctx.account_id, ctx.leadgen_id, actions, completed, "executing")
             attempted += 1
@@ -388,7 +451,10 @@ def run_reviewed(ctx, scope):
                              comment_author=action.get("commentAuthor", ""), recipient_id=action.get("recipientId", ""),
                              extras={k: action[k] for k in EXTRA_FIELDS if k in action},
                              stopped=ctx.stop.is_set, run_id=ctx.task_id)
+            interaction_gap = random.randint(config["intervalMin"], config["intervalMax"])
+            next_interaction_due = time.monotonic() + interaction_gap
             runner._log(ctx, f"{action['type']}：{result.get('status', 'uncertain')} · {result.get('error') or result.get('code', '')}")
+            runner._log(ctx, f"下一次互动间隔 {interaction_gap} 秒")
             if result.get("ok") is True and result.get("status") == "sent_ok":
                 field = {"post-comment": "videoComments", "reply-comment": "replies", "send-dm": "dms",
                          "like-comment": "likes", "like-video": "mainVideoLikes",
@@ -407,6 +473,11 @@ def run_reviewed(ctx, scope):
             elif result.get("status") == "skipped":
                 ctx.stats["skipped"] += 1
                 runner._log(ctx, "此项已跳过，不计成功：" + str(result.get("error") or result.get("code") or ""))
+            elif (result.get("status") == "sent_fail"
+                  and action["type"] in {"post-comment", "reply-comment"}):
+                ctx.stats["failed"] += 1
+                comment_write_cooldown_until = _comment_rejection_cooldown_deadline()
+                runner._log(ctx, "平台明确拒绝评论；本条不重试，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
             else:
                 field = "uncertain" if result.get("status") == "uncertain" else "failed"
                 ctx.stats[field] = ctx.stats.get(field, 0) + 1

@@ -5,6 +5,8 @@ save-ai-agents / delete-ai-agent 未接线的历史问题。
 """
 from __future__ import annotations
 
+import io
+import json
 import sqlite3
 
 import pytest
@@ -53,6 +55,47 @@ def test_task_model_settings_persist_endpoint_without_returning_key(client):
     assert "api_key" not in public
     rejected = _post(c, "save-task-model-settings", [{"base_url": "https://secret@model.example/v1", "model": "m"}])
     assert not rejected["data"]["success"]
+
+
+def test_task_model_settings_have_packaged_provider_defaults_without_a_key(db):
+    settings = ai_personas.public_model_settings(db)
+
+    assert settings["base_url"] == "https://sub.sailapi.top/v1"
+    assert settings["model"] == "gpt-6.1-sol"
+    assert settings["provider"] == "openai"
+    assert settings["timeout"] == "180"
+    assert settings["hasKey"] is False
+    assert "api_key" not in settings
+
+
+def test_model_fallback_settings_are_ordered_and_keys_stay_private(db):
+    assert ai_personas.save_model_settings(db, {
+        "base_url": "https://primary.example/v1", "model": "primary-model",
+        "api_key": "primary-fixture-key"})["success"]
+    saved = ai_personas.save_model_fallbacks(db, [
+        {"label": "蚂蚁", "base_url": "https://ant.example/v1",
+         "model": "ant-model", "api_key": "ant-fixture-key"},
+        {"label": "百炼千问", "base_url": "https://qwen.example/v1",
+         "model": "qwen-model", "api_key": "qwen-fixture-key"},
+    ])
+
+    chain = ai_personas.model_config_chain(db)
+    public = ai_personas.public_model_settings(db)
+    assert saved == {"success": True, "count": 2}
+    assert [cfg["label"] for cfg in chain] == ["主模型", "蚂蚁", "百炼千问"]
+    assert [cfg["model"] for cfg in chain] == ["primary-model", "ant-model", "qwen-model"]
+    assert public["hasKey"] is True
+    assert not any(secret in str(public) for secret in
+                   ("primary-fixture-key", "ant-fixture-key", "qwen-fixture-key"))
+
+
+def test_model_fallbacks_require_https_and_credentials(db):
+    result = ai_personas.save_model_fallbacks(db, [
+        {"base_url": "http://ant.example/v1", "model": "ant-model", "api_key": "fixture"},
+        {"base_url": "https://qwen.example/v1", "model": "qwen-model", "api_key": "fixture"},
+    ])
+    assert result["success"] is False
+    assert ai_personas.model_config_chain(db) == [{**ai_personas._llm_settings(db), "label": "主模型"}]
 
 
 PERSONAS = [
@@ -109,6 +152,49 @@ def test_delete_unknown_persona_keeps_data(db):
     assert len(ai_personas.load_task_config(db)["personas"]) == 2
 
 
+# ── 行业方案库 → 设为IP人设：幂等 upsert，不覆盖已有人设 ────
+PLAYBOOK_PERSONA = {
+    "id": "persona_playbook_家装整装", "name": "家装整装·获客顾问",
+    "subtitle": "本地生活/高客单", "role": "家装整装行业获客顾问",
+    "goal": "装修公司、整装公司、工装公司；同城有明确预算、户型、开工时间的业主线索",
+    "style": "", "prompt": "装修最怕的不是没咨询，是聊到最后发现需求不匹配。",
+    "firstPostGoal": "", "firstPostStyle": "",
+}
+
+
+def test_upsert_persona_appends_without_touching_existing(db):
+    ai_personas.save_personas(db, PERSONAS)
+    ok, count, pid = ai_personas.upsert_persona(db, PLAYBOOK_PERSONA)
+    assert ok and count == 3 and pid == PLAYBOOK_PERSONA["id"]
+    cfg = ai_personas.load_task_config(db)
+    assert [p["id"] for p in cfg["personas"]] == ["p1", "p2", pid]
+    assert cfg["personas"][2]["goal"] == PLAYBOOK_PERSONA["goal"]
+    # 原有配置字段不受影响
+    ai_personas.save_task_config(db, {"dmTemplates": ["你好"]})
+    assert ai_personas.load_task_config(db)["dmTemplates"] == ["你好"]
+
+
+def test_upsert_persona_is_idempotent_by_id(db):
+    ai_personas.upsert_persona(db, PLAYBOOK_PERSONA)
+    ok, count, pid = ai_personas.upsert_persona(
+        db, {**PLAYBOOK_PERSONA, "goal": "改过的目标"})
+    assert ok and count == 1 and pid == PLAYBOOK_PERSONA["id"]
+    cfg = ai_personas.load_task_config(db)
+    assert len(cfg["personas"]) == 1
+    assert cfg["personas"][0]["goal"] == "改过的目标"
+
+
+def test_upsert_playbook_persona_channel(client):
+    c, db_path = client
+    _post(c, "save-ai-agents", [PERSONAS])
+    result = _post(c, "upsert-playbook-persona", [PLAYBOOK_PERSONA])
+    assert result["data"]["success"] is True
+    assert result["data"]["count"] == 3
+    assert result["data"]["id"] == PLAYBOOK_PERSONA["id"]
+    assert [p["id"] for p in ai_personas.load_task_config(db_path)["personas"]] == [
+        "p1", "p2", PLAYBOOK_PERSONA["id"]]
+
+
 # ── 配额 ───────────────────────────────────────────────────
 def test_quota_free_is_zero(db):
     q = ai_personas.persona_test_quota(db, {"isFree": True})
@@ -137,6 +223,39 @@ def test_test_run_without_credentials_fails_honestly(db):
     assert res["success"] is False
     assert "模型凭据" in res["msg"]
     assert res["personaTestQuota"]["used"] == 0  # 失败不扣次数
+
+
+@pytest.mark.parametrize(
+    ("base_url", "reasoning_effort"),
+    [
+        ("http://127.0.0.1:11434/v1", "none"),
+        ("http://localhost:11434/v1", "none"),
+        ("https://model.example/v1", None),
+    ],
+)
+def test_call_chat_disables_reasoning_only_for_local_models(
+        monkeypatch, base_url, reasoning_effort):
+    captured = []
+    timeouts = []
+
+    def fake_urlopen(req, timeout):
+        captured.append(json.loads(req.data.decode("utf-8")))
+        timeouts.append(timeout)
+        return io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+    monkeypatch.setattr(ai_personas.request, "urlopen", fake_urlopen)
+    result = ai_personas._call_chat(
+        {"base_url": base_url, "model": "qwen3.5:9b", "api_key": "ollama", "timeout": "180"},
+        "generate a short comment", attempts=1)
+
+    assert result == "ok"
+    assert timeouts == [180]
+    if reasoning_effort:
+        assert captured[0]["reasoning_effort"] == reasoning_effort
+        assert captured[0]["response_format"] == {"type": "json_object"}
+    else:
+        assert "reasoning_effort" not in captured[0]
+        assert "response_format" not in captured[0]
 
 
 # ── 桥接契约 ───────────────────────────────────────────────

@@ -12,7 +12,7 @@ export function extensionSummary(config) {
     const image = config['enable' + cap + 'Image'];
     const gif = config['enable' + cap + 'Expression'];
     if (image && gif) parts.push('图片与GIF同时开启，请选择一种');
-    else if (gif) parts.push(`GIF概率 ${config[prefix + 'AttachmentPercent'] ?? 20}%，前 ${config[prefix + 'ExpressionCount'] ?? 3} 张按顺序轮询`);
+    else if (gif) parts.push(`使用抖音原生GIF，前 ${config[prefix + 'ExpressionCount'] ?? 3} 张按顺序轮询`);
     else if (image) parts.push(`附图概率 ${config[prefix + 'AttachmentPercent'] ?? 20}%`);
     else parts.push('不附带图片或GIF');
     if (config['enable' + cap + 'Mention']) {

@@ -9,6 +9,7 @@ function fixture(options={}) {
       if(script===dm.profileProbe(command,'测试账号'))return options.profileMissing?null:{x:1,y:2};
       if(script===dm.chatProbe(command,'测试账号'))return options.wrongRecipient?null:
         {editor:{x:2,y:3},submit:{x:3,y:4},draft:options.draft||draft,focused:!options.unfocused};
+      if(script.includes("Array.from(document.querySelectorAll(s)).filter(vis).length"))return 1;
       if(script==='window.__leadDmSeq || 0')return 0;
       if(script.startsWith('(window.__leadDmReceipts'))return options.receipts||[receipt];
     }};
@@ -47,19 +48,23 @@ test('live probes are valid with hostile names, and no offline fake conversation
 test('recipient identity must be in the active chat header, never just a contacts sidebar',()=>{
   const vm=require('node:vm');
   const rect=()=>({left:0,top:0,width:100,height:40,bottom:40});
-  let headerTarget=true,headerCount=1,panelAvailable=true;
+  let headerTarget=true;
   const link={getBoundingClientRect:rect,href:dm.profileUrl(command.recipientId),innerText:command.commentAuthor};
-  const header={getBoundingClientRect:rect,closest:()=>panel,querySelectorAll:()=>headerTarget?[link]:[]};
-  const submit={getBoundingClientRect:rect,innerText:'发送',disabled:false,getAttribute:()=>null,contains:()=>true};
-  const editor={getBoundingClientRect:rect,innerText:'',getAttribute:()=>null,closest:()=>panelAvailable?panel:null,contains:()=>true};
-  const panel={querySelectorAll:selector=>selector==='button,[role="button"]'?[submit]:Array(headerCount).fill(header)};
-  const document={body:{},activeElement:editor,querySelector:()=>null,elementFromPoint:()=>editor,
+  const header={getBoundingClientRect:rect,querySelectorAll:()=>headerTarget?[link]:[]};
+  const submit={getBoundingClientRect:()=>({left:200,top:400,width:80,height:40,bottom:440}),innerText:'发送',disabled:false,getAttribute:()=>null,contains:()=>true};
+  const panel={getBoundingClientRect:()=>({left:0,top:0,width:350,height:500,bottom:500}),
+    querySelectorAll:selector=>selector==='button,[role="button"]'?[submit]:selector==='a[href*="/user/"]'&&headerTarget?[link]:[]};
+  const middle={parentElement:panel,getBoundingClientRect:rect};
+  const inner={parentElement:middle,getBoundingClientRect:rect};
+  const editor={parentElement:inner,getBoundingClientRect:rect,innerText:'',getAttribute:()=>null,contains:()=>true};
+  const body={};panel.parentElement=body;
+  const document={body,activeElement:editor,querySelector:()=>null,elementFromPoint:(x,y)=>y>100?submit:editor,
     querySelectorAll:selector=>selector.startsWith('header ')?[{textContent:'测试账号关注'}]:[editor]};
   const probe=()=>vm.runInNewContext(dm.chatProbe(command,'测试账号'),{document,innerHeight:1000});
   assert.ok(probe());
   headerTarget=false;assert.equal(probe(),null);
-  headerTarget=true;headerCount=2;assert.equal(probe(),null);
-  headerCount=1;panelAvailable=false;assert.equal(probe(),null);
+  headerTarget=true;assert.ok(probe());
+  headerTarget=false;assert.equal(probe(),null);
 });
 
 test('live DM hook records only reduced confirmation fields from fresh relevant responses',async()=>{

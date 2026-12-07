@@ -12,6 +12,49 @@ from app.execution import leadgen_config
 from app.execution.live_workflow import _account
 
 
+MAX_STREAM_SECONDS = 24 * 60 * 60
+SETUP_RESERVE_SECONDS = 600
+VIDEO_RESERVE_SECONDS = 240
+INTERACTION_RESERVE_SECONDS = 210
+
+
+def _stream_duration(config):
+    source = config["videoSources"][0]
+    video_count = leadgen_config.target_video_count(config)
+    seconds_per_video = config["stayMax"] + VIDEO_RESERVE_SECONDS
+    actions = config["interactionLimit"]
+    # The first action has no preceding wait. Later waits can overlap with browsing.
+    interaction_wait = max(0, actions - 1) * config["intervalMax"]
+    fixed_seconds = SETUP_RESERVE_SECONDS + actions * INTERACTION_RESERVE_SECONDS + interaction_wait
+    duration = fixed_seconds + video_count * seconds_per_video
+    if duration <= MAX_STREAM_SECONDS:
+        return duration
+
+    hours, minutes = divmod((duration + 59) // 60, 60)
+    max_videos = max(0, (MAX_STREAM_SECONDS - fixed_seconds) // seconds_per_video)
+    target = f"{video_count} 条视频"
+    group = {"search": "关键词", "hashtag": "话题"}.get(source)
+    if group:
+        group_count = max(1, len(config["keywords"]))
+        target = f"{group_count} 个{group} × 每个 {config['videoMax']} 条，共 {video_count} 条视频"
+
+    if max_videos == 0:
+        advice = "请缩短互动间隔或停留时间，或降低互动总上限"
+    elif group:
+        per_group = max_videos // group_count
+        if per_group:
+            advice = f"保留这批{group}时，每个{group}最多设为 {per_group} 条，请同时检查视频数量下限"
+        else:
+            advice = f"当前设置最多支持 {max_videos} 条视频，请分批运行{group}"
+    elif source == "specific":
+        advice = f"按当前设置，请将指定视频链接减少到 {max_videos} 条以内"
+    else:
+        advice = f"按当前设置，视频数量最多设为 {max_videos} 条，请同时检查视频数量下限"
+
+    raise ValueError(f"本次顺序浏览预计上限 {hours} 小时 {minutes} 分钟，超过 24 小时。"
+                     f"本账号配置为 {target}，估算含停留、互动间隔和操作预留。{advice}。")
+
+
 def prepare(db, payload, output):
     payload = dict(payload or {})
     account_id = str(payload.get("accountId") or "")
@@ -46,6 +89,11 @@ def prepare(db, payload, output):
         caps["like-video"] = min(config["interactionLimit"], caps.get("like-video", 0) + config["warmupMax"])
         if config.get("enableWarmup"):
             caps["favorite-video"] = min(config["interactionLimit"], config["warmupMax"])
+    if config.get("commentOnProfileFirstWork"):
+        if config.get("profileFirstWorkLikePercent", 0) > 0:
+            caps["like-video"] = config["interactionLimit"]
+        if config.get("profileFirstWorkCollectPercent", 0) > 0:
+            caps["favorite-video"] = config["interactionLimit"]
     if config.get("commentOnProfileFirstWork") and config.get("enableProfileFirstComment"):
         caps["post-comment"] = config["interactionLimit"]
         if config.get("profileFirstCommentFallbackMode") == "reply":
@@ -53,12 +101,7 @@ def prepare(db, payload, output):
     caps = {action: cap for action, cap in caps.items() if cap > 0}
     if not caps:
         raise ValueError("当前配置没有可执行的互动动作")
-    video_count = config["videoMax"] * (len(config["keywords"])
-        if config["videoSources"][0] in {"search", "hashtag"} else 1)
-    duration = (600 + video_count * (config["stayMax"] + 240)
-                + config["interactionLimit"] * (210 + config["intervalMax"]))
-    if duration > 86400:
-        raise ValueError("本次顺序浏览预计超过24小时，请减少关键词、视频数量或停留时间")
+    duration = _stream_duration(config)
     scope = {
         "mode": "stream", "scopeId": "desktop-leadgen-stream-" + secrets.token_hex(16),
         "secret": secrets.token_hex(32), "expiresAt": int(time.time()) + duration,

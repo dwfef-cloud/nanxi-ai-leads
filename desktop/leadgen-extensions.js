@@ -8,6 +8,7 @@ function signatureFields(command,base) {
   return EXTRA_FIELDS.some(k=>command[k])?[...fields,...EXTRA_FIELDS]:fields;
 }
 const RESULT_TEXT={
+  comment_like_current_video_changed:'当前画面已离开目标视频，本次评论点赞已跳过',
   already_followed:'该用户已关注，本次跳过',profile_filter_or_identity_changed:'用户主页或性别、年龄条件未核对通过',
   follow_control_not_verified:'未找到可确认的关注按钮',follow_target_changed:'关注对象或登录身份发生变化',
   follow_state_unknown_no_retry:'已尝试关注，但刷新后未确认保留，停止并等待人工核对',

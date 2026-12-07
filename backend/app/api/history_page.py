@@ -21,7 +21,7 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>执行历史 · 阿里山AI获客</title>
+<title>执行历史 · 红豆铺AI获客</title>
 <style>
   :root{
     --bg:#0b0e14; --panel:#121722; --panel2:#161c29; --line:#222e46;

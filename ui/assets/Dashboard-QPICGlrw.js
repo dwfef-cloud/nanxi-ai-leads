@@ -1,6 +1,7 @@
-import {liveDashboard, refreshLiveDashboard, stopLiveTask, dismissLiveTask} from "./LiveDashboardRuntime.js";
-import {projectLiveCards, liveStatusText} from "./LiveDashboardModel.js";
-import {dashboardGrid, dashboardPageZoom} from "./LiveDashboardLayout.js";
+import {liveDashboard, refreshLiveDashboard, stopLiveTask, dismissLiveTask} from "./LiveDashboardRuntime.js?v=20261124-run-identity-v1";
+import {projectLiveCards, projectExecutionCards, liveStatusText, preferredDashboardLogId} from "./LiveDashboardModel.js?v=run-identity-v2";
+import {dashboardGrid, dashboardPageZoom, defaultDashboardPreviewScope} from "./LiveDashboardLayout.js";
+import {localizeLeadgenLog, localizeLeadgenLogRow} from "./LeadgenLogText.js";
 import {
   ch as on,
   ci as ls,
@@ -231,10 +232,8 @@ const ks = { class: "dashboard-view" },
   Co = { class: "popup-actions" },
   Lo = ["onMousedown"],
   nn = 40,
-  sn = "dashboard_live_preview_scope",
+  sn = "dashboard_live_preview_scope_v2",
   ko = "dashboard_light_live_mode",
-  zo = 32,
-  Eo = 3,
   Po = {
     __name: "Dashboard",
     setup(Tt) {
@@ -261,12 +260,7 @@ const ks = { class: "dashboard-view" },
       const De = new Set(),
         un = [120, 450, 1e3, 2200, 4200];
       function dn() {
-        const e = localStorage.getItem(sn);
-        return e === "all" || e === "current"
-          ? e
-          : localStorage.getItem(ko) === "false"
-            ? "all"
-            : "current";
+        return defaultDashboardPreviewScope(localStorage.getItem(sn));
       }
       const R = G(!1);
       let H = !1;
@@ -292,8 +286,11 @@ const ks = { class: "dashboard-view" },
               N();
             }));
         },
+        clearedRunLogs = Ae(new Set()),
         Ct = (e) => {
-          m.clearAccountLogs(e);
+          const card = b.value.find(item => item.id === e);
+          if (card?.runId) clearedRunLogs.add(card.runId);
+          else m.clearAccountLogs(e);
         };
       async function vn(e) {
         var n;
@@ -312,8 +309,8 @@ const ks = { class: "dashboard-view" },
           document.body.removeChild(t));
       }
       async function Lt(e) {
-        const card = b.value.find(card => card.id === e && card.dashboardKind);
-        const t = card ? Wt(card) : Array.isArray(we[e]) ? we[e] : [];
+        const card = b.value.find(card => card.id === e);
+        const t = logRows(card, e).map(localizeLeadgenLogRow);
         if (!t.length) {
           te.warning("当前窗口暂无可复制日志");
           return;
@@ -429,6 +426,7 @@ const ks = { class: "dashboard-view" },
       }
       function ee(e = {}) {
         const t = String(e.viewKey || "").trim();
+        if (e.executionKind && t) return t;
         if (
           t.startsWith("entity_") ||
           t.startsWith("monitor_") ||
@@ -436,20 +434,20 @@ const ks = { class: "dashboard-view" },
         )
           return t;
         if (e.taskKind === "work_publish")
-          return `publish_${e.id || e.accountId}`;
+          return `publish_${e.accountId || e.id}`;
         if (e.taskKind === "entity_leadgen") {
-          const o = e.id || e.accountId;
+          const o = e.accountId || e.id;
           return o ? `entity_${o}` : t;
         }
         if (e.taskKind === "video_monitor") {
-          const o = e.id || e.accountId;
+          const o = e.accountId || e.id;
           return o ? `monitor_${o}` : t;
         }
         const n = e.platform || String(e.viewKey || "").split("_")[0];
-        return lt(n, e.id || e.accountId);
+        return lt(n, e.accountId || e.id);
       }
       const T = (e) =>
-          b.value.find(card => card.id === e && card.dashboardKind)?.displayStats ||
+          b.value.find(card => card.id === e && card.displayStats)?.displayStats ||
           (m.accountStats && m.accountStats[e]) || {
             videos: 0,
             likes: 0,
@@ -512,14 +510,15 @@ const ks = { class: "dashboard-view" },
       function focusDashboardTask() {
         const request = liveDashboard.focus;
         if (!request || request.requestedAt === appliedLiveFocus) return;
-        const card = b.value.find(card => card.id === request.accountId && (!request.runId || card.runId === request.runId));
+        const card = b.value.find(card => String(card.accountId || card.id) === String(request.accountId) &&
+          (!request.runId || card.runId === request.runId || card.taskId === request.runId));
         if (!card) return;
         appliedLiveFocus = request.requestedAt;
         fe.delete(card.id);
         Y.value = card.id;
         se.value = card.id;
         B.value = [...new Set([...B.value, card.viewKey])];
-        S(() => { pt("current"); $t(card.id, {behavior:"auto"}); });
+        S(() => { pt(); $t(card.id, {behavior:"auto"}); });
       }
       oe(() => [liveDashboard.focus?.requestedAt, liveDashboard.revision], focusDashboardTask);
       ds(async () => {
@@ -542,7 +541,6 @@ const ks = { class: "dashboard-view" },
             t === e && (Re.value = Array.isArray(l) ? l : []);
           })
           .catch(() => {}),
-          b.value.forEach((l, y) => Yt(l.id, y)),
           Ze(),
           S(() => {
             (U(), S(N));
@@ -871,8 +869,16 @@ const ks = { class: "dashboard-view" },
             okType: "danger",
             cancelText: "取消",
             afterClose: e,
-            onOk: () => {
-              F("stop-batch-action");
+            onOk: async () => {
+              const result = await ye("stop-batch-action", {
+                runIds: m.batchRuntimeRuns.map((run) => run.runId).filter(Boolean),
+              });
+              if (!result?.ok) {
+                te.warning(result?.reason || "没有可停止的批量任务");
+                return;
+              }
+              te.info("已请求停止批量任务");
+              await xn();
             },
           });
         });
@@ -887,7 +893,8 @@ const ks = { class: "dashboard-view" },
             ? !1
             : e.taskKind === "entity_leadgen"
               ? m.entityLeadgenRunningTasks.some(
-                  (n) => String(n.id) === String(e.id),
+                  (n) => String(n.id) === String(e.accountId || e.id) &&
+                    (!e.entityLeadgenTaskId || String(n.entityLeadgenTaskId) === String(e.entityLeadgenTaskId)),
                 )
               : e.taskKind === "work_publish"
                 ? m.workPublishRunningTasks.some(
@@ -899,7 +906,7 @@ const ks = { class: "dashboard-view" },
                     )
                   : e.taskKind === "nurture"
                     ? m.nurtureRunningTasks.some((n) => n.id === e.id)
-                    : m.runningTasks.some((n) => n.id === e.id);
+                    : m.runningTasks.some((n) => String(n.id) === String(e.accountId || e.id));
       }
       function ft(e) {
         if (e.dashboardKind) {
@@ -1050,7 +1057,7 @@ const ks = { class: "dashboard-view" },
       }
       const b = ue(() => {
           const e = (r) => {
-              const K = r.id || r.accountId,
+              const K = r.accountId || r.id,
                 s = K ? m.accounts.find((he) => he.id === K) : null,
                 w =
                   r.taskKind === "entity_leadgen" ||
@@ -1123,31 +1130,7 @@ const ks = { class: "dashboard-view" },
                 };
               })
               .filter((r) => r.viewKey),
-            a = new Set(o.map((r) => r.viewKey).filter(Boolean)),
-            u =
-              m.entityLeadgenRunningTasks.length > 0
-                ? (B.value || [])
-                    .filter((r) => !a.has(r))
-                    .filter((r) =>
-                      m.entityLeadgenRunningTasks.some((K) => {
-                        if (!yt(K, Re.value)) return !1;
-                        const s = String(K.id || K.accountId || "");
-                        return s
-                          ? r === `entity_${s}` ||
-                              (s.includes(":") &&
-                                String(r).startsWith("entity_guest_"))
-                          : !1;
-                      }),
-                    )
-                    .map((r) => ({
-                      id: `entity-preview:${r}`,
-                      platform: "douyin",
-                      name: "线索采集",
-                      nickname: "线索采集",
-                      viewKey: r,
-                      taskKind: "entity_leadgen",
-                    }))
-                : [],
+            u = [],
             c = m.monitorRunningTasks
               .map((r) => {
                 const K = r.id || r.accountId,
@@ -1177,32 +1160,26 @@ const ks = { class: "dashboard-view" },
             const K = y.get(r.id);
             (!K || K.isSessionFinished) && y.set(r.id, r);
           });
-          const occupied = new Set([...y.values()].filter(card => !card.isSessionFinished).map(card => card.id));
-          projectLiveCards(liveDashboard.items, occupied, liveDashboard.dismissed).forEach(card => y.set(card.id, card));
+          const previewKeys = [...(B.value || []), ...(V.value || []), ...W.value];
+          const executionCards = projectExecutionCards(liveDashboard.executions, m.accounts,
+            previewKeys, [...y.values()], liveDashboard.views);
+          for (const card of executionCards) {
+            for (const [key, prior] of y) {
+              if (prior.isSessionFinished ||
+                  (String(prior.id) !== card.accountId && prior.viewKey !== card.viewKey)) continue;
+              if ((card.executionKind === "entity" && prior.taskKind === "entity_leadgen") ||
+                  (card.executionKind === "leadgen" && prior.taskKind === "leadgen")) y.delete(key);
+            }
+            y.set(card.id, card);
+          }
+          projectLiveCards(liveDashboard.items, new Set(), liveDashboard.dismissed)
+            .forEach(card => y.set(card.id, card));
           let A = Array.from(y.values());
           const P = new Set();
-          if (
-            (t.forEach((r) => {
-              r.viewKey && P.add(r.viewKey);
-            }),
-            n.forEach((r) => {
-              r.viewKey && P.add(r.viewKey);
-            }),
-            o.forEach((r) => {
-              r.viewKey && P.add(r.viewKey);
-            }),
-            u.forEach((r) => {
-              r.viewKey && P.add(r.viewKey);
-            }),
-            p.forEach((r) => {
-              r.viewKey && P.add(r.viewKey);
-            }),
-            c.forEach((r) => {
-              r.viewKey && P.add(r.viewKey);
-            }),
-            M.forEach((r) => P.add(r.viewKey)),
-            P.size === 1)
-          ) {
+          A.filter(r => !r.isSessionFinished).forEach(r => {
+            if (r.viewKey) P.add(r.viewKey);
+          });
+          if (P.size === 1) {
             const r = Array.from(P)[0],
               K = o.length > 0 || u.length > 0,
               s = c.length > 0;
@@ -1219,7 +1196,7 @@ const ks = { class: "dashboard-view" },
           }
           return (
             (A = A.filter((r) => {
-              if (r.taskKind === "entity_leadgen") {
+              if (r.taskKind === "entity_leadgen" && !r.executionKind) {
                 const K = m.entityLeadgenRunningTasks.find(
                   (s) => String(s.id || s.accountId) === String(r.id) && Qe(s),
                 );
@@ -1231,6 +1208,7 @@ const ks = { class: "dashboard-view" },
           );
         }),
         Ke = ue(() => b.value.filter((e) => !e.isSessionFinished || e.dashboardKind && liveDashboard.frames[e.runId])),
+        canvasCards = ue(() => Ke.value.length ? Ke.value : b.value),
         In = ue(() =>
           b.value.map((e, t) => {
             const n = Xe(e),
@@ -1416,7 +1394,7 @@ const ks = { class: "dashboard-view" },
       function Bn(e) {
         if (!(!e || e.isSessionFinished)) {
           if (!R.value) {
-            ((Y.value = e.id), pt("current"));
+            ((Y.value = e.id), pt());
             return;
           }
           Ce(e.id);
@@ -1445,14 +1423,21 @@ const ks = { class: "dashboard-view" },
       function gt(e) {
         return !R.value && !Te(e.id) ? !0 : Ee.value && !je(e);
       }
+      function logRows(card, id = card?.id) {
+        if (!card?.runId) return we[id] || [];
+        if (clearedRunLogs.has(card.runId)) return [];
+        return (card.logs || []).map(line => ({
+          ...line,
+          msg: line.message,
+          time: new Date(line.ts).toLocaleTimeString("zh-CN", {hour12: false}),
+        }));
+      }
       function Wt(e) {
-        const t = e?.dashboardKind ? (e.logs || []).map(line => ({...line, msg:line.message,
-          time:new Date(line.ts).toLocaleTimeString("zh-CN",{hour12:false})})) : we[e == null ? void 0 : e.id] || [],
-          n = gt(e) ? Eo : zo;
-        return t.slice(-n);
+        return logRows(e).map(localizeLeadgenLogRow);
       }
       function Ot(e) {
-        return (we[e] || []).slice(-80);
+        const card = b.value.find(item => item.id === e);
+        return card?.runId ? Wt(card) : (we[e] || []).map(localizeLeadgenLogRow);
       }
       function Ze() {
         if (!Ke.value.length) {
@@ -1467,9 +1452,10 @@ const ks = { class: "dashboard-view" },
           if (!e) return;
           if (e.dashboardKind) dismissLiveTask(e);
           const t = ee(e);
+          const shared = b.value.some(card => card.id !== e.id && !card.isSessionFinished && ee(card) === t);
           if (
             ((W.value = W.value.filter((n) => n !== t)),
-            t &&
+            t && !shared &&
               F("release-automation-view", {
                 viewKey: t,
                 reason: "close_idle_card",
@@ -1551,27 +1537,6 @@ const ks = { class: "dashboard-view" },
               S(N));
         },
         qn = (e) => (e === "douyin" ? ys : wt),
-        Yn = (e) => {
-          if (!J.value) return { w: 200, h: 356 };
-          const cell = dashboardGrid(J.value.getBoundingClientRect(), e)[0];
-          return cell ? {w: cell.width, h: cell.height} : {w:200,h:356};
-        },
-        Yt = (e, t) => {
-          if (re[e]) return;
-          const n = b.value.length,
-            { w: o, h: a } = Yn(n),
-            u = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4,
-            c = 6,
-            p = t % u,
-            l = Math.floor(t / u);
-          re[e] = {
-            x: c + p * (o + c),
-            y: c + l * (a + c),
-            w: o,
-            h: a,
-            z: st.value++,
-          };
-        },
         Gn = (e) => {
           const t = re[e];
           return t
@@ -1596,6 +1561,7 @@ const ks = { class: "dashboard-view" },
               F("focus-automation-view", { viewKey: ee(n), bringToFront: !0 }));
         },
         Hn = (e, t) => {
+          if (!re[t]) return;
           Ce(t);
           const n = re[t],
             o = e.clientX - n.x,
@@ -1615,6 +1581,7 @@ const ks = { class: "dashboard-view" },
             document.addEventListener("mouseup", c));
         },
         Un = (e, t) => {
+          if (!re[t]) return;
           Ce(t);
           const n = re[t],
             o = n.w,
@@ -1637,29 +1604,35 @@ const ks = { class: "dashboard-view" },
         },
         U = () => {
           if (!J.value) return;
-          const accounts = b.value.filter(card => !card.isSessionFinished ||
-            (card.dashboardKind && liveDashboard.frames[card.runId]));
-          const area=J.value.getBoundingClientRect();
-          const cells = dashboardGrid({width:area.width,height:area.height}, accounts.length);
-          accounts.forEach((card,index) => {
-            const layout=re[card.id],cell=cells[index];
-            if(layout&&cell)Object.assign(layout,{x:cell.x,y:cell.y,w:cell.width,h:cell.height});
+          const { width, height } = J.value.getBoundingClientRect();
+          if (width < 20 || height < 20) return;
+          const accounts = canvasCards.value;
+          const cells = dashboardGrid({ width, height }, accounts.length);
+          const ids = new Set(accounts.map(card => String(card.id)));
+          for (const id of Object.keys(re)) {
+            if (!ids.has(id)) delete re[id];
+          }
+          accounts.forEach((card, index) => {
+            const cell = cells[index];
+            const layout = re[card.id] || (re[card.id] = { z: st.value++ });
+            Object.assign(layout, { x: cell.x, y: cell.y, w: cell.width, h: cell.height });
           });
           S(N);
         };
+      // A second run can arrive after the first run and its native view are laid out.
+      oe(() => JSON.stringify(canvasCards.value.map(card => [card.id, ee(card)])),
+        U, { flush: "post" });
       function Xn(e) {
         const t = Math.max(0, Number(e == null ? void 0 : e.width) || 0),
           n = Math.max(0, Number(e == null ? void 0 : e.height) || 0);
         if (t < 20 || n < 20) return;
         const o = qe;
-        if (
-          ((qe = { width: t, height: n }),
-          !o ||
-            o.width < 20 ||
-            o.height < 20 ||
-            (Math.abs(o.width - t) < 1 && Math.abs(o.height - n) < 1))
-        )
+        qe = { width: t, height: n };
+        if (!o) {
+          U();
           return;
+        }
+        if (Math.abs(o.width - t) < 1 && Math.abs(o.height - n) < 1) return;
         const a = t / o.width,
           u = n / o.height;
         Object.values(re).forEach((c) => {
@@ -1713,8 +1686,9 @@ const ks = { class: "dashboard-view" },
           return t ? t.id : "";
         },
         (e) => {
-          if (e && !O.value)
-            ((O.value = e), Mt(!0), S(() => N()));
+          const preferred = preferredDashboardLogId(b.value, O.value);
+          if (e && preferred !== O.value)
+            ((O.value = preferred || e), Mt(!0), S(() => N()));
         },
         { immediate: !0 }
       );
@@ -1857,7 +1831,8 @@ const ks = { class: "dashboard-view" },
             n.add(p),
             Ge[c.id] || (Ge[c.id] = !0));
         });
-        const a = [...(B.value || []), ...(V.value || []), ...W.value]
+        const activeViews = new Set(b.value.filter(card => !card.isSessionFinished).map(ee));
+        const a = [...(B.value || []).filter(key => activeViews.has(key)), ...(V.value || []), ...W.value]
             .map(String)
             .filter(Boolean)
             .filter((c) => !n.has(c)),
@@ -1883,11 +1858,12 @@ const ks = { class: "dashboard-view" },
         );
       }
       function is(e, { light: t = !1 } = {}) {
+        const activeViews = new Set(b.value.filter(card => !card.isSessionFinished).map(ee));
         const n = b.value
             .filter((A) => !A.isSessionFinished)
             .filter((A) => je(A))
             .map(ee),
-          o = (B.value || []).map(String).filter(Boolean),
+          o = (B.value || []).map(String).filter(key => activeViews.has(key)),
           a = (V.value || []).map(String).filter(Boolean),
           u = W.value,
           c = [...new Set([...n, ...o, ...a, ...u])];
@@ -1927,7 +1903,6 @@ const ks = { class: "dashboard-view" },
           );
         if (
           ((V.value = V.value.filter((n) => t.has(n))),
-          e.forEach((n, o) => Yt(n.id, o)),
           Ze(),
           Ft(),
           S(() => vt(se.value, "auto")),
@@ -1940,11 +1915,11 @@ const ks = { class: "dashboard-view" },
             e.forEach((a) => {
               if (a.isSessionFinished) return;
               const u = m.accounts.find(
-                (c) => c.id === a.id && c.platform === a.platform,
+                  (c) => c.id === (a.accountId || a.id) && c.platform === a.platform,
               );
               F("init-automation-view", {
                 platform: a.platform,
-                accountId: a.id,
+                accountId: a.accountId || a.id,
                 name: a.name,
                 proxy: u == null ? void 0 : u.proxy,
               });
@@ -2914,15 +2889,6 @@ const ks = { class: "dashboard-view" },
                                             : C("", !0),
                                 ]),
                               ]),
-                              s.dashboardKind ? (d(), v("div", {key:"live-target",class:"live-task-target",style:"padding:8px 14px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px"}, [
-                                i("strong",null,s.name,1),
-                                i("div",null,`账号：${s.nickname} · 真机执行`,1),
-                                i("div",null,`手动启动 · ${new Date(s.startedAt).toLocaleTimeString("zh-CN",{hour12:false})}${s.endedAt ? " → " + new Date(s.endedAt).toLocaleTimeString("zh-CN",{hour12:false}) : ""}`,1),
-                                i("div",null,`视频：${s.target?.videoUrl || ""}`,1),
-                                i("div",null,`评论：${s.target?.authorName || ""}：${s.target?.content || ""}`,1),
-                                i("div",null,`${liveStatusText(s)}：${s.phase || ""}`,1),
-                                liveDashboard.error ? (d(),v("div",{key:"live-error",style:"color:#faad14"},liveDashboard.error,1)) : C("",true),
-                              ])) : C("",true),
                               T(s.id).action
                                 ? (d(),
                                   v(
@@ -2961,9 +2927,9 @@ const ks = { class: "dashboard-view" },
                                                 "warning",
                                             },
                                           ]),
-                                          title: T(s.id).action,
+                                          title: localizeLeadgenLog(T(s.id).action),
                                         },
-                                        f(T(s.id).action),
+                                        f(localizeLeadgenLog(T(s.id).action)),
                                         11,
                                         vi,
                                       ),
@@ -3009,7 +2975,7 @@ const ks = { class: "dashboard-view" },
                                         {
                                           type: "button",
                                           class: "clear-logs-btn",
-                                          disabled: !(h(we)[s.id] || []).length,
+                                          disabled: !Wt(s).length,
                                           title: "清空当前账号运行轨迹",
                                           onClick: E((I) => Ct(s.id), ["stop"]),
                                         },
@@ -3024,8 +2990,7 @@ const ks = { class: "dashboard-view" },
                                           class: ne([
                                             "copy-icon",
                                             {
-                                              disabled: !(h(we)[s.id] || [])
-                                                .length,
+                                              disabled: !Wt(s).length,
                                             },
                                           ]),
                                           title: "复制当前账号全部运行轨迹",
@@ -3651,7 +3616,7 @@ const ks = { class: "dashboard-view" },
                                 D,
                                 null,
                                 pe(
-                                  b.value,
+                                  canvasCards.value,
                                   (s) => (
                                     d(),
                                     v(
@@ -4086,6 +4051,7 @@ const ks = { class: "dashboard-view" },
                           "div",
                           {
                             class: "sidebar-body",
+                            "data-countdown-task-id": nt(O.value)?.taskId || nt(O.value)?.runId || O.value,
                             ref_key: "sidebarBodyRef",
                             ref: xt,
                           },

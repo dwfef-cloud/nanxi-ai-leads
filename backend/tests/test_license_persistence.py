@@ -111,7 +111,6 @@ def test_deleted_license_row_keeps_activation(ll, monkeypatch):
     """库里查不到码（后台库重建 / 误删）→ 无法判定，不能当成吊销。"""
     code = _issue("pro")
     assert ll.activate(code)["success"] is True
-
     monkeypatch.setattr(AdminStore, "get_license", lambda self, c: None)
     ll._LAST_RECHECK = {"t": 0.0, "verdict": "", "plan": ""}
     assert ll.auth_overlay()["entitlementVerified"] is True
@@ -136,3 +135,21 @@ def test_activation_marks_admin_license_active(ll):
     assert lic["status"] == "active"
     assert lic["activated_at"]
     assert lic["bound_machine"].startswith("SHELL-")
+
+def test_remote_issuer_502_does_not_revoke(ll, monkeypatch):
+    """发行方服务器网络故障（502/超时）属于传输层失败 → 无法判定，
+    不能当成发行方明确拒绝把激活态降级吊销（真实故障：doudouai.top 502）。"""
+    code = _issue("ultimate")
+    assert ll.activate(code)["success"] is True
+
+    def dead_server(path, payload, timeout=8.0):
+        return {"ok": False, "transport_error": True,
+                "reason": "无法连接发行方授权服务：HTTP Error 502"}
+
+    monkeypatch.setattr(ll, "_admin_server", lambda: "https://doudouai.top")
+    monkeypatch.setattr(ll, "_admin_http", dead_server)
+    ll._LAST_RECHECK = {"t": 0.0, "verdict": "", "plan": ""}
+
+    ov = ll.auth_overlay()
+    assert ov["entitlementVerified"] is True
+    assert ov["savedCode"] == code

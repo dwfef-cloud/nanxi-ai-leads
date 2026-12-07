@@ -20,10 +20,13 @@ function commentProbe(target) {
     const matches=rows.filter(row=>{
       const own=s=>Array.from(row.querySelectorAll(s)).filter(e=>e.closest('[data-e2e="comment-item"]')===row);
       const markers=own('[id^="tooltip_"]').filter(e=>e.id==='tooltip_'+expected.commentId);
-      const names=own('[data-e2e="comment-username-1"], a[href*="/user/"]');
+      let names=own('[data-e2e="comment-username-1"], a[href*="/user/"]');
+      if(!names.length)names=own('span[class*="name"]');
+      const author=names.length?names.map(e=>norm(e.innerText).replace(/^@+/,'')):
+        [norm(String(row.innerText||'').split('\\n').find(line=>line.trim())||'')];
       const info=own('.comment-item-info-wrap')[0];
       const body=info?.nextElementSibling || own('[data-e2e="comment-level-1"], [class*="comment-content"]')[0];
-      return markers.length===1 && names.some(e=>norm(e.innerText).replace(/^@+/,'')===expected.authorName) &&
+      return markers.length===1 && author.includes(norm(expected.authorName).replace(/^@+/,'')) &&
         body && sameText(body.innerText,expected.content);
     });
     if(matches.length!==1)return {found:false,reason:matches.length?'ambiguous_comment':'comment_not_found'};
@@ -99,13 +102,7 @@ function receiptStatus(entries, expected) {
   return statuses.every(s=>s===statuses[0])?statuses[0]:"uncertain";
 }
 
-/**
- * 刷新后把目标评论重新找出来。
- *
- * 视频页刷新后评论区默认收起，且评论列表是懒加载的 —— 目标评论常常不在首屏，
- * 光靠探测只会一直得到 comment_not_found，被误判成「点赞没留存」。
- * 这里做两件事：第一屏先点开评论图标；之后每次调用把列表往下推一屏。
- */
+/** Locate comments in the collapsed, lazily rendered list without navigating away. */
 const READBACK_SEEK_JS = `(dir => {
   const list = document.querySelector('[data-e2e="comment-list"],[data-e2e="comment-list-container"],div[class*="comment-list"],div[class*="CommentList"]');
   if (!document.querySelector('[data-e2e="comment-item"]')) {
@@ -171,7 +168,6 @@ async function executeCommentLike(command, io, {active, identityMatches, claim, 
   let submitted=false;
   const skip=code=>({ok:false,status:'skipped',code});
   try {
-    if(typeof io.reload!=='function')return skip('refresh_verification_unavailable');
     if(!active()||!await identityMatches())return skip('stopped_or_identity_changed');
     // 必须在「页面可见」之后才找评论：隐藏窗口里抖音的评论列表不渲染
     // （真机实测：同一页 hidden 时探针恒 comment_not_found，可见后立刻找到）。
@@ -231,32 +227,8 @@ async function executeCommentLike(command, io, {active, identityMatches, claim, 
       stable=after?.found&&after.already?stable+1:0;
       if(status==='sent_fail'&&stable===0)return {ok:false,status:'sent_fail',code:'comment_like_declined'};
       if(status==='sent_ok'&&stable>=2) {
-        io.phase?.('已收到平台回执，正在刷新核对点赞留存');
-        await io.reload();
-        let refreshedStable=0;
-        // 刷新后评论区收起、目标评论可能不在首屏：先确认页面可交互，回到顶部，再一屏一屏往下找。
-        if(!await require('./live-platform').ensureActable(io,scope))
-          return {ok:false,status:'uncertain',code:'comment_like_readback_page_not_ready'};
-        await io.evaluate(READBACK_SEEK_JS+"('top')").catch(()=>null);
-        await io.sleep(1200);
-        let seeked=0;
-        for(let j=0;j<40;j++) {
-          if(!active())return {ok:false,status:'uncertain',code:'stopped_during_comment_like_readback'};
-          if(await identityMatches()) {
-            const refreshed=await io.evaluate(probe);
-            if(refreshed?.found && !refreshed.already)
-              return {ok:false,status:'uncertain',code:'comment_like_not_retained_after_refresh'};
-            refreshedStable=refreshed?.found && refreshed.already?refreshedStable+1:0;
-            if(refreshedStable>=2)return {ok:true,status:'sent_ok',code:'comment_like_receipt_state_and_reload_verified'};
-            // 还没定位到那一条：往下推一屏再探（每两次探测推一次，别把懒加载甩出去）。
-            if(!refreshed?.found && j%2===1 && seeked<25) {
-              seeked++;
-              await io.evaluate(READBACK_SEEK_JS+"('down')").catch(()=>null);
-            }
-          } else refreshedStable=0;
-          await io.sleep(700);
-        }
-        return {ok:false,status:'uncertain',code:'comment_like_refresh_not_verified'};
+        io.phase?.('已收到平台回执，且当前页面连续确认目标评论已点赞');
+        return {ok:true,status:'sent_ok',code:'comment_like_receipt_and_state_verified'};
       }
       await io.sleep(400);
     }

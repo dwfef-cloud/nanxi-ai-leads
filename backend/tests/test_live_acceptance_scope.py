@@ -140,6 +140,20 @@ def test_uncertain_receipt_blocks_second_command_across_gate_instances(scope, tm
     assert len(calls) == 1
 
 
+def test_platform_failure_codes_survive_in_history_without_raw_response(scope, tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setattr(browser, "execute", lambda *a, **k: {
+        "ok": False, "status": "sent_fail", "code": "comment_receipt_failed",
+        "platformHttp": 200, "platformCode": 2105, "rawResponse": "private-response"})
+    db = tmp_path / "failure.db"
+    result = live_leadgen.perform(db, "post-comment", account_id="account-one",
+        task_id="task-one", video_url=VIDEO, text="需要先明确业务需求")
+    assert result["status"] == "sent_fail"
+    with sqlite3.connect(db) as con:
+        details = json.loads(con.execute("SELECT body FROM live_action_details").fetchone()[0])
+    assert details == {"platformHttp": 200, "platformCode": 2105}
+
+
 def test_readback_reconciliation_rejects_mismatch_and_keeps_dedup(scope, tmp_path, monkeypatch):
     from app.execution.persistent_gate import PersistentWriteSafetyGate
     db = tmp_path / "review.db"
@@ -159,14 +173,52 @@ def test_readback_reconciliation_rejects_mismatch_and_keeps_dedup(scope, tmp_pat
 def test_generated_text_uses_actual_title_and_no_template_fallback(monkeypatch):
     prompts = []
     monkeypatch.setattr(live_leadgen.ai_personas, "_llm_settings", lambda _: {})
-    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda cfg, prompt:
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda cfg, prompt, **kwargs:
                         prompts.append(prompt) or json.dumps({"should_reply": True,
                         "reply_content": "工具调用和记忆模块分开设计，排查工作流会清楚一些。", "thought": "回应架构内容"}))
     result = live_leadgen.generate("unused", {}, {"title": "智能体工具调用和记忆架构"})
     assert result["ok"]
     assert "智能体工具调用和记忆架构" in prompts[0]
-    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda *a: '{"should_reply": false}')
+    assert "5-60字" in prompts[0]
+    assert "不要只写泛泛夸奖" in prompts[0]
+    assert "不要为了互动强行提问" in prompts[0]
+    assert "少用抽象总结和报告腔" in prompts[0]
+    assert "表情符号不是必需" in prompts[0]
+    assert "评论正文末尾不要加句号" in prompts[0]
+    assert "不得编造个人经历" in prompts[0]
+    assert "正文严禁出现“评论”二字" in prompts[0]
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda *a, **kwargs: '{"should_reply": false}')
     assert not live_leadgen.generate("unused", {}, {"title": "无关内容"})["ok"]
+
+
+def test_generated_comment_rejects_meta_reference_and_allows_direct_reply(monkeypatch):
+    monkeypatch.setattr(live_leadgen.ai_personas, "_llm_settings", lambda _: {})
+    monkeypatch.setattr(live_leadgen.time, "sleep", lambda _: None)
+    monkeypatch.setattr(live_leadgen.ai_personas, "model_config_chain", lambda _: [
+        {"label": "主模型"}, {"label": "备用模型"}])
+    calls = []
+
+    def respond(cfg, prompt, **kwargs):
+        calls.append(cfg["label"])
+        text = ("评论里提到舞蹈动作拆不细，这类复刻确实不只是画面像"
+                if cfg["label"] == "主模型" else "舞蹈复刻确实不只是画面像，动作节奏和镜头切换拆开看更清楚")
+        return json.dumps({"should_reply": True, "reply_content": text})
+
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", respond)
+    result = live_leadgen.generate("unused", {}, {
+        "title": "舞蹈复刻", "discussionContext": "舞蹈动作拆不细",
+    })
+    assert result["ok"] and result["fallbackUsed"]
+    assert calls == ["主模型"] * 3 + ["备用模型"]
+
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda *a, **kwargs: json.dumps({
+        "should_reply": True,
+        "reply_content": "舞蹈复刻确实不只是画面像，动作节奏和镜头切换拆开看更清楚",
+    }))
+    result = live_leadgen.generate("unused", {}, {
+        "title": "舞蹈复刻", "discussionContext": "舞蹈动作拆不细",
+    })
+    assert result["ok"]
 
 
 @pytest.mark.parametrize("response,code", [
@@ -174,22 +226,105 @@ def test_generated_text_uses_actual_title_and_no_template_fallback(monkeypatch):
     ({"should_reply": "true", "reply_content": "这是长度合格的正文"}, "invalid_decision"),
     ({"should_reply": True, "reply_content": []}, "empty_content"),
     ({"should_reply": True, "reply_content": ""}, "empty_content"),
-    ({"should_reply": True, "reply_content": "好"}, "invalid_length"),
-    ({"should_reply": True, "reply_content": "文" * 201}, "invalid_length"),
+    ({"should_reply": True, "reply_content": "文" * 4}, "invalid_length"),
+    ({"should_reply": True, "reply_content": "文" * 61}, "invalid_length"),
 ])
 def test_generation_explains_rejection_without_coercing_model_output(monkeypatch, response, code):
     monkeypatch.setattr(live_leadgen.ai_personas, "_llm_settings", lambda _: {})
-    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda *a: json.dumps(response))
-    result = live_leadgen.generate("unused", {}, {"title": "智能体教程"})
-    assert not result["ok"] and result["code"] == code
+    monkeypatch.setattr(live_leadgen.time, "sleep", lambda _: None)
+    calls = []
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat",
+                        lambda *a, **kwargs: calls.append(1) or json.dumps(response))
     if code == "not_suitable":
+        result = live_leadgen.generate("unused", {}, {"title": "智能体教程"})
+        assert not result["ok"] and result["code"] == code
         assert response["thought"] in result["reason"]
+        assert len(calls) == 1
+    else:
+        with pytest.raises(live_leadgen.GenerationError):
+            live_leadgen.generate("unused", {}, {"title": "智能体教程"})
+        assert len(calls) == 3
+
+
+def test_comment_generation_stops_after_three_attempts_per_provider(monkeypatch):
+    monkeypatch.setattr(live_leadgen.ai_personas, "_llm_settings", lambda _: {})
+    monkeypatch.setattr(live_leadgen.ai_personas, "model_config_chain", lambda _: [
+        {"label": "主模型"}, {"label": "蚂蚁"}, {"label": "百炼千问"}])
+    monkeypatch.setattr(live_leadgen.time, "sleep", lambda _: None)
+    calls = []
+
+    def fail(cfg, prompt, **kwargs):
+        calls.append(cfg["label"])
+        raise RuntimeError("temporary provider failure")
+
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", fail)
+    with pytest.raises(live_leadgen.GenerationError) as caught:
+        live_leadgen.generate("unused", {}, {"title": "智能体教程"})
+
+    assert caught.value.terminal is True
+    assert caught.value.recoverable is False
+    assert calls == ["主模型"] * 3 + ["蚂蚁"] * 3 + ["百炼千问"] * 3
+    assert "主模型连续失败3次" in str(caught.value)
+    assert "蚂蚁连续失败3次" in str(caught.value)
+    assert "百炼千问连续失败3次" in str(caught.value)
+
+
+def test_intent_classification_fails_over_after_three_primary_attempts(monkeypatch):
+    monkeypatch.setattr(live_leadgen.ai_personas, "model_config_chain", lambda _: [
+        {"label": "主模型"}, {"label": "蚂蚁"}, {"label": "百炼千问"}])
+    monkeypatch.setattr(live_leadgen.time, "sleep", lambda _: None)
+    calls = []
+
+    def respond(cfg, prompt, **kwargs):
+        calls.append(cfg["label"])
+        if cfg["label"] == "主模型":
+            raise RuntimeError("temporary provider failure")
+        return json.dumps({"matched": True, "reason": "评论表达了具体咨询需求"})
+
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", respond)
+    result = live_leadgen.classify_intent("unused", {}, {"text": "想了解工作流怎么搭建"})
+
+    assert result["matched"] is True
+    assert result["fallbackUsed"] is True
+    assert result["modelLabel"] == "蚂蚁"
+    assert result["failedModels"] == ["主模型"]
+    assert calls == ["主模型"] * 3 + ["蚂蚁"]
+
+
+def test_intent_classification_reports_terminal_failure_after_fallback_chain(monkeypatch):
+    monkeypatch.setattr(live_leadgen.ai_personas, "model_config_chain", lambda _: [
+        {"label": "主模型"}, {"label": "蚂蚁"}, {"label": "百炼千问"}])
+    monkeypatch.setattr(live_leadgen.time, "sleep", lambda _: None)
+    calls = []
+
+    def fail(cfg, prompt, **kwargs):
+        calls.append(cfg["label"])
+        raise RuntimeError("temporary provider failure")
+
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", fail)
+    with pytest.raises(live_leadgen.GenerationError) as caught:
+        live_leadgen.classify_intent("unused", {}, {"text": "想了解工作流怎么搭建"})
+
+    assert caught.value.terminal is True
+    assert caught.value.recoverable is False
+    assert calls == ["主模型"] * 3 + ["蚂蚁"] * 3 + ["百炼千问"] * 3
+    assert "主模型连续失败3次" in str(caught.value)
+    assert "蚂蚁连续失败3次" in str(caught.value)
+    assert "百炼千问连续失败3次" in str(caught.value)
+
+
+@pytest.mark.parametrize("length", [5, 60])
+def test_generation_accepts_comment_length_boundaries(monkeypatch, length):
+    monkeypatch.setattr(live_leadgen.ai_personas, "_llm_settings", lambda _: {})
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda *a, **kwargs: json.dumps({
+        "should_reply": True, "reply_content": "文" * length}))
+    assert live_leadgen.generate("unused", {}, {"title": "智能体教程"})["ok"]
 
 
 def test_main_comment_and_reply_use_distinct_model_scenes(monkeypatch):
     prompts = []
     monkeypatch.setattr(live_leadgen.ai_personas, "_llm_settings", lambda _: {})
-    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda cfg, prompt:
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda cfg, prompt, **kwargs:
                         prompts.append(prompt) or '{"should_reply":false}')
     live_leadgen.generate("unused", {"aiGoal": "寻找有需求的潜客"}, {"title": "智能体教程"})
     live_leadgen.generate("unused", {}, {"title": "智能体教程", "nickname": "用户甲", "comment": "节点报错怎么办"})
@@ -214,7 +349,7 @@ def test_model_auth_error_is_safe_and_task_leaves_running_state(scope, tmp_path,
     monkeypatch.setattr(runner.event_bus, "publish", lambda channel, data: events.append((channel, data)))
     monkeypatch.setattr(browser, "execute", lambda *a, **k: {"ok": True, "items": [{"url": VIDEO, "title": "智能体开发"}]})
     monkeypatch.setattr(live_leadgen.ai_personas, "_llm_settings", lambda _: {})
-    def failed(*args):
+    def failed(*args, **kwargs):
         try:
             raise HTTPError("https://model.invalid", 401, "secret response", {}, None)
         except HTTPError as exc:
@@ -231,3 +366,23 @@ def test_model_auth_error_is_safe_and_task_leaves_running_state(scope, tmp_path,
     assert len(finished) == 1
     assert finished[0]["reason"] == "ai_critical_failure"
     assert finished[0]["progress"]["interactions"]["done"] == 0
+
+
+def test_generation_error_explains_safe_model_configuration_and_format_failures():
+    from app.execution.live_leadgen import generation_error
+
+    missing_key = RuntimeError("未配置模型凭据（system_settings.ai.api_key 为空）")
+    assert "未配置 AI 模型密钥" in generation_error(missing_key)
+
+    response_format = RuntimeError("模型返回格式异常，无法解析内容")
+    assert "AI 服务响应格式异常" in generation_error(response_format)
+
+    invalid_json = json.JSONDecodeError("bad response", "not-json", 0)
+    assert "不是有效的 JSON 格式" in generation_error(invalid_json)
+
+    assert "响应超时" in generation_error(TimeoutError("model response timed out"))
+
+    provider_body = RuntimeError("secret provider response")
+    provider_body.safe_reason = "AI 模型接口 HTTP 403：权限校验失败；未发表评论"
+    assert generation_error(provider_body) == provider_body.safe_reason
+    assert "secret" not in generation_error(provider_body)

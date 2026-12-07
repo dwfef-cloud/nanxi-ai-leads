@@ -23,6 +23,7 @@ import secrets
 import socket
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -215,12 +216,64 @@ def _shell_machine_id() -> str:
     return "SHELL-" + hashlib.sha1(host.encode("utf-8")).hexdigest()[:10].upper()
 
 
+def _offline_machine_id() -> str:
+    """与桌面展示的设备码一致；只保存 MAC 摘要，不保存网卡地址。"""
+    return "LOCAL-" + hashlib.sha256(str(uuid.getnode()).encode()).hexdigest()[:8].upper()
+
+
+def _ensure_bundled_offline_license() -> dict | None:
+    """打包版首次运行时为当前电脑登记离线授权；开发版默认不启用。"""
+    try:
+        days = int(os.getenv("NANXI_OFFLINE_LICENSE_DAYS", "0"))
+    except ValueError:
+        return None
+    plan = os.getenv("NANXI_OFFLINE_LICENSE_PLAN", "").strip().lower()
+    if days <= 0 or plan not in _PLAN_LABEL:
+        return None
+
+    with _LOCK:
+        state = load_state()
+        record = next((r for r in state.get("codes", [])
+                       if r.get("license_type") == "bundled-offline"), None)
+        if record is None:
+            active_code = str(state.get("active_code") or "")
+            if active_code.startswith("ALS-") or any(
+                str(r.get("code") or "").startswith("ALS-") for r in state.get("codes", [])
+            ):
+                return None
+            now = _now()
+            code = "OFFLINE-" + secrets.token_hex(8).upper()
+            record = {
+                "code": code,
+                "license_type": "bundled-offline",
+                "status": "used",
+                "plan": plan,
+                "device_id": _offline_machine_id(),
+                "created_at": _iso(now),
+                "expires_at": _iso(now + timedelta(days=days)),
+                "activated_at": _iso(now),
+                "activate_count": 1,
+                "note": "打包版首次启动离线授权",
+            }
+            state.setdefault("codes", []).append(record)
+            state["codes"] = state["codes"][-50:]
+            state["active_code"] = code
+            save_state(state)
+        elif record.get("device_id") != _offline_machine_id():
+            return None
+        return record
+
+
 def _admin_server() -> str:
     return os.getenv("ADMIN_SERVER_URL", "").strip().rstrip("/")
 
 
 def _admin_http(path: str, payload: dict, timeout: float = 8.0) -> dict | None:
-    """向发行方后台转发请求；未配置 ADMIN_SERVER_URL 时返回 None（走本地库）。"""
+    """向发行方后台转发请求；未配置 ADMIN_SERVER_URL 时返回 None（走本地库）。
+
+    网络层失败（连不上 / 超时 / 返回体不是 JSON）带 transport_error=True：
+    复核时必须按「无法判定」处理，不能当成发行方明确拒绝（否则授权服务器
+    一次 502 就会把客户机的激活态误降级为吊销）。"""
     base = _admin_server()
     if not base:
         return None
@@ -233,8 +286,11 @@ def _admin_http(path: str, payload: dict, timeout: float = 8.0) -> dict | None:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:  # 网络失败必须显式失败，不能静默放行
-        return {"ok": False, "reason": f"无法连接发行方授权服务（{base}）：{exc}"}
-    return data if isinstance(data, dict) else {"ok": False, "reason": "授权服务返回格式异常"}
+        return {"ok": False, "transport_error": True,
+                "reason": f"无法连接发行方授权服务（{base}）：{exc}"}
+    if not isinstance(data, dict):
+        return {"ok": False, "transport_error": True, "reason": "授权服务返回格式异常"}
+    return data
 
 
 def _admin_activate_local(code: str) -> tuple[dict | None, str, str]:
@@ -356,8 +412,8 @@ def _admin_recheck(code: str) -> tuple[str, str, str]:
     if _admin_server():
         data = _admin_http("/admin/api/heartbeat",
                            {"licenseCode": code, "machineId": _shell_machine_id(), "usage": {}})
-        if data is None or "ok" not in data:
-            # 网络异常：无法判定，保持原状（不覆盖已有结论）
+        if data is None or "ok" not in data or data.get("transport_error"):
+            # 网络异常 / 无法判定：保持原状（不覆盖已有结论）
             return "unknown", str((data or {}).get("reason") or "发行方授权服务暂不可达"), ""
         ok = bool(data.get("ok"))
         plan = str(data.get("plan") or _LAST_RECHECK.get("plan") or "")
@@ -425,6 +481,7 @@ def _heal_record(code: str, plan: str = "") -> None:
 
 def auth_overlay() -> dict:
     """叠加到 check-auth / refresh-auth 返回上的授权状态（激活态跨刷新/重启保持）。"""
+    _ensure_bundled_offline_license()
     with _LOCK:
         state = load_state()
     code = state.get("active_code")
@@ -441,6 +498,9 @@ def auth_overlay() -> dict:
             record = _find(state, code)
 
     active = bool(record and record.get("status") == "used" and not _expired(record))
+    bundled_offline = bool(record and record.get("license_type") == "bundled-offline")
+    if bundled_offline and record.get("device_id") != _offline_machine_id():
+        active = False
     als_label = ""
     als_online = False
     als_plan = str((record or {}).get("plan") or "")
@@ -487,7 +547,25 @@ def auth_overlay() -> dict:
             "activatedAt": record.get("activated_at"),
             "activationLabel": "本地演示已激活",
         })
-        if als_label:
+        if bundled_offline:
+            label = _PLAN_LABEL.get(als_plan, "标准版")
+            base.update({
+                "entitlementVerified": True,
+                "licenseTier": "commercial",
+                "licenseTierLabel": f"离线已激活（{label}）",
+                "planType": "standard" if label == "标准版" else als_plan,
+                "isFree": False,
+                "type": f"离线商业授权（{label}）",
+                "expireTime": record["expires_at"],
+                "activatedAt": record.get("activated_at"),
+                "activationLabel": f"离线已激活（{label}）",
+                "nonCommercial": False,
+                "distributable": True,
+                "offline": True,
+                "deviceId": _offline_machine_id(),
+                "notice": "此离线授权已绑定本机，从首次启动起计时；到期需重新授权。",
+            })
+        elif als_label:
             base.update({
                 "licenseTier": "commercial",
                 "licenseTierLabel": f"已激活（{als_label}）",
@@ -504,9 +582,9 @@ def auth_overlay() -> dict:
 
 
 def status() -> dict:
+    overlay = auth_overlay()
     with _LOCK:
         state = load_state()
-    overlay = auth_overlay()
     records = [{
         "code": r.get("code"), "status": r.get("status"),
         "createdAt": r.get("created_at"), "expiresAt": r.get("expires_at"),

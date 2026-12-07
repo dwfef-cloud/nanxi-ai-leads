@@ -14,8 +14,13 @@ function classifyWindowUrl(rawUrl) {
 
 function blockNonWebNavigation(event, rawUrl) {
   try {
-    const protocol = new URL(event.url || rawUrl).protocol;
+    const target = String(event.url || rawUrl || "");
+    const protocol = new URL(target).protocol;
     if (protocol === "https:" || protocol === "http:") return;
+    if (protocol === "data:" && event.sender?.__allowedInternalDataUrl === target) {
+      delete event.sender.__allowedInternalDataUrl;
+      return;
+    }
   } catch (_) {
     // Malformed URLs should not reach the operating system either.
   }

@@ -510,6 +510,7 @@ def _fmt_ms(value: Any) -> str:
 # --------------------------------------------------------------------------
 def insert_lead(db_path, *, lead_id: str, nickname: str, comment: str,
                 keyword: str, source: str, task_id: str, video_url: str = "",
+                video: str = "",
                 video_id: str = "", comment_id: str = "", comment_user_id: str = "",
                 comment_time: str = "", account: str = "", score: int = 0,
                 level: str = "C", status: str = "collected") -> bool:
@@ -519,11 +520,11 @@ def insert_lead(db_path, *, lead_id: str, nickname: str, comment: str,
     try:
         cur = con.execute(
             "INSERT OR IGNORE INTO leads(id, nickname, comment, source_keyword, source, "
-            "source_task_id, source_url, video_id, comment_id, comment_user_id, comment_time, "
+            "source_task_id, source_url, video, video_id, comment_id, comment_user_id, comment_time, "
             "account, status, score, intent_level, platform, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (lead_id, nickname[:60], comment[:500], keyword[:80], source, task_id,
-             video_url[:300], video_id[:80], comment_id[:120], comment_user_id[:120],
+             video_url[:300], video[:200], video_id[:80], comment_id[:120], comment_user_id[:120],
              comment_time[:80], account[:60], status, int(score), level,
              "douyin", stamp, stamp))
         con.commit()

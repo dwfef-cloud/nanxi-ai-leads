@@ -2,7 +2,7 @@
   "name": "nanxi-desktop-shell",
   "version": "1.0.0",
   "private": true,
-  "description": "南溪AI获客 桌面壳：Electron BrowserView 嵌抖音创作页/消息页，界面与数据来自本机桥接服务 (127.0.0.1:8899)",
+  "description": "红豆铺AI获客 桌面壳：Electron BrowserView 嵌抖音创作页/消息页，界面与数据来自本机桥接服务 (127.0.0.1:8899)",
   "author": "Nanxi AI",
   "license": "MIT",
   "main": "main.js",
@@ -10,9 +10,10 @@
     "start": "electron .",
     "offline": "electron offline-test.js",
     "capture": "electron . --capture",
-    "build:win": "electron-builder --win --x64",
-    "build:win:portable": "electron-builder --win portable --x64",
-    "dist": "electron-builder --win --x64"
+    "prepare:python-runtime": "node prepare-python-runtime.js",
+    "build:win": "npm run prepare:python-runtime && node node_modules/electron-builder/cli.js --win --x64",
+    "build:win:portable": "npm run prepare:python-runtime && node node_modules/electron-builder/cli.js --win portable --x64",
+    "dist": "npm run prepare:python-runtime && node node_modules/electron-builder/cli.js --win --x64"
   },
   "devDependencies": {
     "electron": "^33.2.0",
@@ -20,7 +21,7 @@
   },
   "build": {
     "appId": "com.nanxi.lead-desktop",
-    "productName": "南溪AI获客",
+    "productName": "红豆铺AI获客",
     "copyright": "Copyright © 2026 Nanxi AI",
     "directories": {
       "output": "dist",
@@ -29,7 +30,9 @@
     "files": [
       "main.js",
       "preload.js",
+      "diag-log.js",
       "external-url.js",
+      "system-settings.js",
       "douyin_agent.js",
       "command-control.js",
       "live-preview.js",
@@ -48,8 +51,10 @@
       "live-dm.js",
       "leadgen-extensions.js",
       "live-social.js",
+      "live-room.js",
       "live-media.js",
       "live-comment-extras.js",
+      "autoreply-dm.js",
       "profile-qr.js",
       "offline-test.js",
       "_verify/offline_action_driver.js",
@@ -57,6 +62,37 @@
       "session-partition.js",
       "assets/**/*",
       "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../backend",
+        "to": "backend",
+        "filter": [
+          "**/*",
+          "!data/**",
+          "!logs/**",
+          "!tests/**",
+          "!**/.venv/**",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/.pytest_cache/**",
+          "!*.db",
+          "!*.log",
+          "!probe_*.json",
+          "!preview_rec*.json",
+          "!swt*.json"
+        ]
+      },
+      {
+        "from": "../ui",
+        "to": "ui",
+        "filter": ["**/*"]
+      },
+      {
+        "from": ".python-runtime",
+        "to": "python-runtime",
+        "filter": ["**/*"]
+      }
     ],
     "win": {
       "target": [
@@ -67,7 +103,7 @@
           ]
         }
       ],
-      "icon": "assets/icon.png",
+      "icon": "assets/icon.ico",
       "artifactName": "${productName}-${version}-setup.${ext}"
     },
     "nsis": {
@@ -75,10 +111,10 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "南溪AI获客",
-      "installerIcon": "assets/icon.png",
-      "uninstallerIcon": "assets/icon.png",
-      "installerHeaderIcon": "assets/icon.png"
+      "shortcutName": "红豆铺AI获客",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico"
     },
     "portable": {
       "artifactName": "${productName}-${version}-portable.${ext}"

@@ -1,0 +1,246 @@
+html[data-theme="light"] {
+  --primary-color: #171717;
+  --primary-soft: rgba(17, 17, 17, .07);
+  --primary-border: rgba(17, 17, 17, .16);
+  --bg-dark: #ffffff;
+  --bg-app: #ffffff;
+  --bg-sidebar: #f0f0f0;
+  --bg-card: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-deep: #f6f6f6;
+  --bg-panel: rgba(255, 255, 255, .94);
+  --bg-panel-strong: #ffffff;
+  --bg-panel-solid: #ffffff;
+  --text-main: #171717;
+  --text-strong: #111111;
+  --text-secondary: #292929;
+  --text-secondary-2: #4a4a4a;
+  --text-dim: #565656;
+  --text-muted: #737373;
+  --border-subtle: rgba(0, 0, 0, .07);
+  --border-soft: rgba(0, 0, 0, .09);
+  --border-medium: rgba(0, 0, 0, .12);
+  --border-strong: rgba(0, 0, 0, .16);
+  --border-stronger: rgba(0, 0, 0, .19);
+  --border-heavy: rgba(0, 0, 0, .23);
+  --overlay-01: rgba(0, 0, 0, .01);
+  --overlay-02: rgba(0, 0, 0, .02);
+  --overlay-03: rgba(0, 0, 0, .03);
+  --overlay-04: rgba(0, 0, 0, .04);
+  --overlay-05: rgba(0, 0, 0, .05);
+  --overlay-06: rgba(0, 0, 0, .06);
+  --overlay-08: rgba(0, 0, 0, .08);
+  --overlay-09: rgba(0, 0, 0, .09);
+  --overlay-10: rgba(0, 0, 0, .10);
+  --overlay-12: rgba(0, 0, 0, .12);
+  --overlay-15: rgba(0, 0, 0, .15);
+  --overlay-20: rgba(0, 0, 0, .20);
+  --overlay-30: rgba(0, 0, 0, .28);
+  --overlay-40: rgba(0, 0, 0, .36);
+  --scrollbar-thumb: rgba(0, 0, 0, .16);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, .28);
+  --logo-gradient-from: #171717;
+  --logo-gradient-to: #5b5b5b;
+  --shadow-soft: 0 4px 16px rgba(0, 0, 0, .07);
+  --theme-toggle-bg: rgba(0, 0, 0, .04);
+  --theme-toggle-border: rgba(0, 0, 0, .12);
+  --theme-toggle-hover: rgba(0, 0, 0, .08);
+}
+
+body,
+button,
+input,
+textarea,
+select,
+.ant-typography,
+.ant-btn,
+.ant-input,
+.ant-select,
+.ant-table {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+
+html[data-theme="light"] body,
+html[data-theme="light"] #app {
+  background: #ffffff;
+  color: #171717;
+}
+
+html[data-theme="light"] .sidebar {
+  background: #f0f0f0;
+  border-right-color: #e6e6e6;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .nav-item.active {
+  background: #e5e5e5;
+  color: #171717;
+}
+
+html[data-theme="light"] .nav-item:hover:not(.active):not(.disabled) {
+  background: rgba(0, 0, 0, .045);
+  color: #171717;
+}
+
+html[data-theme="light"] .ant-btn-primary {
+  color: #ffffff;
+  background: #171717;
+  border-color: #171717;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .ant-btn-primary:hover,
+html[data-theme="light"] .ant-btn-primary:focus {
+  color: #ffffff;
+  background: #333333;
+  border-color: #333333;
+}
+
+html[data-theme="dark"] {
+  --primary-color: #2e7dff;
+  --primary-soft: rgba(46, 125, 255, .16);
+  --primary-border: rgba(46, 125, 255, .42);
+  --bg-dark: #04101f;
+  --bg-app: #04101f;
+  --bg-gradient: linear-gradient(180deg, #0d2f56 0%, #0a2542 42%, #04101f 100%);
+  --bg-sidebar: #0a2542;
+  --bg-card: rgba(10, 37, 66, .78);
+  --bg-card-glass: rgba(10, 37, 66, .68);
+  --bg-sidebar-glass: rgba(10, 37, 66, .86);
+  --bg-nav-active: rgba(46, 125, 255, .18);
+  --grid-line: rgba(63, 216, 255, .11);
+  --ambient-glow: rgba(46, 125, 255, .13);
+  --particle-color: rgba(63, 216, 255, .38);
+  --bg-elevated: #0a2542;
+  --bg-deep: #04101f;
+  --bg-panel: rgba(10, 37, 66, .58);
+  --bg-panel-strong: rgba(10, 37, 66, .78);
+  --bg-panel-solid: rgba(10, 37, 66, .96);
+  --text-main: #ffffff;
+  --text-strong: #ffffff;
+  --text-secondary: #d6e7fa;
+  --text-secondary-2: #b7d1ed;
+  --text-dim: #9fc0e8;
+  --text-muted: #7798bf;
+  --accent-blue-soft: #83b5ff;
+  --accent-blue-pale: #bad6ff;
+  --accent-cyan: #3fd8ff;
+  --accent-cyan-glow: rgba(63, 216, 255, .34);
+  --accent-green: #49e0a0;
+  --accent-amber: #ffb547;
+  --accent-amber-soft: #ffd18a;
+  --border-subtle: rgba(120, 180, 255, .14);
+  --border-soft: rgba(120, 180, 255, .18);
+  --border-medium: rgba(120, 180, 255, .22);
+  --border-strong: rgba(120, 180, 255, .28);
+  --border-stronger: rgba(120, 180, 255, .34);
+  --border-heavy: rgba(120, 180, 255, .4);
+  --border-glass: rgba(120, 180, 255, .28);
+  --border-sidebar: rgba(120, 180, 255, .22);
+  --shadow-primary: 0 4px 16px rgba(46, 125, 255, .32);
+  --logo-gradient-from: #ffffff;
+  --logo-gradient-to: #3fd8ff;
+  --theme-toggle-bg: rgba(63, 216, 255, .06);
+  --theme-toggle-border: rgba(120, 180, 255, .24);
+  --theme-toggle-hover: rgba(63, 216, 255, .12);
+}
+
+html[data-theme="dark"] body,
+html[data-theme="dark"] #app {
+  background: var(--bg-gradient);
+  color: var(--text-main);
+}
+
+html[data-theme="dark"] .app-container,
+html[data-theme="dark"] .main-content {
+  background: transparent;
+}
+
+html[data-theme="dark"] .sidebar {
+  background: var(--bg-sidebar-glass);
+  border-right-color: var(--border-sidebar);
+  backdrop-filter: blur(14px);
+}
+
+html[data-theme="dark"] .main-content {
+  position: relative;
+  isolation: isolate;
+}
+
+html[data-theme="dark"] .main-content::before,
+html[data-theme="dark"] .main-content::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+}
+
+html[data-theme="dark"] .main-content::before {
+  left: -8%;
+  right: -8%;
+  bottom: -22%;
+  height: 58%;
+  background-image:
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+  background-size: 52px 52px;
+  transform: perspective(420px) rotateX(62deg);
+  transform-origin: center bottom;
+  -webkit-mask-image: linear-gradient(to top, rgba(0, 0, 0, .82), transparent 88%);
+  mask-image: linear-gradient(to top, rgba(0, 0, 0, .82), transparent 88%);
+}
+
+html[data-theme="dark"] .main-content::after {
+  inset: 4% 2% 8% auto;
+  width: min(54%, 760px);
+  background:
+    radial-gradient(ellipse at 70% 15%, var(--ambient-glow), transparent 68%),
+    radial-gradient(circle at 14px 18px, var(--particle-color) 1px, transparent 2px),
+    radial-gradient(circle at 64px 72px, var(--particle-color) 1px, transparent 2px),
+    radial-gradient(circle at 110px 36px, var(--particle-color) 1px, transparent 2px);
+  background-size: auto, 144px 128px, 144px 128px, 144px 128px;
+  opacity: .5;
+  animation: tech-ambient-drift 12s ease-in-out infinite alternate;
+}
+
+@keyframes tech-ambient-drift {
+  from { opacity: .34; transform: translateY(0); }
+  to { opacity: .58; transform: translateY(-10px); }
+}
+
+html[data-theme="dark"] .ant-card,
+html[data-theme="dark"] .glass-panel,
+html[data-theme="dark"] .editor-glass-card,
+html[data-theme="dark"] .glass-nested-box {
+  background: var(--bg-card-glass);
+  border-color: var(--border-glass);
+  backdrop-filter: blur(12px);
+}
+
+html[data-theme="dark"] .nav-item.active {
+  background: var(--bg-nav-active);
+  color: var(--accent-cyan);
+}
+
+html[data-theme="dark"] .ant-btn-primary {
+  background: var(--primary-color);
+  border-color: var(--primary-color);
+  box-shadow: var(--shadow-primary);
+}
+
+html[data-theme="dark"] .perf-status-chip.good,
+html[data-theme="dark"] .task-indicator {
+  color: var(--accent-green);
+}
+
+html[data-theme="dark"] .accent-cyan,
+html[data-theme="dark"] .keyword-highlight {
+  color: var(--accent-cyan);
+  text-shadow: 0 0 12px var(--accent-cyan-glow);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="dark"] .main-content::after {
+    animation: none;
+  }
+}

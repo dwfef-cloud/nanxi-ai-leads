@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
+import re
 import sqlite3
+import time
 
 from app.execution import leadgen_config as settings
 from app.runtime import browser
@@ -21,25 +24,20 @@ DEEP_FETCH_CAP = 240
 # 单遍式入口：竖向一屏一条的信息流（有「下一个」切换控件），可以刷到哪停到哪。
 # 喜欢列表 / 话题页是瀑布流网格，没有逐条切换的控件，仍走「先抓清单再逐条打开」。
 FEED_SOURCES = {"recommend", "follow"}
-# 预判窗口（秒）：真人刷到不对味的视频 2-5 秒就划走（2026-11-20 行为数据口径），
-# 先看这一小段再做人设快判，不符立即切下一条，不再把停留时间看完才发现不符。
-PRE_SWIPE_WATCH = (3, 8)
 RECOVERY_BACKOFF = (1, 2, 5, 10, 20, 30)
 # AI 生成连续失败阈值：单条失败只跳过该视频（模型偶发 5xx/被 WAF 拦一下很常见），
 # 连续这么多条都失败就说明模型侧真的不可用，继续刷只会白白耗掉整轮时间。
 GENERATION_FAIL_LIMIT = 3
+PERSONA_MISMATCH_PREVIEW_MIN_SECONDS = 3
+PERSONA_MISMATCH_PREVIEW_MAX_SECONDS = 8
 
 # 与 live_workflow.action_key 同构：主评只按「账号 + 视频」判定去重（commentId 为空）
 def post_comment_key(account_id: str, video_url: str) -> str:
     return json.dumps([account_id, "post-comment", video_url, ""], separators=(",", ":"))
 
 
-class GenerationSkipped(Exception):
-    """本视频的 AI 生成失败，但本轮继续：由 perform_plan 抛出、浏览循环消费。
-
-    不直接用 GenerationError 传播，是因为外层把它当「整轮失败」处理；
-    连续失败到阈值时 perform_plan 会改抛 GenerationError，再把整轮停下。
-    """
+class PlanSkipped(Exception):
+    """本视频计划生成失败，由浏览循环消费并继续后续视频。"""
 
 
 def _entry_read_error(result) -> str:
@@ -67,40 +65,19 @@ def _entry_read_error(result) -> str:
     return detail + ("（诊断：" + "；".join(marks) + "）" if marks else "")
 
 
-def _relative_from_minutes(minutes) -> str:
-    """把评论的 ageMinutes（壳侧已折算成分钟）转回「N天前」这类相对时间文案。
-
-    用于发布时间推断：age_seconds 能解析这几种格式，推断值直接当 publishedText 用。
-    """
-    m = int(minutes)
-    if m < 1:
-        return "刚刚"
-    if m < 60:
-        return f"{m}分钟前"
-    if m < 1440:
-        return f"{m // 60}小时前"
-    if m < 10080:
-        return f"{m // 1440}天前"
-    if m < 43200:
-        return f"{m // 10080}周前"
-    if m < 525600:
-        return f"{m // 43200}个月前"
-    return f"{m // 525600}年前"
+_AD_DISCLOSURE = re.compile(r"(?:^|[\s·])(?:广告|赞助|商业推广|品牌合作|推广内容)(?:$|[\s·])", re.I)
+_AD_CTA = re.compile(r"查看详情|立即咨询|预约咨询|马上预约|立即购买|点击购买|进店购买|扫码|加微信|加V|私信领取|报名参加")
+_AD_COMMERCIAL = re.compile(r"品牌|产品|课程|招商|加盟|团购|优惠|折扣|下单|购买|留资|预约|咨询|领券|橱窗|直播间|合作")
 
 
-def infer_publish_time(comments) -> str:
-    """从评论区时间分布推断视频发布时间（用户 2026-11-20 口径）。
-
-    详情浮层经常不提供发布时间；而最早一条评论的时间是视频发布时间的
-    下界——视频先发布、评论才出现，首评通常紧贴发布时刻。取全部已读
-    评论里最大的 ageMinutes 折算回相对时间，填进候选给时间过滤用。
-    估不出来（评论区还没评论、或评论全部被时限过滤）就返回空串。
-    """
-    ages = [c.get("ageMinutes") for c in comments or []
-            if isinstance(c, dict) and isinstance(c.get("ageMinutes"), (int, float))]
-    if not ages:
-        return ""
-    return _relative_from_minutes(max(ages))
+def _text_is_ad(candidate) -> bool:
+    if not isinstance(candidate, dict):
+        return False
+    if candidate.get("isAd") is True:
+        return True
+    text = " ".join(str(candidate.get(key) or "") for key in
+                    ("title", "description", "caption", "desc", "text"))
+    return bool(_AD_DISCLOSURE.search(text) or (_AD_CTA.search(text) and _AD_COMMERCIAL.search(text)))
 
 
 def already_processed(db_path, account_id: str, video_url: str) -> bool:
@@ -119,19 +96,24 @@ def already_processed(db_path, account_id: str, video_url: str) -> bool:
 
 def run(ctx, scope):
     from app.api import task_runner as runner
-    from app.execution.leadgen_plan import build
+    from app.execution.leadgen_plan import PageScriptTimeout, build
     from app.execution.live_leadgen import perform, classify_intent, GenerationError
     from app.execution.leadgen_media import EXTRA_FIELDS
-    from app.execution.live_workflow import _account, _boundary, _watch, _wait_active, valid_video
+    from app.execution.live_workflow import (
+        _account, _account_stopped_message, _boundary, _write_failure_cooldown_deadline,
+        _write_failure_gate, _watch, _wait_active, valid_video,
+    )
 
     status, message, reason = "failed", "顺序浏览任务未完成", "stream_failed"
     config = scope.get("effectiveConfig") or settings.normalize(ctx.payload, account_id=ctx.account_id)
     attempted = visited = 0
+    interaction_succeeded = interaction_skipped = 0
     gen_fail_streak = 0
     counts = {}
     seen = set()
     skipped_ad = object()
-    planned_videos = config["videoMax"] * (len(scope.get("keywords", [])) if config["videoSources"][0] in {"search", "hashtag"} else 1)
+    skipped_unverified_video = object()
+    planned_videos = settings.target_video_count({**config, "keywords": scope.get("keywords") or []})
 
     class Check:
         def __call__(self):
@@ -148,6 +130,18 @@ def run(ctx, scope):
             final_status, final_message, final_reason = "stopped", "已停止，剩余视频未继续浏览", "manual_stop"
         else:
             final_status, final_message, final_reason = status, message, reason
+        limit = config["interactionLimit"]
+        remaining_videos = max(0, planned_videos - visited)
+        video_progress = f"已浏览 {visited}/{planned_videos} 条视频"
+        if remaining_videos:
+            video_progress += f"，距计划还差 {remaining_videos} 条"
+        final_message += (f"。{video_progress}。互动尝试 {attempted}/{limit} 次，"
+                          f"成功 {interaction_succeeded} 次，跳过 {interaction_skipped} 次。")
+        ctx.stats.update(
+            streamVideosDone=visited, streamVideosPlanned=planned_videos,
+            streamInteractionAttempts=attempted, streamInteractionLimit=limit,
+            streamInteractionSucceeded=interaction_succeeded, streamInteractionSkipped=interaction_skipped,
+        )
         runner._log(ctx, final_message, "normal" if final_status in {"completed", "stopped"} else "error")
         runner._finish(ctx, final_status, dict(ctx.stats), final_message, final_reason)
         runner._emit_task(ctx, "finished", status=final_status, stats=dict(ctx.stats),
@@ -158,7 +152,8 @@ def run(ctx, scope):
             "taskId": ctx.task_id, "accountId": ctx.account_id, "reason": final_reason,
             "status": final_status, "message": final_message,
             "progress": {"videos": {"done": visited, "planned": planned_videos},
-                         "interactions": {"done": attempted, "planned": config["interactionLimit"]}}})
+                         "interactions": {"done": attempted, "planned": limit,
+                                          "success": interaction_succeeded, "skipped": interaction_skipped}}})
 
     try:
         if scope.get("mode") != "stream" or scope.get("runTaskId") != ctx.task_id:
@@ -280,7 +275,7 @@ def run(ctx, scope):
                 detail = opened.get("error") if isinstance(opened, dict) else "壳端无有效回执"
                 raise ValueError(detail or "视频页打开失败")
             if "isAd" in opened:
-                candidate["isAd"] = opened.get("isAd") is True
+                candidate["isAd"] = candidate.get("isAd") is True or opened.get("isAd") is True
             nav.update(entered=True, keyword=candidate["keyword"], canNext=source != "specific")
             if opened.get("mode") == "clicked-card":
                 runner._log(ctx, "已在搜索结果里点开这条视频")
@@ -327,15 +322,11 @@ def run(ctx, scope):
                     raise FlowStop
 
         def _pre_swipe_reason(candidate):
-            """开屏快判：只用在「开屏前手上就有数据」的筛选上。
-
-            标题词、排除作者、发布时间（仅当卡片带了发布时间）这三样不依赖
-            详情页读取，能提前定论；最少点赞这类指标 feed 卡片没有，
-            交给计划阶段用 inspect 结果判，避免把本可核实的视频误杀。
-            """
-            title = str(candidate.get("title") or "").strip()
-            if not title:
-                return ""
+            """Use video metadata to reject unsuitable candidates before reading comments."""
+            title = " ".join(str(candidate.get(key) or "") for key in
+                             ("title", "description", "caption", "desc")).strip()
+            if config.get("skipAdVideos", True) and _text_is_ad(candidate):
+                return "疑似广告内容"
             excluded = config.get("excludeTitleKeywords") or []
             included = config.get("includeTitleKeywords") or []
             if any(w in title for w in excluded):
@@ -346,75 +337,151 @@ def run(ctx, scope):
                     {"excludeAuthorAccounts": config.get("excludeAuthorAccounts") or []},
                     candidate.get("author")):
                 return "命中排除作者"
-            if str(candidate.get("publishedText") or "").strip():
-                window = settings.time_window(config, "recommendVideoTime")
-                if window is not None:
-                    age = settings.age_seconds(candidate)
-                    if age is not None and age > window:
-                        return "视频发布时间超出范围"
+            window = settings.video_time_window(config, source)
+            if window is not None:
+                age = settings.age_seconds(candidate)
+                if age is None:
+                    return "视频发布时间未知"
+                if age > window:
+                    return "视频发布时间超出范围"
             return ""
 
-        def browse(url, candidate, ordinal):
-            """两段式浏览（用户 2026-11-20 口径：不对味的视频几秒就划走）。
+        def skip_unverified_video(candidate, detail="无法核验"):
+            nonlocal visited
+            runner._log(ctx, f"视频「{str(candidate.get('title') or '')[:60]}」{detail}，未读取评论或执行互动；跳过本条继续", "warning")
+            ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+            visited += 1
+            ctx.stats["videos"] = visited
+            return skipped_unverified_video
 
-            第一段「预判窗口」3-8 秒：看一小段后做开屏快判 + AI 标题人设快判，
-            不符立即划走并返回 None；相符再看满剩余停留，进入评论区。
+        def skip_unconfirmed_playback(candidate, result):
+            nonlocal visited
+            diag = result.get("diag") if isinstance(result, dict) else None
+            details = []
+            if isinstance(diag, dict):
+                recoveries = diag.get("recoveries")
+                watched_seconds = diag.get("watchedSeconds")
+                ready_state = diag.get("readyState")
+                if type(recoveries) is int and recoveries >= 0:
+                    details.append(f"恢复 {recoveries} 次")
+                if type(watched_seconds) is int and watched_seconds >= 0:
+                    details.append(f"已停留 {watched_seconds} 秒")
+                if type(ready_state) is int and ready_state >= 0:
+                    details.append(f"播放器状态 {ready_state}")
+            detail = "（" + "，".join(details) + "）" if details else ""
+            runner._log(ctx, f"视频「{str(candidate.get('title') or '')[:60]}」播放未确认{detail}；"
+                            "未读取评论或执行互动，跳过本条继续", "warning")
+            ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+            visited += 1
+            ctx.stats["videos"] = visited
+            return skipped_unverified_video
+
+        def browse(url, candidate, ordinal):
+            """按「元数据筛选 → 人设判断 → 按判定停留 → 评论」的顺序浏览。
+
+            广告和硬性元数据不合格项不启动停留；人设不符只预览 3-8 秒后划过；
+            人设匹配项则完整执行配置的停留时长，再进入评论区。
             被停止/暂停时抛 FlowStop（保持 stopped 收尾语义）。
             """
             nonlocal visited
+            from app.execution.live_leadgen import evidence
+
+
             seen.add(url)
             runner._action(ctx, f"正在浏览第{ordinal}个视频：{candidate.get('title') or url}")
-            if config.get("skipAdVideos", True) and candidate.get("isAd") is True:
+            if config.get("skipAdVideos", True) and _text_is_ad(candidate):
                 runner._action(ctx, "检测到广告内容，直接划过")
                 runner._log(ctx, f"视频「{str(candidate.get('title') or '')[:60]}」识别为广告，未停留、未读取评论")
                 ctx.stats["skippedAds"] = ctx.stats.get("skippedAds", 0) + 1
                 return skipped_ad
-            pre = 0
-            if config["stayMax"]:
-                total = random.randint(config["stayMin"], config["stayMax"])
-                quick = _pre_swipe_reason(candidate)
-                persona_on = bool(config.get("enablePersonaVideoFilter")) and bool(config.get("aiReplyMode"))
-                if quick or (persona_on and str(candidate.get("title") or "").strip()):
-                    pre = min(random.randint(*PRE_SWIPE_WATCH), total)
-                    watched = _watch(ctx, {"videoUrl": url}, pre,
-                                     next_action="视频预览结束后判断是否继续浏览")
-                    if ctx.stop.is_set():
-                        raise FlowStop
-                    if not watched.get("ok"):
-                        raise ValueError("视频打开或停留失败（"
-                                         + str(watched.get("error") or watched.get("reason") or "原因未知")
-                                         + "），已停止本轮")
-                if quick:
-                    reason = quick
-                elif pre:
+            # If a publish-time filter is active, verify the visible video metadata
+            # before reading comments. Never infer a video's date from comment ages.
+            window = settings.video_time_window(config, source)
+            missing_publish_time = not candidate.get("publishedAt")
+            if window is not None or missing_publish_time:
+                metadata = browser_nav({"type": "inspect-video", "videoUrl": url,
+                                        "runId": ctx.task_id})
+                if isinstance(metadata, dict) and metadata.get("error") == "未能核对目标视频":
+                    return skip_unverified_video(candidate)
+                if isinstance(metadata, dict) and metadata.get("ok") and isinstance(metadata.get("item"), dict):
+                    fresh = metadata["item"]
+                    for key in ("title", "description", "author", "publishedAt", "publishedText"):
+                        if fresh.get(key) not in (None, ""):
+                            candidate[key] = fresh[key]
+                    candidate["isAd"] = candidate.get("isAd") is True or fresh.get("isAd") is True
+            evidence(ctx.db_path, ctx.task_id, action="search-video",
+                     keyword=str(candidate.get("keyword") or ""),
+                     title=str(candidate.get("title") or ""), url=url,
+                     status="candidate", account_id=ctx.account_id,
+                     run_id=ctx.task_id, author=str(candidate.get("author") or ""),
+                     published_at=str(candidate.get("publishedAt") or ""),
+                     published_text=str(candidate.get("publishedText") or ""))
+            reason = _pre_swipe_reason(candidate)
+            if window is not None and not reason:
+                published_label = settings.publish_time_label(candidate)
+                window_label = settings.publish_window_label(window)
+                runner._log(ctx, f"发布时间读取到：{published_label}；筛选范围：{window_label}；判定：范围内")
+            if reason:
+                if reason == "疑似广告内容":
+                    runner._action(ctx, "检测到广告内容，直接划过")
+                    ctx.stats["skippedAds"] = ctx.stats.get("skippedAds", 0) + 1
+                else:
+                    runner._action(ctx, "标题/作者/发布时间初筛未通过，直接划过")
+                detail = reason
+                if reason == "视频发布时间超出范围":
+                    detail = settings.publish_time_outside_message(candidate, window)
+                elif reason == "视频发布时间未知":
+                    detail = f"未能确认视频发布时间，筛选范围为{settings.publish_window_label(window)}"
+                runner._log(ctx, f"视频「{str(candidate.get('title') or url)[:60]}」未读取评论：{detail}")
+                visited += 1
+                ctx.stats["videos"] = visited
+                return None
+            persona_on = bool(config.get("enablePersonaVideoFilter")) and bool(config.get("aiReplyMode"))
+            if persona_on:
+                persona_text = str(candidate.get("title") or candidate.get("description") or "").strip()
+                if not persona_text:
+                    decision = {"matched": False, "reason": "缺少标题和简介，无法判断人设"}
+                else:
                     try:
                         decision = classify_intent(ctx.db_path, config, candidate, video_only=True)
                     except Exception as exc:
-                        # 预判失败不中断本轮：按旧流程看满再看，计划阶段的人设筛选
-                        # 会把真正的 AI 错误如实暴露出来。
-                        runner._log(ctx, "人设预判失败（" + str(exc)[:80] + "），本条按完整浏览处理", "warning")
-                        decision = {"matched": True}
-                    if not decision.get("matched"):
-                        reason = "与账号人设不符"
-                    else:
-                        reason = ""
-                else:
-                    reason = ""
-                if reason:
-                    runner._action(ctx, "与账号人设不符，快速划过")
-                    runner._log(ctx, "视频「" + str(candidate.get("title") or "")[:40]
-                                + "」看了 " + str(pre) + " 秒即划过：" + str(reason)[:100])
+                        decision = {"matched": False, "reason": "人设初筛失败：" + str(exc)[:80]}
+                        runner._log(ctx, decision["reason"] + "；本条短预览后跳过评论，继续下一条", "warning")
+                if not decision.get("matched"):
+                    preview_seconds = random.randint(
+                        PERSONA_MISMATCH_PREVIEW_MIN_SECONDS,
+                        PERSONA_MISMATCH_PREVIEW_MAX_SECONDS)
+                    reason = str(decision.get("reason") or "与账号人设不符")
+                    runner._action(ctx, f"{reason}，快速预览 {preview_seconds} 秒后划过")
+                    watched = _watch(ctx, {"videoUrl": url}, preview_seconds,
+                                     next_action="快速预览结束后划过当前视频")
+                    if ctx.stop.is_set():
+                        raise FlowStop
+                    if not watched.get("ok"):
+                        if watched.get("error") == "未能核对目标视频":
+                            return skip_unverified_video(candidate)
+                        if watched.get("code") == "video_playback_unconfirmed":
+                            return skip_unconfirmed_playback(candidate, watched)
+                        raise ValueError("人设不匹配视频快速预览失败（"
+                                         + str(watched.get("error") or watched.get("reason") or "原因未知")
+                                         + "），已停止本轮")
+                    runner._log(ctx, "视频「" + str(candidate.get("title") or "")[:60]
+                                + f"」{reason}，已预览 {preview_seconds} 秒后划过；未读取评论")
                     visited += 1
                     ctx.stats["videos"] = visited
                     return None
-                # 相符（或无需预判）：看满剩余停留
-                remaining = total - pre
-                if remaining > 0:
-                    watched = _watch(ctx, {"videoUrl": url}, remaining,
+            if config["stayMax"]:
+                total = random.randint(config["stayMin"], config["stayMax"])
+                if total > 0:
+                    watched = _watch(ctx, {"videoUrl": url}, total,
                                      next_action="当前视频停留结束后浏览评论区")
                     if ctx.stop.is_set():
                         raise FlowStop
                     if not watched.get("ok"):
+                        if watched.get("error") == "未能核对目标视频":
+                            return skip_unverified_video(candidate)
+                        if watched.get("code") == "video_playback_unconfirmed":
+                            return skip_unconfirmed_playback(candidate, watched)
                         raise ValueError("视频打开或停留失败（"
                                          + str(watched.get("error") or watched.get("reason") or "原因未知")
                                          + "），已停止本轮")
@@ -428,25 +495,45 @@ def run(ctx, scope):
             if not isinstance(comments_page, dict):
                 raise ValueError("评论区读取没有返回有效结果，已停止本轮")
             if not comments_page.get("ok"):
-                raise ValueError(comments_page.get("error") or "评论区展开或读取失败，已停止本轮")
+                if comments_page.get("code") == "video_identity_unconfirmed":
+                    return skip_unverified_video(candidate, "当前视频身份持续无法确认")
+                if comments_page.get("code") == "comment_panel_unconfirmed":
+                    return skip_unverified_video(candidate, "评论区多次尝试后仍未能确认展开")
+                error = str(comments_page.get("error") or "")
+                if "页面脚本执行超时" in error:
+                    runner._log(ctx, f"视频「{str(candidate.get('title') or url)[:60]}」评论区读取超时；"
+                                    f"未执行互动，跳过当前视频继续：{error}", "warning")
+                    ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+                    visited += 1
+                    ctx.stats["videos"] = visited
+                    return skipped_unverified_video
+                raise ValueError(error or "评论区展开或读取失败，已停止本轮")
             visited += 1
             ctx.stats["videos"] = visited
             ctx.stats["commentsRead"] = ctx.stats.get("commentsRead", 0) + len(comments_page.get("comments", []))
             if not comments_page.get("comments"):
                 runner._action(ctx, "评论区暂无内容，跳过当前视频")
                 runner._log(ctx, f"视频「{str(candidate.get('title') or '')[:60]}」评论区为空，未生成互动动作，继续浏览")
-            inferred = infer_publish_time(comments_page.get("comments"))
-            if inferred and not str(candidate.get("publishedText") or "").strip():
-                candidate["publishedText"] = inferred
-                runner._log(ctx, f"详情页没提供发布时间，按评论区时间分布推断为「{inferred}」"
-                                 "（最早一条评论的时间≈发布时间）")
             runner._log(ctx, f"本视频评论区浏览完成：读取到 {len(comments_page.get('comments', []))} 条评论")
             return comments_page
 
+        next_interaction_due = None
+        write_failure_cooldown_until = None
+
+        def wait_for_interaction():
+            """Enforce the configured minimum gap between interaction attempts."""
+            if next_interaction_due is None:
+                return True
+            remaining = math.ceil(next_interaction_due - time.monotonic())
+            if remaining <= 0:
+                return True
+            runner._log(ctx, f"下一次互动还需等待 {remaining} 秒")
+            return _wait_active(ctx, remaining, next_action="执行下一项互动操作")
+
         def perform_plan(url, keyword, comments_page, candidate):
-            """为本视频生成并执行计划。同一视频内的动作连续执行、不插间隔；
-            互动节奏由视频之间的统一间隔控制（见 wait_between_videos）。"""
-            nonlocal attempted, gen_fail_streak
+            """为本视频生成并执行计划；互动间隔约束相邻的互动尝试。"""
+            nonlocal attempted, interaction_succeeded, interaction_skipped, gen_fail_streak
+            nonlocal next_interaction_due, write_failure_cooldown_until
             remaining = config["interactionLimit"] - attempted
             per_video = dict(ctx.payload)
             per_video.update(videoSources=["specific"], specifiedUrls=url, _sourceKeyword=keyword,
@@ -462,13 +549,18 @@ def run(ctx, scope):
             try:
                 plan = build(ctx.db_path, per_video, account, check=check,
                              progress=lambda text: (runner._action(ctx, text), runner._log(ctx, text)),
-                             comment_cache={url: comments_page})
+                             comment_cache={url: comments_page},
+                             # 单视频读取走指定链接，发布时间筛选仍按本轮授权的原入口。
+                             video_time_config=config)
             except GenerationError as exc:
                 # 模型侧失败不该把整轮 20 条视频一起废掉：本例只丢这一条的动作，
                 # 继续按节奏刷下一条；但连续失败说明模型真的不可用，此时停轮并说清原因。
                 ctx.stats["generateFailed"] = ctx.stats.get("generateFailed", 0) + 1
                 detail = str(exc) or "AI 生成失败"
                 title = str(candidate.get("title") or "")[:40]
+                if getattr(exc, "terminal", False):
+                    runner._log(ctx, f"所有配置的评论模型均已尝试 3 次，停止本轮并等待检查：{detail}", "error")
+                    raise
                 if not exc.recoverable:
                     runner._log(ctx, f"AI 配置或权限错误，停止本轮，不继续消耗视频目标：{detail}", "error")
                     raise
@@ -479,15 +571,33 @@ def run(ctx, scope):
                         + detail) from exc
                 runner._log(ctx, f"视频「{title}」AI 生成失败，已跳过本条并继续下一条：{detail}"
                                  f"（连续失败 {gen_fail_streak}/{GENERATION_FAIL_LIMIT}）", "warning")
-                raise GenerationSkipped(detail) from exc
+                raise PlanSkipped(detail) from exc
+            except PageScriptTimeout as exc:
+                ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+                title = str(candidate.get("title") or "")[:40]
+                runner._log(ctx, f"视频「{title}」页面读取超时（{exc.command_type}），"
+                                f"本条互动计划已跳过，继续下一条：{exc}", "warning")
+                raise PlanSkipped(str(exc)) from exc
             gen_fail_streak = 0
             ctx.stats["selectedVideos"] = ctx.stats.get("selectedVideos", 0) + plan["planStats"].get("selectedVideos", 0)
             for action in plan["actions"]:
                 if attempted >= config["interactionLimit"] or not _boundary(ctx):
                     break
+                write_gate, write_failure_cooldown_until = _write_failure_gate(
+                    ctx, write_failure_cooldown_until)
+                if write_gate == "stopped":
+                    break
+                if write_gate == "cooldown":
+                    interaction_skipped += 1
+                    ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+                    runner._log(ctx, f"{action['type']} 已跳过：5 分钟写入冷却中")
+                    runner._emit_task(ctx, "stats", stats=dict(ctx.stats))
+                    continue
                 action["keyword"] = keyword
                 if action["type"] in {"post-comment", "reply-comment"}:
                     runner._action(ctx, "已读取本视频讨论，准备执行已配置的评论操作")
+                if not wait_for_interaction():
+                    break
                 runner._action(ctx, f"正在执行视频互动：{action['type']}")
                 result = perform(ctx.db_path, action["type"], account_id=ctx.account_id,
                     task_id=ctx.leadgen_id, video_url=action.get("videoUrl") or url,
@@ -496,12 +606,17 @@ def run(ctx, scope):
                     recipient_id=action.get("recipientId", ""),
                     extras={k: action[k] for k in EXTRA_FIELDS if k in action},
                     stopped=ctx.stop.is_set, run_id=ctx.task_id)
+                gap = random.randint(config["intervalMin"], config["intervalMax"])
+                next_interaction_due = time.monotonic() + gap
                 attempted += 1
                 counts[action["type"]] = counts.get(action["type"], 0) + 1
                 ctx.stats["attempted"] = attempted
                 ctx.stats["remaining"] = max(0, config["interactionLimit"] - attempted)
                 runner._log(ctx, f"{action['type']}：{result.get('status', 'uncertain')} · {result.get('error') or result.get('code', '')}")
+                if attempted < config["interactionLimit"]:
+                    runner._log(ctx, f"下一次互动间隔 {gap} 秒")
                 if result.get("ok") is True and result.get("status") == "sent_ok":
+                    interaction_succeeded += 1
                     field = {"post-comment": "videoComments", "reply-comment": "replies", "send-dm": "dms",
                         "like-comment": "likes", "like-video": "mainVideoLikes", "favorite-video": "mainVideoFavorites",
                         "follow-user": "follows", "share-profile": "profileShares", "share-comment": "commentShares"}[action["type"]]
@@ -512,7 +627,31 @@ def run(ctx, scope):
                         ctx.stats["interacted"] = ctx.stats.get("interacted", 0) + 1
                     ctx.stats["videos"] = visited
                 elif result.get("status") == "skipped":
+                    interaction_skipped += 1
                     ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+                elif (result.get("status") in {"sent_fail", "uncertain"}
+                      and action["type"] in {"post-comment", "reply-comment"}):
+                    status = result.get("status")
+                    stat_field = "uncertain" if status == "uncertain" else "failed"
+                    ctx.stats[stat_field] = ctx.stats.get(stat_field, 0) + 1
+                    if status == "uncertain":
+                        interaction_skipped += 1
+                        ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+                    account_stopped = _account_stopped_message(result)
+                    if account_stopped:
+                        runner._log(ctx, account_stopped, "error")
+                        raise RuntimeError("动作失败，已停止且不会自动重试：" + account_stopped)
+                    write_failure_cooldown_until = _write_failure_cooldown_deadline()
+                    if status == "uncertain":
+                        runner._log(ctx, "评论提交结果待核验；为避免重复，本条不重试并计为跳过，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
+                    else:
+                        runner._log(ctx, "平台明确拒绝评论；本条不重试，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
+                elif result.get("status") == "uncertain" and action["type"] == "follow-user":
+                    ctx.stats["uncertain"] = ctx.stats.get("uncertain", 0) + 1
+                    interaction_skipped += 1
+                    ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+                    write_failure_cooldown_until = _write_failure_cooldown_deadline()
+                    runner._log(ctx, "关注结果待核验；本条不重试并计为跳过，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
                 else:
                     field = "uncertain" if result.get("status") == "uncertain" else "failed"
                     ctx.stats[field] = ctx.stats.get(field, 0) + 1
@@ -521,24 +660,12 @@ def run(ctx, scope):
                                        + str(result.get("error") or result.get("code") or "未知原因"))
                 runner._emit_task(ctx, "stats", stats=dict(ctx.stats))
 
-        def wait_between_videos():
-            """视频之间的节奏间隔：在已切换到的下一条视频上等待。
-
-            若先等再切换，屏幕会长时间停在上一条视频上，看起来像卡住；
-            因此调用方必须在 next-video 成功或补开新视频之后调用。
-            旧实现在每个动作之后等待 —— AI 判「不适合评论」的视频不产生动作，
-            结果 77 秒就切下一条，用户设的 3–5 分钟间隔形同虚设。"""
-            seconds = random.randint(config["intervalMin"], config["intervalMax"])
-            runner._log(ctx, f"已切换到下一条，等待视频间隔 {seconds} 秒")
-            return _wait_active(ctx, seconds,
-                                next_action="继续浏览下一条视频并读取评论")
-
         def run_feed(entry):
             """单遍式：推荐流 / 关注流 —— 刷到哪、停到哪。
             旧流程先一次性滚动抓满 videoMax 条候选清单（预览窗口开头疯狂快刷），
             再回头逐条打开慢慢看：同一个信息流过了两遍，用户看到开头的快刷就
             以为「没按设置执行」。现在与真人一致：进流 → 停留 → 读评论 →
-            AI 判断 → 互动 → 设定间隔 → 翻下一条。"""
+            AI 判断 → 互动；互动间隔独立约束后续互动，不限制视频切换。"""
             nonlocal visited, attempted
             label = entry["keyword"] or settings.SOURCES.get(entry["source"], entry["source"])
             feed_nav = {"entered": False}
@@ -546,10 +673,9 @@ def run(ctx, scope):
             fetch_fail = 0
             entry_fail = 0
             recovery_attempt = 0
-            wait_for_next_video = False
             running = True
             runner._log(ctx, f"{label}按单遍式浏览：刷到哪、停到哪，"
-                             "每条视频按设置的停留时长与间隔节奏执行")
+                             "视频按停留时长浏览，互动按互动间隔执行")
             while (running and visited < config["videoMax"]
                    and attempted < config["interactionLimit"]):
                 if not _boundary(ctx):
@@ -599,6 +725,7 @@ def run(ctx, scope):
                         url = step["videoUrl"]
                         candidate = {"videoUrl": url, "url": url, "keyword": label,
                                      "title": step.get("title") or "",
+                                     "description": step.get("description") or "",
                                      "author": step.get("author") or "",
                                      "publishedText": step.get("publishedText") or "",
                                      "isAd": step.get("isAd") is True}
@@ -678,13 +805,10 @@ def run(ctx, scope):
                 if not feed_nav["entered"]:
                     open_video(url, candidate)
                     feed_nav["entered"] = True
-                if wait_for_next_video:
-                    if not candidate.get("isAd"):
-                        wait_for_next_video = False
-                        if not wait_between_videos():
-                            break
                 comments_page = browse(url, candidate, visited + 1)
                 if comments_page is skipped_ad:
+                    continue
+                if comments_page is skipped_unverified_video:
                     continue
                 if comments_page is None:
                     # 预判不符快速划过：真人快滑是连续动作，不等互动间隔
@@ -694,15 +818,12 @@ def run(ctx, scope):
                     continue
                 try:
                     perform_plan(url, candidate["keyword"], comments_page, candidate)
-                except GenerationSkipped:
-                    # 本条没有生成出可执行动作：视频照常计入已浏览，继续按间隔刷下一条。
+                except PlanSkipped:
+                    # 本条没有互动动作，不启动互动间隔，继续浏览。
                     ctx.stats["searchedVideos"] = max(ctx.stats.get("searchedVideos", 0), visited)
-                    wait_for_next_video = True
                     continue
                 ctx.stats["searchedVideos"] = max(ctx.stats.get("searchedVideos", 0), visited)
-                wait_for_next_video = True
 
-        wait_for_next_video = False
         for index, candidate in enumerate(candidate_stream()):
             if candidate.get("_feedEntry"):
                 run_feed(candidate)
@@ -713,7 +834,7 @@ def run(ctx, scope):
             if url in seen:
                 continue
             if (source == "search" and not nav["entered"] and
-                    config.get("skipAdVideos", True) and candidate.get("isAd") is True):
+                    config.get("skipAdVideos", True) and _text_is_ad(candidate)):
                 seen.add(url)
                 ctx.stats["skippedAds"] = ctx.stats.get("skippedAds", 0) + 1
                 runner._action(ctx, "搜索结果标记为广告，直接跳过，不打开视频")
@@ -729,6 +850,7 @@ def run(ctx, scope):
                     url = step["videoUrl"]
                     candidate = {**candidate, "videoUrl": url, "url": url,
                                  "title": step.get("title") or candidate.get("title") or "",
+                                 "description": step.get("description") or candidate.get("description") or "",
                                  "isAd": (step.get("isAd") is True if "isAd" in step
                                           else candidate.get("isAd") is True)}
                     entered_by_next = True
@@ -760,13 +882,10 @@ def run(ctx, scope):
                         url, candidate = restore_search_result(candidate, preferred_url=url)
                 else:
                     open_video(url, candidate)
-            if wait_for_next_video:
-                if not candidate.get("isAd"):
-                    wait_for_next_video = False
-                    if not wait_between_videos():
-                        break
             comments_page = browse(url, candidate, index + 1)
             if comments_page is skipped_ad:
+                continue
+            if comments_page is skipped_unverified_video:
                 continue
             if comments_page is None:
                 # 预判不符快速划过：不等互动间隔
@@ -776,18 +895,18 @@ def run(ctx, scope):
                 continue
             try:
                 perform_plan(url, candidate["keyword"], comments_page, candidate)
-            except GenerationSkipped:
-                wait_for_next_video = True
+            except PlanSkipped:
                 continue
             if attempted >= config["interactionLimit"]:
                 break
-            # 下一条已确认进入后再倒计时；快速跳过的广告/无效视频不触发间隔。
-            wait_for_next_video = True
         if ctx.stop.is_set():
             status, message, reason = "stopped", "已停止，剩余视频未继续浏览", "manual_stop"
+        elif attempted >= config["interactionLimit"] and visited < planned_videos:
+            status, reason = "completed", "interaction_limit_reached"
+            message = "已达互动尝试上限，顺序浏览提前结束"
         else:
             status, reason = "completed", "completed"
-            message = f"顺序浏览完成：浏览 {visited} 个视频，成功评论 {ctx.stats.get('published', 0)} 条"
+            message = "顺序浏览完成" if visited >= planned_videos else "本轮顺序浏览结束"
     except FlowStop:
         # 停止/暂停打断浏览循环：走正常收尾（stopped 状态由 ctx.stop 判定），
         # 与旧代码在各处 break 的行为一致，不算失败。

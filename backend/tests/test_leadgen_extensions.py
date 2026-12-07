@@ -183,7 +183,9 @@ def test_gif_and_mention_targets_flow_into_exact_review_actions(isolated, monkey
     choice = leadgen_plan.random.choice
     monkeypatch.setattr(leadgen_plan.random, 'choice', lambda values: resolved if values == ('before', 'after') else choice(values))
     payload.update(videoMin=1, videoMax=1, interactionLimit=4, enableVideoComment=True,
-        enableVideoCommentExpression=True, videoCommentExpressionCount=2, videoCommentAttachmentPercent=100,
+        # Native Douyin stickers must not be suppressed by the legacy image
+        # attachment probability. Keep this at zero to cover that regression.
+        enableVideoCommentExpression=True, videoCommentExpressionCount=2, videoCommentAttachmentPercent=0,
         enableVideoCommentMention=True, videoCommentMentionNicknames="AI助手", videoCommentMentionPercent=100,
         enableComment=True, enableCommentExpression=True, commentExpressionCount=3, commentAttachmentPercent=100,
         enableCommentMention=True, commentMentionNicknames="工作流顾问", commentMentionPercent=100,

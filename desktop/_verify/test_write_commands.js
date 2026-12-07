@@ -3,6 +3,15 @@ const test = require("node:test");
 const writes = require("../write-commands");
 const vm = require("node:vm");
 
+test('comment rejection details retain only the matching platform error codes',()=>{
+  const expected={videoId:'7400000000000000001',commentId:'',text:'正文一致'};
+  const entry={status:200,targetVideoId:expected.videoId,targetCommentId:'0',body:JSON.stringify({status_code:2105})};
+  assert.deepEqual(writes.commentFailureDetails([entry],expected),{platformHttp:200,platformCode:2105});
+  assert.deepEqual(writes.commentFailureDetails([{...entry,targetVideoId:'7400000000000000002'}],expected),{});
+  assert.deepEqual(writes.commentFailureDetails([{...entry,status:503}],expected),{});
+  assert.deepEqual(writes.commentFailureDetails([{...entry,body:'not json'}],expected),{});
+});
+
 test("large platform responses retain confirmation without exposing user profiles", async () => {
   const payload = {status_code: 0, comment: {cid: "c1", aweme_id: "7400000000000000001",
     reply_id: "0", text: "正文一致", user: {nickname: "private", profile: "x".repeat(8000)}}};

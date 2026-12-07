@@ -52,6 +52,9 @@ node_modules/
 desktop/node_modules/
 desktop/build/
 desktop/dist/
+desktop/dist-*/
+desktop/.python-runtime/
+outputs/
 .npm-cache/
 .desktop-node_modules/
 

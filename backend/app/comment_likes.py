@@ -302,59 +302,87 @@ class CommentLikeService:
     def live_status(self):
         from app.execution.live_scope import load_scope, scope_path
         scope = load_scope("like-comment")
-        available = bool(scope and scope.get("actions", {}).get("like-comment") == 1
-                         and scope.get("commentTargets") and scope.get("nickname"))
-        claimed = bool(available and (Path(scope_path("like-comment")).parent / "attempts" /
-            (hashlib.sha256((scope["scopeId"] + ":like-comment").encode()).hexdigest() + ".claim")).exists())
+        targets = scope.get("commentTargets") if isinstance(scope, dict) else None
+        count = len(targets) if isinstance(targets, list) else 0
+        action_limit = scope.get("actions", {}).get("like-comment") if isinstance(scope, dict) else 0
+        available = bool(scope and 1 <= count <= 100 and action_limit == count and scope.get("nickname"))
+        attempts_dir = Path(scope_path("like-comment")).parent / "attempts" if available else None
+        claimed = False
+        used = 0
+        if available:
+            legacy = attempts_dir / (hashlib.sha256((scope["scopeId"] + ":like-comment").encode()).hexdigest() + ".claim")
+            claimed = count == 1 and legacy.exists()
+            if attempts_dir.exists():
+                for path in attempts_dir.glob("*.claim"):
+                    try:
+                        entry = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    if entry.get("scopeId") == scope["scopeId"] and entry.get("action") == "like-comment":
+                        used += 1
+            claimed = claimed or used >= count
         available = available and not claimed
         return {"available": available, "taskId": scope.get("leadgenTaskId", "") if available else "",
                 "expiresAt": int(scope.get("expiresAt", 0) * 1000) if available else 0,
-                "note": "本次真实点赞的一次尝试已使用，禁止重复提交" if claimed else
-                        "仅限本地已授权的一账号、一条评论、一次尝试" if available else "真实点赞未授权；默认只可离线模拟"}
+                "note": "本次授权清单已全部尝试，禁止重复提交" if claimed else
+                        f"仅限本地已授权的一个账号、本次清单 {count} 条评论；每条最多尝试一次" if available else "真实点赞未授权；默认只可离线模拟"}
 
     def _live_plan(self, record, plan):
         from app.execution.live_scope import signed_command, load_scope
         from app.runtime import browser, registry
         if not self.live_status()["available"]:
-            raise ValueError("真实点赞未授权；需先完成指定账号、评论及一次尝试的本地验收授权")
-        if len(plan["accounts"]) != 1 or len(plan["targets"]) != 1:
-            raise ValueError("受限真机验收每次仅允许一个账号和一条评论")
-        account, target = plan["accounts"][0], plan["targets"][0]
-        key = target.get("sampleKey")
-        with self.connect() as con:
-            row = con.execute("SELECT snapshot FROM comment_like_samples WHERE id=?", (key or "",)).fetchone()
-        cached = json.loads(row[0]) if row else {}
-        if not key and record.get("configSnapshot", {}).get("commentLikeSource", "local") == "local":
-            # A confirmed local post still needs a fresh, exact platform identity.
-            # Resolve only from the read-only reader cache, never from row numbers.
-            with self.connect() as con:
-                samples = [(sample_key, json.loads(raw)) for sample_key, raw in
-                           con.execute("SELECT id,snapshot FROM comment_like_samples")]
-            matches = [(sample_key, sample) for sample_key, sample in samples
-                       if all(sample.get(field) == target[field] for field in ("videoUrl", "authorName", "content"))
-                       and re.fullmatch(r"[0-9]{6,}", str(sample.get("platform_ref") or ""))]
-            identities = {str(sample["platform_ref"]) for _, sample in matches}
-            if len(identities) > 1:
-                raise ValueError("同作者同正文存在多条平台评论，请重新读取并明确选择其中一条")
-            if matches:
-                key, cached = matches[0]
-                target["sampleKey"] = key
-        ref = str(cached.get("platform_ref") or "")
-        if not re.fullmatch(r"[0-9]{6,}", ref):
-            raise ValueError("请先读取视频评论并选择一条可核对的评论（主评或楼中楼回复），再做真机测试")
+            raise ValueError("真实点赞未授权；需先完成指定账号和完整评论清单的本地确认")
+        if len(plan["accounts"]) != 1 or not 1 <= len(plan["targets"]) <= 100:
+            raise ValueError("真机批量每次仅允许一个账号和1–100条评论")
+        account = plan["accounts"][0]
         scope = load_scope("like-comment")
         name = self.accounts()[account].get("nickname") or self.accounts()[account].get("name")
         if not name or scope.get("nickname") != name:
             raise ValueError("授权账号昵称与当前账号记录不一致")
-        signed_command("like-comment", account_id=account, task_id=str(record["id"]),
-                       video_url=target["videoUrl"], comment_id=ref, text=target["content"],
-                       comment_author=target["authorName"])
+        authorized = {(t.get("videoUrl"), str(t.get("commentId") or ""), t.get("authorName"), t.get("content"))
+                      for t in scope.get("commentTargets", [])}
+        if len(authorized) != len(plan["targets"]):
+            raise ValueError("授权评论清单与任务选择不一致，请重新确认任务")
+        for target in plan["targets"]:
+            key = target.get("sampleKey")
+            with self.connect() as con:
+                row = con.execute("SELECT snapshot FROM comment_like_samples WHERE id=?", (key or "",)).fetchone()
+                if row:
+                    cached = json.loads(row[0])
+                elif record.get("configSnapshot", {}).get("commentLikeSource", "local") == "local":
+                    samples = [(sample_key, json.loads(raw)) for sample_key, raw in
+                               con.execute("SELECT id,snapshot FROM comment_like_samples")]
+                    matches = [(sample_key, sample) for sample_key, sample in samples
+                               if all(sample.get(field) == target[field] for field in ("videoUrl", "authorName", "content"))
+                               and re.fullmatch(r"[0-9]{6,}", str(sample.get("platform_ref") or ""))]
+                    identities = {str(sample["platform_ref"]) for _, sample in matches}
+                    if len(identities) > 1:
+                        raise ValueError("同作者同正文存在多条平台评论，请重新读取并明确选择")
+                    if matches:
+                        key, cached = matches[0]
+                        target["sampleKey"] = key
+                    else:
+                        cached = {}
+                else:
+                    cached = {}
+            if not cached:
+                raise ValueError("请先读取视频评论并选择一条可核对的评论，再做真机测试")
+            if cached.get("kind") != "main" or any(cached.get(k) != target[k] for k in ("videoUrl", "authorName", "content")):
+                raise ValueError("评论读取缓存已变化或不再是主评，请重新读取后确认")
+            ref = str(cached.get("platform_ref") or "")
+            if not re.fullmatch(r"[0-9]{6,}", ref):
+                raise ValueError("请先读取每条视频评论，确保所选主评均有平台定位信息")
+            if (target["videoUrl"], ref, target["authorName"], target["content"]) not in authorized:
+                raise ValueError("某条评论不在本次确认授权清单中，请重新确认任务")
+            signed_command("like-comment", account_id=account, task_id=str(record["id"]),
+                           video_url=target["videoUrl"], comment_id=ref, text=target["content"],
+                           comment_author=target["authorName"])
+            target["liveRef"] = ref
         if not browser.shell_available():
             raise ValueError("请先打开桌面客户端并登录指定账号")
         if account in registry.active_accounts() or any(v[2] == account for v in self._readers.values()):
             raise ValueError("该账号有任务或评论读取正在运行，请先停止")
-        target["liveRef"] = ref  # Internal only; stripped from public results.
-        plan["limit"] = 1
+        plan["limit"] = 0
         return plan
 
     def _live_attempt(self, item, account, target, stop):
@@ -363,8 +391,8 @@ class CommentLikeService:
                          video_url=target["videoUrl"], comment_id=target["liveRef"],
                          comment_author=target["authorName"], text=target["content"],
                          stopped=stop.is_set, run_id=item["id"])
-        if result.get("ok") is True and result.get("status") == "sent_ok" and result.get("code") == "comment_like_receipt_state_and_reload_verified":
-            return "success", "平台点赞回执、目标评论状态与刷新后留存均已核对"
+        if result.get("ok") is True and result.get("status") == "sent_ok" and result.get("code") == "comment_like_receipt_and_state_verified":
+            return "success", "平台点赞回执与当前页面目标评论状态均已核对"
         code = str(result.get("code") or "comment_like_not_confirmed")
         if code in {"live_writes_disabled", "desktop_required"}:
             return "failed", "验收授权已关闭或桌面会话不可用，本次未执行"
@@ -372,13 +400,14 @@ class CommentLikeService:
             return "already_liked", "目标评论已赞或已确认执行，跳过且不取消"
         if code == "comment_not_found":
             return "not_found", "当前视频页未找到与所选作者、正文和定位信息一致的评论"
+        if code == "target_not_found_in_recommend_feed":
+            return "failed", "推荐沉浸流向下滑动20屏仍未刷到已选视频，未点赞且不会跳转详情页"
         if result.get("status") in {"skipped", "blocked", "sent_fail"}:
-            return "failed", {"live_writes_disabled": "验收授权已关闭或目标不匹配", "acceptance_attempt_consumed": "本次一次尝试已使用，请勿重复提交",
+            return "failed", {"live_writes_disabled": "验收授权已关闭或目标不匹配", "acceptance_attempt_consumed": "该评论的授权尝试已使用，请勿重复提交",
                               "like_state_unknown": "当前页面未提供可核对的点赞状态，未点击",
                               "comment_like_declined": "平台明确拒绝本次评论点赞",
                               "live_preview_not_ready": "实况画面未准备好，本次没有点击点赞"}.get(code, "未执行或未确认点赞：" + code)
-        return "uncertain", ("平台返回成功但刷新后未保留点赞，已停止且禁止自动重试" if code == "comment_like_not_retained_after_refresh"
-                             else "点赞结果不确定，已停止该账号且禁止自动重试")
+        return "uncertain", "点赞结果不确定，已停止该账号且禁止自动重试"
 
     def active(self):
         with self._lock:
@@ -418,7 +447,7 @@ class CommentLikeService:
             record = records.get(item["taskId"], {})
             results = self.results({"taskId": item["taskId"], "runId": item["id"], "limit": 100})["items"]
             target = item.get("target") or (results[0].get("sample") if results else {}) or {}
-            logs = task_logs.list_for(self.db_path, item["id"], limit=80)
+            logs = task_logs.list_for(self.db_path, item["id"])
             reason = results[0].get("reason") if results else item.get("phase")
             for account in item["accounts"]:
                 with self._lock:
@@ -541,11 +570,30 @@ class CommentLikeService:
                     self._persist(item)
                     self._log(item, f"{result['accountName']}：{reason_text}")
                     self._event(item, "stats")
+                    if mode == "live" and status not in {"success", "already_liked"}:
+                        for pending in plan["targets"][index + 1:]:
+                            skipped = {"runId": item["id"], "taskId": item["taskId"], "mode": mode,
+                                       "accountId": account,
+                                       "accountName": names[account].get("nickname") or names[account].get("name") or account,
+                                       "ownerName": pending["authorName"],
+                                       "sample": {k: v for k, v in pending.items() if k not in {"targetKey", "liveRef"}},
+                                       "status": "skipped", "reason": "前一条未能确认成功，已停止后续点赞；未自动重试", "updatedAt": now()}
+                            with self.connect() as con:
+                                con.execute("INSERT INTO comment_like_results(run_id,task_id,snapshot) VALUES(?,?,?)",
+                                            (item["id"], item["taskId"], json.dumps(skipped, ensure_ascii=False)))
+                            item["stats"]["commentLikeProcessed"] += 1
+                            item["stats"]["commentLikeSkipped"] += 1
+                            self._save(item)
+                            self._persist(item)
+                        if len(plan["targets"]) > index + 1:
+                            self._log(item, f"已将剩余 {len(plan['targets']) - index - 1} 条标记为停止处理")
+                        break
                     if status == "uncertain":
                         break
                     if index+1 < len(plan["targets"]) and status != "skipped" and stop.wait(random.randint(plan["low"], plan["high"])):
                         break
-            item["status"] = "stopped" if stop.is_set() else "failed" if item["stats"]["commentLikeUncertain"] or item["stats"]["commentLikeFailed"] else "completed"
+            item["status"] = "stopped" if stop.is_set() else "failed" if (item["stats"]["commentLikeUncertain"]
+                or item["stats"]["commentLikeFailed"] or (mode == "live" and item["stats"]["commentLikeNotFound"])) else "completed"
         except Exception:
             item["status"] = "failed"
             self._log(item, "执行异常，已停止；请检查本地记录和软件文件")
@@ -601,7 +649,15 @@ class CommentLikeService:
             known = self.accounts()
             if account not in known or known[account].get("platform", "douyin") != "douyin":
                 raise ValueError("请选择有效的读取账号")
-            url = video_url(args.get("videoUrl"))
+            raw_url = str(args.get("videoUrl") or "").strip()
+            if urlparse(raw_url).hostname == "v.douyin.com":
+                from app.runtime.monitor_engine import resolve_video_url
+                resolved_url = resolve_video_url(raw_url)
+                if resolved_url == raw_url:
+                    raise ValueError("抖音分享短链暂时无法解析，请确认链接有效后重试")
+            else:
+                resolved_url = raw_url
+            url = video_url(resolved_url)
             limit = integer(args.get("limit", 40), "当前页读取上限", 1, 60)
             # 楼中楼开关：2026-11-18 壳侧把评论抽取补上了 depth / parentIdx，
             # 这里才有办法把「主评 / 回复」分开标。以前直接拒掉，是因为解析把

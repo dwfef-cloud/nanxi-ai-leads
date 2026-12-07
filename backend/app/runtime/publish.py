@@ -35,6 +35,16 @@ DESC_MAX = 1000
 # 软件不用一直挂着等；在这个时长内由软件等到点再提交（页面口径 2 小时）。
 OFFICIAL_SCHEDULE_MIN_MS = 2 * 3600 * 1000
 MAX_PARALLEL_ACCOUNTS = 2
+PUBLISH_OPTION_KEYS = {
+    "topicsEnabled", "topics", "visibilityEnabled", "visibility",
+    "downloadEnabled", "allowDownload", "declarationEnabled", "declaration",
+    "coverEnabled", "coverMode", "coverLandscapePath", "coverPortraitPath",
+    "collectionEnabled", "collectionName",
+    "mentionsEnabled", "mentions", "activityEnabled", "activityName",
+    "musicEnabled", "musicName", "musicAuthor", "locationEnabled",
+    "locationName", "locationAddress", "hotspotEnabled", "hotspotName",
+    "syncEnabled", "syncTargets",
+}
 
 _RUNS: dict[str, dict] = {}          # task_id → {stop: Event, thread: Thread}
 _LOCK = threading.RLock()
@@ -125,6 +135,24 @@ def _item_schedule(item: Mapping, rec: Mapping) -> int:
             if run_at > 0:
                 return run_at
     return 0
+
+
+def _publish_options(item: Mapping, rec: Mapping) -> dict:
+    """Resolve UI publish settings using the same precedence as WorkPublish."""
+    options: dict[str, Any] = {}
+    defaults = rec.get("publishOptions")
+    if isinstance(defaults, Mapping):
+        options.update(defaults)
+    account_options = rec.get("accountOptions")
+    if isinstance(account_options, Mapping):
+        account = account_options.get(str(item.get("accountId") or ""))
+        if isinstance(account, Mapping):
+            options.update(account)
+    for key in ("publishOptions", "optionOverrides"):
+        override = item.get(key)
+        if isinstance(override, Mapping):
+            options.update(override)
+    return {key: value for key, value in options.items() if key in PUBLISH_OPTION_KEYS}
 
 
 def update_task(db_path, payload: Any) -> dict:
@@ -404,6 +432,8 @@ def _process_item(db_path, task_id: str, item: dict, stop: threading.Event,
         files = _files_of(item)
         label = str(item.get("accountName") or account or item_id)
         _log(db_path, task_id, f"{label}：开始上传 {len(files)} 个文件")
+        publish_options = _publish_options(
+            item, task_store.get_task(db_path, "publish", task_id) or {})
         res = browser.execute(
             {"type": "publish-submit",
              "files": files,
@@ -411,7 +441,8 @@ def _process_item(db_path, task_id: str, item: dict, stop: threading.Event,
              "description": str(item.get("description") or ""),
              "mediaType": str((item.get("media") or {}).get("type") or "video"),
              "officialScheduleAt": official_schedule_at,
-             **_cover_args(item)},
+             "publishOptions": publish_options,
+             **_cover_args(item, publish_options)},
             db_path=db_path, timeout=1800, account_id=account, engine="shell")
         status = str(res.get("status") or "")
         if res.get("ok"):
@@ -459,20 +490,23 @@ def _process_item(db_path, task_id: str, item: dict, stop: threading.Event,
         _release_account(task_id, account)
 
 
-def _cover_args(item: Mapping) -> dict:
+def _cover_args(item: Mapping, options: Mapping | None = None) -> dict:
     """视频自定义封面：coverEnabled + custom 模式时把封面文件交给壳。
 
     文件不存在就不传（壳侧不会设置封面），「自动横竖封面」和图文第 N 张
     平台侧本来就有默认行为，不需要软件干预。
     """
-    if not item.get("coverEnabled") or str(item.get("coverMode") or "") != "custom":
+    options = options or {}
+    enabled = options.get("coverEnabled", item.get("coverEnabled"))
+    mode = options.get("coverMode", item.get("coverMode"))
+    if not enabled or str(mode or "") != "custom":
         return {}
     media = item.get("media") if isinstance(item.get("media"), Mapping) else {}
     if str(media.get("type") or "video") != "video":
         return {}
     out: dict[str, str] = {}
     for key in ("coverLandscapePath", "coverPortraitPath"):
-        path = str(item.get(key) or "").strip()
+        path = str(options.get(key) or item.get(key) or "").strip()
         if path and os.path.exists(path):
             out[key] = path
     if out:

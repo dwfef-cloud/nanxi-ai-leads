@@ -129,7 +129,7 @@ def send_test(config: Any) -> dict:
         if secret:
             url = _sign_dingtalk(url, secret)
 
-    text = ("【阿里山AI获客】这是一条测试推送。\n"
+    text = ("【红豆铺AI获客】这是一条测试推送。\n"
             f"发送时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
             "收到即说明通知配置可用，后续任务提醒会推到这里。")
     request = urllib.request.Request(

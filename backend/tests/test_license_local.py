@@ -69,6 +69,59 @@ def test_initial_state_is_unactivated(client):
     assert auth["aiQuota"] == 0
 
 
+def test_bundled_offline_license_binds_on_first_run(monkeypatch, isolated_state):
+    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_PLAN", "standard")
+    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_DAYS", "30")
+    machine = {"id": "LOCAL-DEVICE-A"}
+    monkeypatch.setattr(license_local, "_offline_machine_id", lambda: machine["id"])
+
+    first = license_local.auth_overlay()
+    state = license_local.load_state()
+    code = state["active_code"]
+    assert first["entitlementVerified"] is True
+    assert first["isFree"] is False
+    assert first["licenseTier"] == "commercial"
+    assert first["planType"] == "standard"
+    assert first["deviceId"] == machine["id"]
+    assert first["expireTime"]
+    record = next(r for r in state["codes"] if r["code"] == code)
+    assert record["license_type"] == "bundled-offline"
+    assert record["device_id"] == machine["id"]
+    assert datetime.fromisoformat(record["expires_at"]) - datetime.fromisoformat(record["activated_at"]) == timedelta(days=30)
+    assert len(state["codes"]) == 1
+
+    # 重启后仍是同一授权，不重复发放或重置 30 天期限。
+    assert license_local.auth_overlay()["savedCode"] == code
+    assert len(license_local.load_state()["codes"]) == 1
+
+    # 把授权状态文件复制到另一台机器后，设备校验会拒绝授权。
+    machine["id"] = "LOCAL-DEVICE-B"
+    assert license_local.auth_overlay()["entitlementVerified"] is False
+
+
+def test_bundled_offline_license_does_not_replace_commercial_code(monkeypatch, isolated_state):
+    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_PLAN", "standard")
+    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_DAYS", "30")
+    state = license_local.load_state()
+    state["active_code"] = "ALS-EXISTING-CODE"
+    state["codes"].append({"code": state["active_code"], "status": "used"})
+    license_local.save_state(state)
+
+    assert license_local._ensure_bundled_offline_license() is None
+    assert license_local.load_state()["active_code"] == "ALS-EXISTING-CODE"
+
+
+def test_bundled_offline_license_expires(monkeypatch, isolated_state):
+    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_PLAN", "standard")
+    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_DAYS", "30")
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(license_local, "_now", lambda: now)
+
+    assert license_local.auth_overlay()["entitlementVerified"] is True
+    monkeypatch.setattr(license_local, "_now", lambda: now + timedelta(days=31))
+    assert license_local.auth_overlay()["entitlementVerified"] is False
+
+
 def test_full_activate_flow_via_ipc(client):
     issued = license_local.issue_demo_code()
     code = issued["code"]

@@ -91,7 +91,7 @@ def _task_key(run: RunCtx) -> str:
 
 def _emit(kind: str, task_id: str, account_id: str, **payload: Any) -> None:
     event_bus.publish("automation-data", {
-        "type": kind, "taskId": task_id, "payload": payload})
+        "type": kind, "taskId": task_id, "ts": int(time.time() * 1000), "payload": payload})
 
 
 def _emit_task(run: RunCtx, kind: str, **payload: Any) -> None:
@@ -99,6 +99,7 @@ def _emit_task(run: RunCtx, kind: str, **payload: Any) -> None:
     event_bus.publish("entity-leadgen-task-event", {
         "type": kind,
         "taskId": _task_key(run),
+        "runTaskId": run.task_id,
         "accountId": run.account_id,
         "ts": int(time.time() * 1000),
         **payload,
@@ -111,7 +112,7 @@ def _log(run: RunCtx, message: str, level: str = "normal") -> None:
     stamp = int(time.time() * 1000)
     if run.db_path is not None:
         task_logs.append(run.db_path, run.task_id, run.leadgen_id,
-                         run.account_id, message, level, stamp)
+                         run.account_id, message, level, stamp, run_id=run.run_id)
     _emit("trace-log", run.task_id, run.account_id,
           accountId=run.account_id, message=message, level=level)
     _emit_task(run, "log", message=message, level=level, ts=stamp)
@@ -350,6 +351,7 @@ def start(db_path: Path, payload: dict) -> dict:
             run.run_id = rt_store.run_begin(db_path, "leadgen", task_id, run.task_name, account_id,
                                             trigger="manual", engine="shell")
             _RUNS[task_id] = run
+            _emit_task(run, "started", status="running", startedAt=int(run.started_at * 1000))
             threading.Thread(target=run_live, args=(run,), daemon=True, name="live-leadgen-acceptance").start()
         except Exception:
             _RUNS.pop(task_id, None)
@@ -416,6 +418,8 @@ def active_records() -> list[dict]:
             out.append({
                 "kind": "leadgen",
                 "taskId": v.task_id,
+                "runId": v.run_id,
+                "leadgenTaskId": v.leadgen_id,
                 "accountId": v.account_id,
                 "name": str(v.payload.get("nickname") or v.payload.get("name") or ""),
                 "trigger": v.trigger,

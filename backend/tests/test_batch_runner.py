@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -163,6 +164,37 @@ def test_launch_blocked_when_shell_offline(env, monkeypatch):
         assert con.execute("SELECT COUNT(*) FROM batch_follow_runs").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize(
+    ("account_id", "insert_account", "expected"),
+    [
+        ("missing-account", False, "执行账号未同步到本地账号池"),
+        ("empty-identity", True, "账号名称和登录昵称都为空"),
+    ],
+)
+def test_start_reports_account_sync_and_nickname_errors(env, account_id, insert_account, expected):
+    if insert_account:
+        with sqlite3.connect(env["db"]) as con:
+            con.execute("INSERT INTO accounts(id,name,nickname) VALUES(?,?,?)",
+                        (account_id, "", ""))
+    out = batch_runner.start(env["db"], {
+        "leads": _leads(1), "config": _cfg(batchAccountIds=[account_id]),
+    })
+    assert out["ok"] is False and expected in out["reason"]
+
+
+def test_start_uses_account_name_when_platform_nickname_is_empty(env, monkeypatch):
+    with sqlite3.connect(env["db"]) as con:
+        con.execute("UPDATE accounts SET nickname='' WHERE id='acc-1'")
+    _patch_shell(monkeypatch, [])
+
+    out = batch_runner.start(env["db"], {
+        "leads": _leads(1), "config": _cfg(type="follow"),
+    })
+
+    assert out["ok"] is True
+    assert _wait(env["db"], out["runId"])[0] == "completed"
+
+
 def test_failed_action_recorded_not_faked(env, monkeypatch):
     _patch_shell(monkeypatch, [], posts={"ok": False, "status": "skipped",
                                          "code": "follow_control_not_verified"})
@@ -192,6 +224,50 @@ def test_stop_stops_remaining_leads(env, monkeypatch):
     row = _wait(env["db"], out["runId"], timeout=10)
     assert row[0] == "stopped"
     assert len(calls) < 5
+
+
+def test_stop_all_reconciles_persisted_runs_without_run_ids(env):
+    live_id, stale_id = "bfr_live", "bfr_stale"
+    live_event = threading.Event()
+    batch_runner._STOP[live_id] = live_event
+    with sqlite3.connect(env["db"]) as con:
+        con.executemany(
+            "INSERT INTO batch_follow_runs(id,task_name,kind,status,started_ms,total) "
+            "VALUES(?,?,'manual','running',?,1)",
+            [(live_id, "live", int(time.time() * 1000)),
+             (stale_id, "stale", int(time.time() * 1000) - 60_000)],
+        )
+
+    result = batch_follow.stop_batch(env["db"], {})
+
+    assert result["ok"] is True and result["stopped"] == 2
+    assert live_id in result["requested"]
+    assert stale_id in result["reconciled"]
+    assert live_event.is_set()
+    with sqlite3.connect(env["db"]) as con:
+        rows = dict(con.execute(
+            "SELECT id,status FROM batch_follow_runs WHERE id IN (?,?)", (live_id, stale_id)))
+        ended = con.execute("SELECT ended_ms FROM batch_follow_runs WHERE id=?", (stale_id,)).fetchone()[0]
+    assert rows == {live_id: "running", stale_id: "stopped"}
+    assert ended
+
+
+def test_runtime_state_reaps_abandoned_run_after_restart(env):
+    run_id = "bfr_previous_process"
+    with sqlite3.connect(env["db"]) as con:
+        con.execute(
+            "INSERT INTO batch_follow_runs(id,task_name,kind,status,started_ms,total,current) "
+            "VALUES(?,'old run','manual','running',?,10,4)",
+            (run_id, int(time.time() * 1000) - 60_000),
+        )
+
+    state = batch_follow.runtime_state(env["db"])
+
+    assert state["active"] is False
+    with sqlite3.connect(env["db"]) as con:
+        status, ended = con.execute(
+            "SELECT status,ended_ms FROM batch_follow_runs WHERE id=?", (run_id,)).fetchone()
+    assert status == "stopped" and ended
 
 
 _STOP_RUN_ID = [""]

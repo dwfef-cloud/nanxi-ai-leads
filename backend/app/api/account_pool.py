@@ -254,7 +254,7 @@ def sync_pool(db_path: Path | str, items: Any) -> dict:
     con = _connect(db_path)
     try:
         existing = {str(r["id"]): dict(r) for r in con.execute(
-            "SELECT id, platform FROM accounts").fetchall()}
+            "SELECT id, platform, nickname FROM accounts").fetchall()}
         platforms = set()
         added = updated = 0
         for it in items:
@@ -268,6 +268,8 @@ def sync_pool(db_path: Path | str, items: Any) -> dict:
             status = _STATUS_TO_DB.get(str(it.get("status") or ""), "idle")
             name = str(it.get("name") or pid)
             nickname = str(it.get("nickname") or "")
+            if not nickname and pid in existing:
+                nickname = str(existing[pid].get("nickname") or "")
             notes = str(it.get("remark") or it.get("notes") or "")
             if pid in existing:
                 con.execute(

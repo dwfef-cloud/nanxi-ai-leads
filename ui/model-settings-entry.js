@@ -64,8 +64,10 @@
     button.id = "task-model-settings-entry";
     button.style.cssText = "position:fixed;right:18px;bottom:16px;z-index:2147482000;padding:8px 14px;background:#17253b;border:1px solid #496494;border-radius:999px;color:#d5e1fc;font:12.5px system-ui;cursor:pointer";
     button.onclick = open;
+    button.style.display = "none";
+    button.hidden = true;
     const syncVisibility = () => {
-      button.style.display = document.querySelector(".sidebar-body") ? "none" : "";
+      button.style.display = "none";
     };
     new MutationObserver(syncVisibility).observe(document.body, { childList: true, subtree: true });
     syncVisibility();

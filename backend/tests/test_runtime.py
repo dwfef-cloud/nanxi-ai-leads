@@ -13,6 +13,7 @@ import pytest
 
 from app import leadgen_pools
 from app.api import task_store
+from app.db.init import init_db
 from app.runtime import browser, registry, store
 
 _LEADS_DDL = """
@@ -73,6 +74,20 @@ def _entity_task(db, task_id="ent_1", **cfg) -> str:
     return task_id
 
 
+def test_database_init_creates_account_event_ledger(tmp_path):
+    path = init_db(tmp_path / "fresh.db")
+
+    store.insert_account_event(path, account_id="acct-1", action="watch",
+                               detail="浏览 1 屏")
+
+    con = sqlite3.connect(str(path))
+    row = con.execute(
+        "SELECT account_id, action, detail, success FROM account_events"
+    ).fetchone()
+    con.close()
+    assert row == ("acct-1", "watch", "浏览 1 屏", 1)
+
+
 def test_comment_interaction_account_lease_blocks_runtime_start(db, shell_online):
     task = _entity_task(db)
     assert registry.claim_account("acct-real", "comment-like-run")
@@ -95,6 +110,19 @@ def _monitor_task(db, task_id="mon_1", **cfg) -> str:
                            "intervalSec": 60, **cfg},
     })
     return task_id
+
+
+def _stop_monitor_after_cycle(monkeypatch):
+    """Monitor is continuous by default; finish these one-cycle tests by stopping it."""
+    from app.runtime import runners
+
+    persist = runners._persist_progress
+
+    def persist_then_stop(ctx):
+        persist(ctx)
+        ctx.stop.set()
+
+    monkeypatch.setattr(runners, "_persist_progress", persist_then_stop)
 
 
 def _warmup_task(db, task_id="warm_1", **cfg) -> str:
@@ -185,6 +213,8 @@ def test_entity_run_writes_real_leads(db, shell_online, monkeypatch):
         "SELECT * FROM leads WHERE source_task_id='ent_1' ORDER BY id")]
     con.close()
     assert rows, "线索采集必须真的往 leads 里写数据"
+    author_rows = [row for row in rows if row["source"] == "entity_author"]
+    assert author_rows and author_rows[0]["video"] == "用智能体做客服，省了两个人"
     # 评论走的是与评论获客同一条入库管道（source=keyword_comment），
     # 关键证据是：带任务归属、真的写进了库。
     assert all(r["source_task_id"] == "ent_1" for r in rows)
@@ -239,11 +269,12 @@ def test_monitor_dedupes_same_comments_across_runs(db, shell_online, monkeypatch
     monkeypatch.setattr(browser, "execute", lambda cmd, **kw: {
         "ok": True, "comments": list(comments), "note": ""})
     _monitor_task(db)
+    _stop_monitor_after_cycle(monkeypatch)
 
     registry.start(db, "monitor", "mon_1")
     assert registry.wait_idle(db, timeout=15)
     first = store.recent_runs(db)[0]
-    assert first["status"] == "completed"
+    assert first["status"] == "stopped"
     assert first["stats"]["matched"] == 1, "只有含关键词的那条算命中"
 
     # 第二轮：同一批评论必须全部被去重，不能再算新命中
@@ -277,6 +308,7 @@ def test_monitor_passes_configured_author_and_comment_limits(db, shell_online, m
                   maxAuthorWorksPerCheck=7, maxCommentsPerVideo=180,
                   filterPinnedAuthorWorks=True, commentWindowMinutes=60,
                   expandSubComments=True)
+    _stop_monitor_after_cycle(monkeypatch)
 
     assert registry.start(db, "monitor", "mon_1")["success"] is True
     assert registry.wait_idle(db, timeout=15)
@@ -301,6 +333,7 @@ def test_monitor_applies_comment_exclusion_and_location_filters(db, shell_online
     _monitor_task(db, excludeCommenters=["屏蔽用户"],
                   excludeCommentKeywords=["已经合作"],
                   locationFilterMode="include", locationFilterRegions=["上海"])
+    _stop_monitor_after_cycle(monkeypatch)
 
     assert registry.start(db, "monitor", "mon_1")["success"] is True
     assert registry.wait_idle(db, timeout=15)
@@ -332,6 +365,7 @@ def test_monitor_uses_configured_ai_judge_and_keeps_only_matches(db, shell_onlin
     monkeypatch.setattr(live_leadgen, "classify_intent", judge)
     _monitor_task(db, useAiJudge=True, aiRole="智能体顾问",
                   aiPriorityKeywords="收费,报价")
+    _stop_monitor_after_cycle(monkeypatch)
 
     assert registry.start(db, "monitor", "mon_1")["success"] is True
     assert registry.wait_idle(db, timeout=15)
@@ -355,6 +389,7 @@ def test_monitor_ai_judge_failure_does_not_promote_comment(db, shell_online, mon
     monkeypatch.setattr(live_leadgen, "classify_intent",
                         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("model offline")))
     _monitor_task(db, useAiJudge=True)
+    _stop_monitor_after_cycle(monkeypatch)
 
     assert registry.start(db, "monitor", "mon_1")["success"] is True
     assert registry.wait_idle(db, timeout=15)
@@ -427,6 +462,38 @@ def test_stop_marks_run_stopped(db, shell_online, monkeypatch):
     assert runs[0]["status"] == "stopped"
 
 
+def test_monitor_ignores_legacy_hidden_max_cycles_and_keeps_polling(
+        db, shell_online, monkeypatch):
+    """旧快照里的 maxCycles 不应覆盖前端未提供的持续监控行为。"""
+    from app.runtime import runners
+
+    calls = []
+
+    def read_group_members(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 2:
+            kwargs["stop_check"].__self__.set()
+        return {"ok": True, "groups": [
+            {"name": "测试群", "found": True, "members": []},
+        ]}
+
+    monkeypatch.setattr(browser, "execute", read_group_members)
+    real_sleep = time.sleep
+    monkeypatch.setattr(runners.time, "sleep", lambda _seconds: real_sleep(0.001))
+    _monitor_task(db, "mon_hidden_cycles", videoUrls=[], keywords=[],
+                  monitorTargetTypes=["group_members"],
+                  groupSelections=[{"accountId": "acct-real", "name": "测试群"}],
+                  maxCycles=1, intervalSecondsMin=20, intervalSecondsMax=20)
+
+    assert registry.start(db, "monitor", "mon_hidden_cycles")["success"] is True
+    assert registry.wait_idle(db, timeout=5)
+
+    runs = store.recent_runs(db)
+    assert runs[0]["status"] == "stopped"
+    assert runs[0]["stats"]["cycles"] == 2
+    assert len(calls) == 2
+
+
 def test_dashboard_stop_by_view_key_stops_only_selected_account(db, shell_online, monkeypatch):
     import threading
     from app.api import ipc_bridge
@@ -497,8 +564,8 @@ def test_shell_command_without_account_keeps_default(monkeypatch):
 
 
 # ---------------------------------------------------------------- 页面设置生效
-def test_warmup_uses_page_settings(db, shell_online, monkeypatch):
-    """页面设的时长/停留/点赞概率必须真的下发到壳。
+def test_warmup_dispatches_title_keywords_persona_and_exact_percent(db, shell_online, monkeypatch):
+    """标题、人设和 1% 点赞概率必须按页面配置下发。
 
     历史 bug：页面设 60-120 分钟、点赞 10%，runner 只认 cycles/dwellMs/likeMax，
     实际跑 1 轮 6 屏、0 点赞 —— 设置形同虚设。
@@ -515,13 +582,16 @@ def test_warmup_uses_page_settings(db, shell_online, monkeypatch):
     monkeypatch.setattr(browser, "execute", fake_execute)
     _warmup_task(db, cycles=2, scrolls=3,
                  nurtureDurationMin=60, nurtureDurationMax=120,
-                 stayMin=8, stayMax=9, nurtureLikePercent=35)
+                 stayMin=8, stayMax=9, nurtureLikePercent=1,
+                 nurtureTitleKeywords=["智能体", "coze"], nurturePersona={"name": "业务助手", "goal": "智能体开发"})
     registry.start(db, "warmup", "warm_1")
     assert registry.wait_idle(db, timeout=15)
 
     assert seen["type"] == "warmup-watch"
     assert 8000 <= seen["dwellMs"] <= 9000, "停留要按页面的 8-9 秒随机，而不是写死 dwellMs"
-    assert seen["likeProbability"] == 35.0, "点赞概率要按页面设置下发"
+    assert seen["likeProbability"] == 1.0, "1% 不能换算成 100%"
+    assert seen["titleKeywords"] == ["智能体", "coze"]
+    assert seen["persona"] == {"aiRole": "业务助手", "aiGoal": "智能体开发", "aiPrompt": ""}
     assert seen["scrolls"] == 3
     assert seen["deadlineMs"] > 0
     # 时长预算来自页面区间（60-120 分钟）
@@ -633,14 +703,25 @@ def test_warmup_pushes_progress_events(db, shell_online, monkeypatch):
     from app.runtime import runners
 
     published: list[tuple[str, dict]] = []
+    delivered: list[dict] = []
     monkeypatch.setattr(event_bus, "publish",
                         lambda ch, payload: published.append((ch, payload)))
-    monkeypatch.setattr(browser, "execute", lambda cmd, **kw: {
-        "ok": True, "liked": 0,
-        "actions": [{"round": 1, "dwellMs": 500, "like": ""},
-                    {"round": 2, "dwellMs": 500, "like": ""}]})
 
-    _warmup_task(db, cycles=1, scrolls=2, dwellMs=500, likeMax=0)
+    def execute(cmd, **kwargs):
+        delivered.append(cmd)
+        return {
+            "ok": True, "liked": 0,
+            "actions": [
+                {"round": 1, "dwellMs": 500, "videoId": "7400000000000000001",
+                 "collection": "collected", "linkCopy": "copied"},
+                {"round": 2, "dwellMs": 500, "videoId": "7400000000000000002",
+                 "collection": "already", "linkCopy": "unconfirmed"},
+            ],
+        }
+
+    monkeypatch.setattr(browser, "execute", execute)
+    _warmup_task(db, cycles=1, scrolls=2, dwellMs=500, likeMax=0,
+                 nurtureCollectPercent=1, nurtureSharePercent=20)
     registry.start(db, "warmup", "warm_1")
     assert registry.wait_idle(db, timeout=15)
 
@@ -652,8 +733,15 @@ def test_warmup_pushes_progress_events(db, shell_online, monkeypatch):
     assert body["accountId"] == "acct-real"
     assert body["taskId"] == "warm_1"
     assert "养号中" in body["action"]
-    assert any(p.get("type") == "nurture-actions" for ch, p in published
-               if ch == "automation-data"), "互动统计也要推，否则卡片上点赞数一直是 0"
+    assert delivered[0]["collectProbability"] == 1
+    assert delivered[0]["shareProbability"] == 20
+    progress_actions = next(p["payload"]["actions"] for ch, p in published
+                            if ch == "automation-data" and p.get("type") == "nurture-actions")
+    finished_actions = next(p["progress"]["nurture"]["actions"] for ch, p in published
+                            if ch == "nurture-task-finished")
+    for actions in (progress_actions, finished_actions):
+        assert actions["collections"] == 1
+        assert actions["linksCopied"] == 1
 
 
 def test_stale_running_runs_are_reaped(db):

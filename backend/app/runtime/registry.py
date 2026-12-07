@@ -113,7 +113,7 @@ def start(db_path, kind: str, task_id: str, trigger: str = "manual") -> dict:
     engine = browser.status(db_path)["engine"]
     if engine == "none":
         return {"success": False, "noEngine": True,
-                "error": "没有可用的执行引擎：请确认「阿里山AI获客」桌面应用已打开并登录抖音"}
+                "error": "没有可用的执行引擎：请确认「红豆铺AI获客」桌面应用已打开并登录抖音"}
 
     account_id = runners.resolve_account(db_path, rec, cfg)
     if not account_id:

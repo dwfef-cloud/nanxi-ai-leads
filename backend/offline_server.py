@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.offline_runs import router
 
-app = FastAPI(title="阿里山AI获客 · 离线测试")
+app = FastAPI(title="红豆铺AI获客 · 离线测试")
 app.include_router(router)
 app.mount("/ui", StaticFiles(directory=Path(__file__).resolve().parent.parent / "ui"), name="offline-ui")
 

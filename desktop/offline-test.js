@@ -38,7 +38,7 @@ app.whenReady().then(async () => {
     for (let n = 0; n < 40 && !await available(); n++) await new Promise(resolve => setTimeout(resolve, 250));
   }
   window = new BrowserWindow({ width: 1180, height: 850, minWidth: 650, minHeight: 600,
-    title: "离线测试 · 阿里山AI获客", backgroundColor: "#0b101b",
+    title: "离线测试 · 红豆铺AI获客", backgroundColor: "#0b101b",
     webPreferences: { partition: "offline-testing", nodeIntegration: false, contextIsolation: true, sandbox: true },
   });
   window.setMenu(null);

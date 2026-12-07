@@ -70,25 +70,80 @@
     return { success: false, msg: "数据服务暂不可用：" + message };
   }
 
-  function leadgenPreflightText(report) {
-    var lines = ["评论获客启动前检查"];
-    (report && report.summary || []).forEach(function (item) {
-      lines.push("• " + String(item));
-    });
-    if (report && report.warnings && report.warnings.length) {
-      lines.push("", "需要留意：");
-      report.warnings.forEach(function (item) { lines.push("• " + String(item)); });
+  /* Keep the shipped UI bundle's channel contracts stable while backend read models
+     evolve. The opaque server key remains a row-grouping detail; the public video ID
+     shown in this table is parsed from the already-stored public URL. */
+  function normalizeReadData(channel, data) {
+    if (!data || typeof data !== "object") return data;
+    function publishedFields(item) {
+      var raw = item && (item.publishTimeMs || item.createTime || item.publishedAt);
+      var timestamp = Number(item && item.publishTimeMs) || 0;
+      if (!timestamp && raw !== undefined && raw !== null && raw !== "") {
+        var numeric = Number(raw);
+        timestamp = Number.isFinite(numeric) && numeric > 0
+          ? (numeric < 100000000000 ? numeric * 1000 : numeric)
+          : Date.parse(String(raw)) || 0;
+      }
+      return Object.assign({}, item, {
+        publishTimeMs: timestamp,
+        publishTimeText: String((item && (item.publishTimeText || item.publishedText)) ||
+          (!timestamp && raw ? raw : "")),
+      });
     }
-    if (report && report.errors && report.errors.length) {
-      lines.push("", "无法启动：");
-      report.errors.forEach(function (item) { lines.push("• " + String(item)); });
+    if (channel === "get-processed-videos") {
+      var videos = Array.isArray(data) ? data : Array.isArray(data.items) ? data.items : [];
+      return videos.map(function (item) {
+        var timestamp = Number(item && item.timestamp) ||
+          Date.parse((item && (item.collectedAt || item.capturedAt)) || "") || 0;
+        return Object.assign(publishedFields(item), { timestamp: timestamp });
+      });
     }
-    return lines.join("\n");
+    if (channel === "get-processed-videos-page" && Array.isArray(data.items)) {
+      return Object.assign({}, data, { items: data.items.map(function (item) {
+        var timestamp = Number(item && item.timestamp) ||
+          Date.parse((item && (item.collectedAt || item.capturedAt)) || "") || 0;
+        return Object.assign(publishedFields(item), { timestamp: timestamp });
+      }) });
+    }
+    if (channel === "get-collected-videos-page" && Array.isArray(data.items)) {
+      return Object.assign({}, data, { items: data.items.map(function (item) {
+        var capturedAt = item.capturedAt || item.collectedAt || "";
+        var timestamp = Number(item.timestamp) || Date.parse(capturedAt) || 0;
+        return Object.assign({}, item, {
+          nickname: item.nickname || item.authorNickname || item.author || "",
+          capturedAt: capturedAt,
+          timestamp: timestamp,
+        });
+      }) });
+    }
+    if (channel === "get-video-main-comments" && Array.isArray(data.items)) {
+      return Object.assign({}, data, { items: data.items.map(function (item) {
+        var videoUrl = String(item.videoUrl || item.url || "");
+        var videoId = (videoUrl.match(/\/video\/(\d{6,})(?:[/?#]|$)/) || [])[1] || "";
+        return Object.assign({}, item, {
+          title: item.title || item.videoTitle || "",
+          timestamp: Number(item.timestamp) || Date.parse(item.time || "") || 0,
+          videoId: videoId,
+        });
+      }) });
+    }
+    return data;
   }
 
   async function invoke(channel) {
     var args = Array.prototype.slice.call(arguments, 1);
     state.calls += 1;
+    if (channel === "show-self-warmup-window" || channel === "hide-self-warmup-window") {
+      var taskWindow = window.__SELF_WARMUP_TASK_WINDOW__;
+      if (!taskWindow) return { success: false, msg: "页面导航尚未就绪，请稍后重试" };
+      try {
+        return channel === "show-self-warmup-window"
+          ? await taskWindow.show(args[0] || {})
+          : await taskWindow.hide(args[0] || {});
+      } catch (err) {
+        return { success: false, msg: String((err && err.message) || err || "页面跳转失败") };
+      }
+    }
     if (DESKTOP && channel === 'start-task' && args[0] && args[0].taskMode !== 'nurture') {
       if (!DESKTOP.leadgenReal) return {success:false,error:'桌面仍在运行旧版，请从托盘正常退出后重新启动，以加载真实评论、回复和私信执行器'};
       if (!(DESKTOP.leadgenPlanVersion >= 4)) return {success:false,error:'当前客户端尚未加载新版任务配置执行器，请正常退出桌面端后重新打开；本次未执行'};
@@ -98,11 +153,8 @@
           window.dispatchEvent(new window.CustomEvent('leadgen-config-report', {detail:report}));
         if (!report || report.success !== true) {
           var validationErrors = report && report.errors || [report && report.msg || '配置检查失败，请重试'];
-          if (typeof window.alert === 'function') window.alert(leadgenPreflightText(report));
           return {success:false, error:validationErrors.join('；')};
         }
-        if (typeof window.confirm === 'function' && !window.confirm(leadgenPreflightText(report)))
-          return {success:false, error:'用户取消启动'};
       }
       try { return await DESKTOP.viewInvoke('start-leadgen-real', JSON.stringify(args)); }
       catch (err) { return safeFallback(channel, '真机任务启动失败：' + String(err.message || err)); }
@@ -126,7 +178,31 @@
       if (!packet || packet.success !== true) {
         return safeFallback(channel, (packet && packet.error) || "后端返回失败");
       }
-      var data = packet.data;
+      var data = normalizeReadData(channel, packet.data);
+      if (DESKTOP && channel === "check-account-pool-status" &&
+          data && data.success !== false && Array.isArray(data.results)) {
+        var onlineIds = data.results
+          .filter(function (item) { return item.status === "online" && item.accountId; })
+          .map(function (item) { return String(item.accountId); });
+        if (onlineIds.length) {
+          try {
+            var profileSync = await DESKTOP.viewInvoke(
+              "sync-account-profiles", JSON.stringify({ accountIds: onlineIds }));
+            var nicknameById = new Map(
+              (profileSync && profileSync.accounts || []).map(function (account) {
+                return [String(account.id), String(account.nickname || "")];
+              })
+            );
+            data.results = data.results.map(function (item) {
+              var nickname = nicknameById.get(String(item.accountId));
+              return nickname ? Object.assign({}, item, { nickname: nickname }) : item;
+            });
+          } catch (error) {
+            console.warn("[live-bridge] 账号状态刷新后的昵称同步失败：",
+              String((error && error.message) || error).slice(0, 120));
+          }
+        }
+      }
       var eventName = VIEW_EVENTS[channel];
       if (eventName && data && data.success !== false) {
         var p = (args[0] && typeof args[0] === "object") ? args[0] : {};
@@ -148,9 +224,85 @@
   /* 有些页面（如账号池登录弹窗）用 send 而非 invoke 发送窗口类指令：
      send 是单向通道，原版由主进程 ipcMain.on 接收。桌面壳模式下同样要交给原生，
      否则登录窗口永远等不到 init-automation-view（表现：一直转圈「正在拉取环境」）。 */
+  function updateLoginPlaceholder(message, retry) {
+    var placeholder = document.querySelector(".login-view-container .loading-placeholder");
+    if (!placeholder) return;
+    while (placeholder.firstChild) placeholder.removeChild(placeholder.firstChild);
+    var text = document.createElement("p");
+    text.textContent = message;
+    placeholder.appendChild(text);
+    if (retry) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "ant-btn ant-btn-primary";
+      button.textContent = "重新加载抖音登录页";
+      button.addEventListener("click", retry);
+      placeholder.appendChild(button);
+    }
+  }
+
+  function reportNativeLoginResult(args, result, error) {
+    var reason = error || (result && (result.error || result.message || result.msg));
+    if (error || (result && result.success === false)) {
+      updateLoginPlaceholder("抖音登录页打开失败：" + String(reason || "桌面视图初始化失败").slice(0, 240),
+        function () { send("init-automation-view", Object.assign({}, args[0] || {}, { forceReload: true })); });
+      return;
+    }
+    updateLoginPlaceholder("抖音页面已连接，正在显示登录界面…", function () {
+      send("init-automation-view", Object.assign({}, args[0] || {}, { forceReload: true }));
+    });
+    window.setTimeout(function () {
+      var placeholder = document.querySelector(".login-view-container .loading-placeholder");
+      if (placeholder && placeholder.textContent.indexOf("抖音页面已连接") >= 0) {
+        updateLoginPlaceholder("抖音页面已连接，但画面仍为空白。请检查网络或账号代理，然后重试。", function () {
+          send("init-automation-view", Object.assign({}, args[0] || {}, { forceReload: true }));
+        });
+      }
+    }, 5000);
+  }
+
+  function sendNativeLoginInit(args) {
+    if (!DESKTOP || typeof DESKTOP.viewInvoke !== "function") {
+      updateLoginPlaceholder("桌面登录窗口未连接，请退出并重新启动桌面版后重试。");
+      return;
+    }
+    var nativeArgs = nativeViewArgs("init-automation-view", args);
+    var settled = false;
+    var timeout = window.setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      updateLoginPlaceholder("等待抖音登录页超时。请检查网络或账号代理后重试。", function () {
+        send("init-automation-view", Object.assign({}, args[0] || {}, { forceReload: true }));
+      });
+    }, 22000);
+    try {
+      Promise.resolve(DESKTOP.viewInvoke("init-automation-view", JSON.stringify(nativeArgs)))
+        .then(function (result) {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeout);
+          reportNativeLoginResult(args, result, null);
+        })
+        .catch(function (error) {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeout);
+          reportNativeLoginResult(args, null, String((error && error.message) || error || "登录视图调用失败"));
+        });
+    } catch (error) {
+      settled = true;
+      window.clearTimeout(timeout);
+      reportNativeLoginResult(args, null, String((error && error.message) || error || "登录视图调用失败"));
+    }
+  }
+
   function send(channel) {
     var args = Array.prototype.slice.call(arguments, 1);
     state.calls += 1;
+    if (channel === "init-automation-view") {
+      sendNativeLoginInit(args);
+      return;
+    }
     if (DESKTOP && NATIVE_VIEW_RE.test(channel)) {
       try {
         var pending = DESKTOP.viewInvoke(channel, JSON.stringify(nativeViewArgs(channel, args)));
@@ -190,6 +342,7 @@
   /* 事件通道：保留 Electron 形状，用同源轻量轮询承载推送（当前后端无事件源，骨架先就位） */
   var listeners = new Map();
   var pollTimer = null;
+  var pollInFlight = false;
 
   function emit(channel, payload) {
     if (window.dispatchEvent && window.CustomEvent) {
@@ -210,12 +363,15 @@
     listeners.get(channel).add(cb);
     if (!pollTimer) {
       pollTimer = window.setInterval(async function () {
+        if (pollInFlight) return;
+        pollInFlight = true;
         try {
           var res = await fetch("/ipc/events", { method: "GET" });
           if (!res.ok) return;
           var body = await res.json();
           (body.events || []).forEach(function (ev) { emit(ev.channel, ev.payload); });
         } catch (e) { /* 静默：事件通道不阻断页面 */ }
+        finally { pollInFlight = false; }
       }, 1000);
     }
     return function () {

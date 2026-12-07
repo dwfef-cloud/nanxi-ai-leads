@@ -81,3 +81,20 @@ def test_unknown_account_reported_not_crash(monkeypatch):
 def test_missing_ids_rejected(monkeypatch):
     out = ipc_bridge._check_account_pool_status({})
     assert out["success"] is False and "账号" in out["error"]
+
+
+def test_account_list_reports_login_state_from_persisted_status(monkeypatch, tmp_path):
+    db = tmp_path / "accounts.db"
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE accounts (id TEXT, name TEXT, nickname TEXT, platform TEXT, "
+                    "status TEXT, notes TEXT, created_at TEXT)")
+        con.executemany("INSERT INTO accounts VALUES(?,?,?,?,?,?,CURRENT_TIMESTAMP)", [
+            ("logged", "已登录账号", "", "douyin", "active", ""),
+            ("offline", "未登录账号", "", "douyin", "idle", ""),
+        ])
+    monkeypatch.setattr(ipc_bridge, "DB_PATH", db)
+
+    accounts = {item["id"]: item for item in ipc_bridge._accounts({})}
+
+    assert accounts["logged"]["loginState"] == "logged_in"
+    assert accounts["offline"]["loginState"] == "logged_out"

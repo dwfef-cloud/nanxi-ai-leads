@@ -217,6 +217,41 @@ def test_start_validates_title_and_media(db, monkeypatch):
     assert "素材" in out["error"] or "标题" in out["error"]
 
 
+def test_publish_options_merge_in_ui_precedence_order():
+    item = {
+        "accountId": "acc-1",
+        "publishOptions": {"visibility": "好友可见", "topics": ["单篇"]},
+        "optionOverrides": {"allowDownload": False},
+    }
+    task = {
+        "publishOptions": {"visibility": "公开", "topicsEnabled": True},
+        "accountOptions": {"acc-1": {"visibility": "仅自己可见", "declarationEnabled": True}},
+    }
+    assert publish._publish_options(item, task) == {
+        "visibility": "好友可见", "topicsEnabled": True, "topics": ["单篇"],
+        "declarationEnabled": True, "allowDownload": False,
+    }
+
+
+def test_publish_options_allowlist_keeps_every_frontend_setting():
+    item = {"accountId": "acc-1"}
+    task = {"publishOptions": {
+        "collectionEnabled": True, "collectionName": "合集",
+        "mentionsEnabled": True, "mentions": "昵称|douyin-id",
+        "activityEnabled": True, "activityName": "活动",
+        "musicEnabled": True, "musicName": "音乐", "musicAuthor": "歌手",
+        "locationEnabled": True, "locationName": "地点", "locationAddress": "地址",
+        "hotspotEnabled": True, "hotspotName": "热点",
+        "syncEnabled": True, "syncTargets": ["今日头条"], "imageCoverIndex": 3,
+        "unrelatedInternalValue": True,
+    }}
+    options = publish._publish_options(item, task)
+    assert "unrelatedInternalValue" not in options
+    assert options["collectionName"] == "合集"
+    assert options["mentions"] == "昵称|douyin-id"
+    assert options["syncTargets"] == ["今日头条"]
+
+
 def test_run_marks_published_and_stops(db, monkeypatch):
     from app.runtime import browser
     monkeypatch.setattr(browser, "shell_available", lambda: True)
@@ -241,6 +276,33 @@ def test_run_marks_published_and_stops(db, monkeypatch):
     assert rec["items"][0]["status"] == "published"
     assert seen["type"] == "publish-submit" and seen["account"] == "acc-1"
     assert rec["status"] in {"done", "stopped"}
+
+
+def test_run_passes_effective_publish_options_to_shell(db, monkeypatch):
+    from app.runtime import browser
+    monkeypatch.setattr(browser, "shell_available", lambda: True)
+    seen = {}
+
+    def fake_execute(cmd, **kw):
+        seen.update(cmd)
+        return {"ok": True, "status": "published"}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    task = _task(db, publishOptions={"topicsEnabled": True, "topics": ["默认"]},
+                 accountOptions={"acc-1": {"allowDownload": False}})
+    task["items"][0]["optionOverrides"] = {"declarationEnabled": True,
+                                            "declaration": "虚构演绎，仅供娱乐"}
+    bridge.dispatch("save-work-publish-task", [task])
+    assert publish.start(db, {"taskRecord": task})["success"]
+    for _ in range(60):
+        if not publish.running_ids():
+            break
+        import time as _t
+        _t.sleep(0.05)
+    assert seen["publishOptions"] == {
+        "topicsEnabled": True, "topics": ["默认"], "allowDownload": False,
+        "declarationEnabled": True, "declaration": "虚构演绎，仅供娱乐",
+    }
 
 
 def test_uncertain_is_not_success_and_not_retried(db, monkeypatch):

@@ -116,7 +116,7 @@ def log(ctx: Ctx, message: str, level: str = "normal") -> None:
     """写运行日志：落库（刷新可回看）+ 双通道推送（抽屉 / 大屏）。"""
     stamp = int(time.time() * 1000)
     task_logs.append(ctx.db_path, ctx.task_id, ctx.task_id, ctx.account_id,
-                     message, level, stamp)
+                     message, level, stamp, run_id=ctx.run_id)
     try:
         event_bus.publish("automation-data", {
             "type": "trace-log", "taskId": ctx.task_id,
@@ -375,7 +375,8 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
                 ctx.db_path, lead_id=lid, nickname=author,
                 comment=str(item.get("title") or "")[:300],
                 keyword=keyword, source="entity_author", task_id=ctx.task_id,
-                video_url=str(item.get("url") or ""), video_id=str(item.get("videoId") or ""),
+                video_url=str(item.get("url") or ""), video=str(item.get("title") or ""),
+                video_id=str(item.get("videoId") or ""),
                 account=ctx.account_id, status="collected")
             if created:
                 stats["leads"] += 1
@@ -510,12 +511,6 @@ def run_monitor(db_path, rec: dict, ctx: Ctx) -> None:
         cfg, ("intervalSecondsMin", "checkIntervalSecondsMin", "intervalMin"),
         ("intervalSecondsMax", "checkIntervalSecondsMax", "intervalMax"),
         interval_fixed, interval_fixed, MIN_MONITOR_INTERVAL_S, 6 * 3600)
-    max_cycles = _int(_pick(cfg, "maxCycles", "cycles"), 0, 0, 240)  # 0 = 不设上限
-    if max_cycles == 1:
-        # 任务配置里存了「只跑 1 轮」时，任务会在一轮后自己结束；
-        # 不说明的话用户会以为「监控自己停了」。
-        log(ctx, "本次只跑 1 轮就结束（任务配置 maxCycles=1）；需要持续监控请把循环轮数改为 0（不限）",
-            "warning")
     comment_limit = _int(_pick(cfg, "maxCommentsPerVideo", "commentLimit", "limit"),
                          40, 4, MAX_COMMENTS)
     limits = {k: eng.limit_of(cfg, k) for k in ("like", "reply", "follow", "dm")}
@@ -685,9 +680,6 @@ def run_monitor(db_path, rec: dict, ctx: Ctx) -> None:
         _evt(ctx, "stats", stats=dict(ctx.stats))
         _persist_progress(ctx)
 
-        if max_cycles and cycle_no >= max_cycles:
-            log(ctx, f"已跑满 {max_cycles} 轮，按配置结束", "normal")
-            break
         # 等下一轮（区间内随机）；期间响应停止
         interval = int(round(random.uniform(interval_lo, interval_hi)))
         log(ctx, f"下一轮检查间隔：{interval}s", "normal")
@@ -1568,9 +1560,24 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
                            60, 120, 1, 480)
     stay_lo, stay_hi = _pair(cfg, ("stayMin", "dwellMinS"), ("stayMax", "dwellMaxS"),
                              8, 25, 1, 60)
-    like_p = _pct(_pick(cfg, "nurtureLikePercent", "likePercent"), 0.10)
-    collect_p = _pct(_pick(cfg, "nurtureCollectPercent", "collectPercent"), 0.10)
-    share_p = _pct(_pick(cfg, "nurtureSharePercent", "sharePercent"), 0.10)
+    like_percent = _pick(cfg, "nurtureLikePercent", "likePercent")
+    like_p = _num(like_percent, 10, 0, 100) / 100
+    title_keywords = _str_list(cfg.get("nurtureTitleKeywords") if "nurtureTitleKeywords" in cfg
+                               else _pick(cfg, "nurtureKeywords", "keywords"))
+    bound_persona = cfg.get("nurturePersona")
+    persona = {}
+    if isinstance(bound_persona, dict):
+        persona = {
+            "aiRole": str(_pick(bound_persona, "role", "name", default=""))[:120],
+            "aiGoal": str(_pick(bound_persona, "goal", "subtitle", default=""))[:500],
+            "aiPrompt": str(_pick(bound_persona, "prompt", "description", default=""))[:2000],
+        }
+        if not any(persona.values()):
+            persona = {}
+    filtered = bool(title_keywords or persona)
+    # 前端发送的是百分数，1 表示 1%，不是 100%。旧任务未配置这两项时保持关闭。
+    collect_p = _num(_pick(cfg, "nurtureCollectPercent", "collectPercent"), 0, 0, 100) / 100
+    share_p = _num(_pick(cfg, "nurtureSharePercent", "sharePercent"), 0, 0, 100) / 100
     scrolls = _int(_pick(cfg, "scrolls", "scrollPerRound"), 6, 1, 20)
     # 老配置（脚本/排期造的）只给了轮数，没给时长：照轮数跑，别把 1 轮拉成 1 小时
     rounds_cap = _int(_pick(cfg, "cycles", "rounds", "browseRounds"), 0, 0, 240)
@@ -1584,10 +1591,8 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
     short = (ctx.run_id or "")[-6:]
     log(ctx, f"养号参数（运行 {short}）：时长 {dur_lo:g}-{dur_hi:g} 分钟（本次 "
              f"{budget_s // 60} 分 {budget_s % 60} 秒），每屏停留 {stay_lo:g}-{stay_hi:g} 秒，"
-             f"点赞概率 {like_p:.0%}，引擎 {ctx.engine or 'shell'}", "normal")
-    if collect_p or share_p:
-        log(ctx, f"收藏 {collect_p:.0%} / 复制分享链接 {share_p:.0%} 已在页面配置，"
-                 f"当前执行器只支持点赞，这两项本轮不执行（不会假装做过）", "warning")
+             f"点赞概率 {like_p:.0%}，收藏概率 {collect_p:.0%}，"
+             f"复制分享链接概率 {share_p:.0%}，引擎 {ctx.engine or 'shell'}", "normal")
 
     started = deadline - budget_s
     total_min = max(1, int(round(budget_s / 60.0)))
@@ -1606,7 +1611,7 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
         if remaining_s <= 0:
             break
         dwell = int(random.uniform(stay_lo, stay_hi) * 1000)
-        round_scrolls = _warmup_scrolls_left(scrolls, dwell, remaining_s)
+        round_scrolls = min(scrolls, max(1, int(remaining_s / 2))) if filtered else _warmup_scrolls_left(scrolls, dwell, remaining_s)
         if round_scrolls == 0:
             break
         i += 1
@@ -1616,13 +1621,17 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
         res = browser.execute({"type": "warmup-watch", "scrolls": round_scrolls,
                                "dwellMs": dwell,
                                "deadlineMs": int(deadline * 1000),
+                               "taskId": ctx.task_id, "runId": ctx.run_id,
+                               "watchedBefore": int(ctx.stats.get("watched", 0)),
                                **({"url": start_url} if start_url else {}),
                                "likeProbability": like_now,
+                               "titleKeywords": title_keywords,
+                               "persona": persona,
                                "collectProbability": round(collect_p * 100, 1),
                                "shareProbability": round(share_p * 100, 1),
-                               "likeMax": _int(_pick(cfg, "likeMax"), 0, 0, 5)},
+                               "likeMax": _int(cfg.get("likeMax"), 0, 0, 5) if like_percent is None else 0},
                               db_path=db_path,
-                              timeout=min(240.0, max(1.0, remaining_s + 12)),
+                              timeout=max(1.0, remaining_s + 12) if filtered else min(240.0, max(1.0, remaining_s + 12)),
                               log=lambda m, l="normal": log(ctx, m, l),
                               stop_check=ctx.stop.is_set,
                               account_id=ctx.account_id,
@@ -1667,12 +1676,46 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
             store.insert_account_event(
                 db_path, account_id=ctx.account_id, action="like",
                 detail=f"第{i}轮 点赞（概率 {like_p:.0%}）", success=True)
-        ctx.bump(watched=len(acts), liked=liked)
+        collections = 0
+        links_copied = 0
+        for act in acts:
+            video_id = str(act.get("videoId") or "")
+            if not video_id.isascii() or not video_id.isdecimal() or len(video_id) < 6:
+                continue
+            if act.get("collection") == "collected":
+                collections += 1
+                store.insert_account_event(
+                    db_path, account_id=ctx.account_id, action="collect",
+                    detail=f"第{i}轮 收藏视频 {video_id}", success=True)
+            if act.get("linkCopy") == "copied":
+                links_copied += 1
+                store.insert_account_event(
+                    db_path, account_id=ctx.account_id, action="copy_link",
+                    detail=f"第{i}轮 复制链接 https://www.douyin.com/video/{video_id}", success=True)
+        ctx.bump(watched=len(acts), liked=liked, collections=collections, linksCopied=links_copied)
         store.cycle_end(db_path, cid, "ok",
-                        f"浏览 {len(acts)} 屏，点赞 {liked} 次",
-                        {"watched": len(acts), "liked": liked})
+                        f"浏览 {len(acts)} 屏，点赞 {liked} 次，收藏 {collections} 次，"
+                        f"复制链接 {links_copied} 次",
+                        {"watched": len(acts), "liked": liked, "collections": collections,
+                         "linksCopied": links_copied})
         # 每轮一条，能对上「10% 概率到底有没有生效」；不再是四条拆着刷屏。
         bits = [f"浏览 {len(acts)} 屏", f"点赞 {liked} 次"]
+        if filtered:
+            bits.extend((f"完播 {sum(a.get('watchComplete') is True for a in acts)} 条",
+                         f"未命中跳过 {int(res.get('filteredOut') or 0)} 条"))
+            if res.get("judgeUnavailable"):
+                bits.append(f"人设研判未确认 {int(res['judgeUnavailable'])} 条")
+        if collect_p:
+            bits.append(f"收藏 {collections} 次")
+            already_collected = sum(a.get("collection") == "already" for a in acts)
+            unconfirmed = sum(a.get("collection") in ("unconfirmed", "control_missing", "blocked") for a in acts)
+            if already_collected or unconfirmed:
+                bits.append(f"已收藏 {already_collected}，收藏未确认 {unconfirmed}")
+        if share_p:
+            bits.append(f"复制分享链接 {links_copied} 次")
+            unconfirmed = sum(a.get("linkCopy") in ("unconfirmed", "blocked") for a in acts)
+            if unconfirmed:
+                bits.append(f"复制未确认 {unconfirmed}")
         if like_p > 0:
             pending = notes.count("not-attempted")
             bits.append(f"跳过 {skipped}｜已赞 {already}｜无效 {no_effect}｜"
@@ -1724,13 +1767,16 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
         remain_min = max(0, int(round((budget_s - elapsed) / 60.0)))
         watched_all = int(ctx.stats.get("watched", 0))
         liked_all = int(ctx.stats.get("liked", 0))
+        collected_all = int(ctx.stats.get("collections", 0))
+        copied_all = int(ctx.stats.get("linksCopied", 0))
         _nurture_event(ctx, "nurture-progress", videosWatched=watched_all,
                        liked=liked_all, remainingMin=remain_min, totalMin=total_min,
                        action=(f"养号中：已浏览 {watched_all} 屏、点赞 {liked_all} 次，"
+                               f"收藏 {collected_all} 次、复制链接 {copied_all} 次，"
                                f"第 {i} 轮完成，剩余约 {remain_min} 分钟"))
         _nurture_event(ctx, "nurture-actions", taskId=ctx.task_id,
-                       actions={"likes": liked_all, "collections": 0,
-                                "linksCopied": 0, "videoShares": 0})
+                       actions={"likes": liked_all, "collections": collected_all,
+                                "linksCopied": copied_all, "videoShares": 0})
         if res.get("browseError"):
             _fail(ctx, str(res["browseError"]))
             break
@@ -1798,7 +1844,8 @@ def _finish(ctx: Ctx, kind: str) -> None:
     else:
         summary = (f"养号结束（运行 {(ctx.run_id or '')[-6:]}）：{ctx.cycles} 轮，"
                    f"浏览 {ctx.stats.get('watched', 0)} 屏，"
-                   f"点赞 {ctx.stats.get('liked', 0)} 次，用时 {cost}s")
+                   f"点赞 {ctx.stats.get('liked', 0)} 次，收藏 {ctx.stats.get('collections', 0)} 次，"
+                   f"复制链接 {ctx.stats.get('linksCopied', 0)} 次，用时 {cost}s")
         if stopped:
             summary += "（手动停止，未跑满设定时长）"
     if ctx.stats.get("reason") == "no-targets":
@@ -1843,4 +1890,5 @@ def _finish(ctx: Ctx, kind: str) -> None:
             "progress": {"nurture": {
                 "videosWatched": int(ctx.stats.get("watched", 0)),
                 "actions": {"likes": int(ctx.stats.get("liked", 0)),
-                            "collections": 0, "linksCopied": 0}}}})
+                            "collections": int(ctx.stats.get("collections", 0)),
+                            "linksCopied": int(ctx.stats.get("linksCopied", 0))}}}})

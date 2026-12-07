@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     weight              INTEGER NOT NULL DEFAULT 1,
     today_sent          INTEGER NOT NULL DEFAULT 0,
     today_success       INTEGER NOT NULL DEFAULT 0,
+    profile_dir         TEXT NOT NULL DEFAULT '',
     last_ban_reason     TEXT,
     r1_note             TEXT,
     r3_note             TEXT,
@@ -81,6 +82,17 @@ CREATE TABLE IF NOT EXISTS accounts (
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS account_events (
+    id                  TEXT PRIMARY KEY,
+    account_id          TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    detail              TEXT NOT NULL DEFAULT '',
+    success             INTEGER NOT NULL DEFAULT 1,
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_events_account_created
+    ON account_events(account_id, created_at);
 
 CREATE TABLE IF NOT EXISTS scripts (
     id                  TEXT PRIMARY KEY,

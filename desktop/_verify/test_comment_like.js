@@ -11,7 +11,8 @@ function fixture(options={}) {
   let liked=!!options.already,clicks=0,stopped=false,claimed=0,probes=0,reloads=0,seeked=0;
   const row={querySelectorAll(selector){
     if(selector.startsWith('[id^='))return [marker];
-    if(selector.startsWith('[data-e2e="comment-username'))return [name];
+    if(selector.startsWith('[data-e2e="comment-username'))return options.fallbackAuthor?[]:[name];
+    if(selector==='span[class*="name"]')return options.fallbackAuthor?[name]:[];
     if(selector==='.comment-item-info-wrap')return [{...own,nextElementSibling:body}];
     if(selector.startsWith('[data-e2e="comment-digg')){const other={...control,contains:e=>e===other};return options.ambiguousControl?[control,other]:[control];}
     return [];
@@ -40,16 +41,13 @@ function fixture(options={}) {
     if(code===RECEIPT_HOOK&&options.noHook)return false;
     if(code.includes('const expected=')) {
       probes++;
-      // 刷新后评论区收起、目标评论不在首屏：探测先拿不到，滚动若干屏后才出现。
-      if(options.hiddenAfterRefresh && reloads>0 && probes<=options.hiddenAfterRefresh)
-        return {found:false,reason:'comment_not_found'};
       if(options.changeBeforeClick&&probes===2)liked=true;
       if(options.stopBeforeClick&&probes===2)stopped=true;
     }
     if(code.startsWith('(dir =>')) {seeked++;return {opened:false,scrollTop:0};}
     return vm.runInContext(code,context);
   };
-  const io={evaluate,sleep:async()=>{},reload:async()=>{reloads++;if(options.lostAfterRefresh)liked=false;if(options.stopDuringRefresh)stopped=true;if(options.throwDuringRefresh)throw Error('reload failed');},click:async()=>{
+  const io={evaluate,sleep:async()=>{},reload:async()=>{reloads++;if(options.lostAfterRefresh||options.delayedLikeAfterRefresh)liked=false;if(options.stopDuringRefresh)stopped=true;if(options.throwDuringRefresh)throw Error('reload failed');},click:async()=>{
     clicks++;
     if(options.throwAfterClick)throw new Error('lost transport');
     if(!options.noState&&!options.declined)liked=true;
@@ -75,10 +73,19 @@ test('comment DOM probe validates exact row, author, full text, state and hit ta
     assert.equal(result.status,'skipped',JSON.stringify(options));assert.equal(sample.clicks(),0);
   }
 });
+
+test('comment author fallback still requires the exact comment ID, author and text',async()=>{
+  const f=fixture({fallbackAuthor:true});
+  assert.equal((await executeCommentLike(command,f.io,f.options)).status,'sent_ok');
+  for(const options of [{fallbackAuthor:true,wrongAuthor:true},{fallbackAuthor:true,wrongComment:true},{fallbackAuthor:true,wrongText:true}]){
+    const f=fixture(options);assert.equal((await executeCommentLike(command,f.io,f.options)).status,'skipped');
+    assert.equal(f.clicks(),0);
+  }
+});
 test('comment-like requires both stable state and bound successful receipt',async()=>{
   const f=fixture();const result=await executeCommentLike(command,f.io,f.options);
   assert.equal(result.status,'sent_ok');assert.equal(f.clicks(),1);assert.equal(f.claimed(),1);
-  assert.equal(result.code,'comment_like_receipt_state_and_reload_verified');assert.equal(f.reloads(),1);
+  assert.equal(result.code,'comment_like_receipt_and_state_verified');assert.equal(f.reloads(),0);
   assert.equal(f.context.window.__commentLikeReceipts[0].comment,command.commentId);
 });
 
@@ -89,15 +96,11 @@ test('missing or failed first visible frame never claims or clicks',async()=>{
     assert.equal(result.status,'skipped');assert.equal(f.clicks(),0);assert.equal(f.claimed(),0);
   }
 });
-test('successful transient state must survive refresh; failed readback never clicks twice',async()=>{
-  for(const options of [{lostAfterRefresh:true},{stopDuringRefresh:true},{throwDuringRefresh:true}]){
-    const f=fixture(options),result=await executeCommentLike(command,f.io,f.options);
-    assert.equal(result.status,'uncertain');assert.equal(f.clicks(),1);assert.equal(f.claimed(),1);assert.equal(f.reloads(),1);
-    if(options.lostAfterRefresh)assert.equal(result.code,'comment_like_not_retained_after_refresh');
-  }
-  const f=fixture();delete f.io.reload;
-  assert.equal((await executeCommentLike(command,f.io,f.options)).code,'refresh_verification_unavailable');
-  assert.equal(f.clicks(),0);
+test('successful receipt without same-page liked state is uncertain and never refreshes or retries',async()=>{
+  const f=fixture({noState:true});
+  const result=await executeCommentLike(command,f.io,f.options);
+  assert.equal(result.status,'uncertain');assert.equal(f.clicks(),1);assert.equal(f.claimed(),1);
+  assert.equal(result.code,'comment_like_not_confirmed');assert.equal(f.reloads(),0);
 });
 test('observed platform DOM uses the verified selected class and preserves existing likes',async()=>{
   const f=fixture({platformDom:true});
@@ -151,13 +154,6 @@ test('monitor scope waits on the visible render frame instead of the review pane
   const blocked=await executeCommentLike(command,reviewed.io,{...reviewed.options,scope:{...monitor,mode:'review'}});
   assert.equal(blocked.code,'comment_page_not_visible');assert.equal(reviewed.clicks(),0);
 });
-test('refresh readback seeks through the lazy comment list before judging retention',async()=>{
-  // 刷新后评论收起、目标评论在列表深处：必须滚动找回，不能直接判「点赞没留存」。
-  const f=fixture({hiddenAfterRefresh:6});
-  const result=await executeCommentLike(command,f.io,f.options);
-  assert.equal(result.status,'sent_ok');assert.equal(result.code,'comment_like_receipt_state_and_reload_verified');
-  assert.equal(f.clicks(),1);assert.ok(f.seeked()>0);
-});
 test('like-added badge on the same row never hides an already matched comment',async()=>{
   // 作者点赞后平台会往这一行追加「作者赞过」，正文因此变长；
   // 整段精确比对会让后续每条重试都报 comment_not_found（真机踩过）。
@@ -181,4 +177,29 @@ test('live scope binds exact comment and author and a single durable attempt',()
   for(const field of ['commentId','commentAuthor','text','videoUrl'])assert.equal(live.scopeFor({...cmd,[field]:'changed'},file),null);
   const accepted=live.scopeFor(cmd,file);assert.equal(live.claimAttempt(accepted,'like-comment'),true);assert.equal(live.claimAttempt(accepted,'like-comment'),false);
   delete scope.commentTargets;fs.writeFileSync(file,JSON.stringify(scope));assert.equal(live.scopeFor(cmd,file),null);
+});
+
+test('live batch scope authorizes and claims each exact comment only once',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'comment-like-batch-scope-')),file=path.join(dir,'scope.json');
+  const targets=[
+    {videoUrl:VIDEO,commentId:'123456789',authorName:'作者',content:'第一条'},
+    {videoUrl:VIDEO,commentId:'987654321',authorName:'另一位作者',content:'第二条'},
+  ];
+  const scope={secret:'x'.repeat(40),scopeId:'two-comments',expiresAt:Date.now()/1000+60,
+    accountId:'a',nickname:'测试账号',leadgenTaskId:'t',videoUrls:[VIDEO],actions:{'like-comment':2},commentTargets:targets};
+  fs.writeFileSync(file,JSON.stringify(scope));
+  const fields=['type','accountId','leadgenTaskId','videoUrl','commentId','text','scopeId','deadlineAt','commentAuthor'];
+  const commands=targets.map(target=>{
+    const cmd={type:'like-comment',accountId:'a',leadgenTaskId:'t',videoUrl:VIDEO,commentId:target.commentId,
+      text:target.content,scopeId:scope.scopeId,deadlineAt:Date.now()+60000,commentAuthor:target.authorName};
+    cmd.acceptanceSignature=crypto.createHmac('sha256',scope.secret).update(JSON.stringify(fields.map(k=>String(cmd[k]||'')))).digest('hex');
+    return cmd;
+  });
+  const accepted=commands.map(cmd=>live.scopeFor(cmd,file));
+  assert.ok(accepted.every(Boolean));
+  assert.equal(live.claimAttempt(accepted[0],'like-comment',commands[0]),true);
+  assert.equal(live.claimAttempt(accepted[0],'like-comment',commands[0]),false);
+  assert.equal(live.claimAttempt(accepted[1],'like-comment',commands[1]),true);
+  assert.equal(live.claimAttempt(accepted[1],'like-comment',commands[1]),false);
+  assert.equal(live.claimAttempt(accepted[0],'like-comment',commands[1]),false);
 });

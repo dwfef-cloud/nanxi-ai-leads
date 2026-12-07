@@ -15,11 +15,13 @@
 """
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import os
 from pathlib import Path
 
 from fastapi import Body, FastAPI
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.admin import bootstrap as admin_bootstrap
@@ -38,6 +40,30 @@ from app.execution.api import execution_router
 from app.api.offline_runs import router as offline_runs_router
 
 app = FastAPI(title="Lead System + M0 Bridge", version="0.1.0+bridge")
+REMOTE_BRIDGE_TOKEN = os.getenv("LEADS_REMOTE_TOKEN", "").strip()
+
+
+def _is_local_client(host: str | None) -> bool:
+    # Starlette's in-process test client uses this synthetic peer name.
+    if host == "testclient":
+        return True
+    try:
+        address = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    return address.is_loopback
+
+
+@app.middleware("http")
+async def _guard_remote_access(request, call_next):
+    """Keep the local desktop bridge local unless a private gateway token is configured."""
+    if not _is_local_client(request.client.host if request.client else None):
+        if not REMOTE_BRIDGE_TOKEN:
+            return JSONResponse(status_code=403, content={"detail": "Remote access is disabled"})
+        supplied = request.headers.get("x-leads-bridge-token", "")
+        if not hmac.compare_digest(supplied, REMOTE_BRIDGE_TOKEN):
+            return JSONResponse(status_code=401, content={"detail": "Invalid gateway token"})
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -123,6 +149,15 @@ if _ACCOUNTS_WEB.is_dir():
 @app.get("/")
 def home() -> RedirectResponse:
     return RedirectResponse(url="/ui/", status_code=307)
+
+
+@app.on_event("startup")
+async def _initialize_database() -> None:
+    """桌面 bridge 不走 app.main 的 lifespan，因此需在启动时建表和迁移。"""
+    from app.api import ipc_bridge
+    from app.db.init import init_db
+
+    init_db(ipc_bridge.DB_PATH)
 
 
 @app.on_event("startup")

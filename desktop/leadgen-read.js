@@ -1,5 +1,48 @@
 "use strict";
 // Read-only probes. Missing metadata stays null so enabled filters fail closed.
+function parseCompactPublishDate(value) {
+  const match = String(value || "").match(/(?:于|发布于)\s*(20\d{2})(\d{2})(\d{2})\s*(?:发布|在抖音)/);
+  if (!match) return "";
+  const [, year, month, day] = match;
+  const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  if (date.getUTCFullYear() !== Number(year) || date.getUTCMonth() + 1 !== Number(month)
+      || date.getUTCDate() !== Number(day)) return "";
+  return `${year}-${month}-${day}`;
+}
+
+function feedElementVisible(element, centerOnly = false) {
+  const rect = element.getBoundingClientRect();
+  const style = window.getComputedStyle?.(element);
+  const top = centerOnly ? window.innerHeight * 0.35 : 0;
+  const bottom = centerOnly ? window.innerHeight * 0.65 : window.innerHeight;
+  return rect.width > 0 && rect.height > 0 &&
+    rect.right > 0 && rect.left < window.innerWidth &&
+    rect.bottom > top && rect.top < bottom &&
+    (!style || style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0");
+}
+
+function verificationVisible(element) {
+  const rect = element.getBoundingClientRect();
+  if (!(rect.width > 20 && rect.height > 20 && rect.right > 0 && rect.left < window.innerWidth &&
+    rect.bottom > 0 && rect.top < window.innerHeight)) return false;
+  for (let current = element; current && current !== document.documentElement; current = current.parentElement) {
+    const style = window.getComputedStyle?.(current);
+    if (style && (style.display === "none" || style.visibility === "hidden" ||
+      style.visibility === "collapse" || Number(style.opacity || 1) <= 0.05)) return false;
+  }
+  return true;
+}
+
+const FIND_LIVE_FEED_JS = `Array.from(document.querySelectorAll('[data-e2e="feed-live"]'))
+  .find(element => (${feedElementVisible.toString()})(element, true))`;
+const CLICK_FEED_NEXT_JS = `(() => {
+  const next = Array.from(document.querySelectorAll('[data-e2e="video-switch-next-arrow"]'))
+    .find(element => (${feedElementVisible.toString()})(element) &&
+      !element.disabled && element.getAttribute('aria-disabled') !== 'true');
+  if (!next) return false;
+  next.click();
+  return true;
+})()`;
 
 // 抖音视频详情（点封面 / 点「下一个」进来的浮层）是「上一条 / 当前 / 下一条」
 // 三段竖排的滑动容器：上一条已经不播、下一条还没播，但它们的标题、点赞数全在
@@ -68,19 +111,26 @@ ${STAGE_JS}
     if(t){title=t.slice(0,200);titleSource='meta';}
   }
   const time=scope.querySelector('time[datetime]');
-  // 推荐流 / 关注流的详情浮层没有 [data-e2e="video-publish-time"]、也没有 time[datetime]
-  // （真机 2026-11-20：设置了「只处理 3 天内发布」后每条视频都被判「发布时间未知」
-  //  全部跳过，0 互动）。这里从视频信息区文案里兜底抠发布时间：相对时间（3天前 /
-  //  2小时前 / 刚刚）与绝对日期（2024-11-18）都认，后端 age_seconds 两边都能解析。
   let publishedText=text('[data-e2e="video-publish-time"]');
   if(!publishedText && !time?.getAttribute('datetime')){
-    const probe=[scope.querySelector('[data-e2e="video-info"]')?.innerText,
-      scope.querySelector('[data-e2e="video-desc"]')?.innerText,scope.innerText]
-      .filter(Boolean).join('\\n').slice(0,1200);
-    const m=probe.match(/(\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d+\\s*(?:分钟|小时|天|周|个月|年)前|刚刚)/)
-      ||probe.match(/(\\d{4}-\\d{1,2}-\\d{1,2})/)
-      ||probe.match(/(\\d{1,2}-\\d{1,2})/);
-    publishedText=m?m[1]:'';
+    // Accept ordinary info-panel dates and Douyin's explicit compact phrasing
+    // ("于20261029发布在抖音"). Do not treat arbitrary caption dates as publish time.
+    const probes=[
+      String(scope.querySelector('[data-e2e="video-info"]')?.innerText||'').slice(0,500),
+      String(scope.innerText||'').slice(0,1200),
+      String(document.querySelector('meta[property="og:title"]')?.getAttribute('content')||'').slice(0,500),
+      String(document.title||'').slice(0,500),
+    ];
+    for(let i=0;i<probes.length;i++){
+      const probe=probes[i];
+      const compact=(${parseCompactPublishDate.toString()})(probe);
+      if(compact){publishedText=compact;break;}
+      if(i>0)continue;
+      const m=probe.match(/(\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d+\\s*(?:分钟|小时|天|周|个月|年)前|刚刚)/)
+        ||probe.match(/(\\d{4}-\\d{1,2}-\\d{1,2})/)
+        ||probe.match(/(\\d{1,2}-\\d{1,2})/);
+      if(m){publishedText=m[1];break;}
+    }
   }
   const count=s=>{const el=scope.querySelector(s);return el?.getAttribute('data-count')||el?.textContent?.trim()||null;};
   // 视频页改版后 data-e2e 计数经常整块消失（只剩图标+数字），此时按 aria-label
@@ -103,6 +153,7 @@ ${STAGE_JS}
   const stats=ariaStats();
   return {
     url:location.href,videoId:panelId||feedId||urlId,title,titleSource,
+    description:title.slice(0,500),
     author:text('[data-e2e="user-name"]'),
     publishedAt:time?.getAttribute('datetime')||null,
     publishedText:publishedText,
@@ -111,9 +162,11 @@ ${STAGE_JS}
     collectCount:count('[data-e2e="collect-count"]')||stats.collectCount||null,
     shareCount:count('[data-e2e="share-count"]')||stats.shareCount||null,
     duration:video&&Number.isFinite(video.duration)?video.duration:null,
-    playing:!!video&&!video.paused&&video.readyState>=2,currentTime:video?.currentTime||0,
+    playing:!!stage&&!stage.paused&&stage.readyState>=2,currentTime:stage?.currentTime||0,
+    ended:!!stage?.ended,readyState:stage?.readyState||0,mediaError:stage?.error?.code||null,
     loginWall:!!document.querySelector('#login-pannel,[data-e2e="login-guide"],.login-mask'),
-    verify:!!document.querySelector('#captcha_container,[data-e2e="verify-dialog"]')||/验证|captcha|安全验证/i.test(document.title)
+    verify:Array.from(document.querySelectorAll('#captcha_container,[data-e2e="verify-dialog"]'))
+      .some(element => (${verificationVisible.toString()})(element))||/^(?:(?:抖音|douyin)\s*[-_|:：]?\s*)?(?:安全验证|滑动验证|行为验证|验证码|captcha|security verification)(?:\s*[-_|:：]\s*(?:抖音|douyin))?$/i.test(String(document.title||'').trim())
   };
 })()`;
 
@@ -123,7 +176,9 @@ ${STAGE_JS}
 const VIDEO_STATE_JS = `(() => {
 ${STAGE_JS}
   const activeFeed = document.querySelector('[data-e2e="feed-active-video"]');
-  const liveFeed = document.querySelector('[data-e2e="feed-live"]');
+  const liveFeed = ${FIND_LIVE_FEED_JS};
+  const liveRoom = /(^|\\.)live\\.douyin\\.com$/i.test(location.hostname)
+    || /\\/(?:live|webcast)(?:\\/|$)/i.test(location.pathname);
   const activeFeedId = String(activeFeed && activeFeed.getAttribute('data-e2e-vid') || '');
   const arrow = document.querySelector('[data-e2e="video-switch-next-arrow"]');
   const panelScope = panel || document.body || document;
@@ -141,39 +196,51 @@ ${STAGE_JS}
     const vw = window.innerWidth || 1280;
     return r.width > 40 && r.height > 40 && r.right > 0 && r.left < vw - 4;
   })();
+  const adText = String(panelScope.innerText || '') + ' ' +
+    Array.from(document.querySelectorAll('[data-e2e="video-info"]'))
+      .filter(el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 8 && r.height > 8 && r.top < vh && r.bottom > 0;
+      }).map(el => String(el.innerText || '')).join(' ');
+  const hasAdDisclosure = /(?:^|[\\s·])(?:广告|赞助|商业推广|品牌合作|推广内容)(?:$|[\\s·])/i.test(adText);
+  const hasPromoCta = /查看详情|立即咨询|预约咨询|马上预约/.test(adText);
+  const hasCommercialCue = /已有.{0,18}(?:用户|客户|人).{0,12}(?:咨询|预约)|(?:卖房|买房|租房|优惠|折扣|下单|购买|招商|加盟|留资)/.test(adText);
   return {
     // 信息流直播卡片可能沿用上一条 /video/ 地址；可见信息流/直播页上没有 feed 编号时，
     // 不回退到旧 URL，否则会把直播卡片误认成仍在旧视频页。
-    id: panelId || (activeFeed ? activeFeedId : (liveFeed
-      || /(^|\\.)live\\.douyin\\.com$/i.test(location.hostname)
-      ? '' : feedId || urlId)),
+    id: liveFeed || liveRoom ? '' : panelId || (activeFeed ? activeFeedId : feedId || urlId),
     domId: panelId || feedId, urlId,
     url: location.href,
-    immersiveFeed: !!activeFeed,
+    immersiveFeed: !!(activeFeed || liveFeed),
     liveFeed: !!liveFeed,
-    liveRoom: /(^|\\.)live\\.douyin\\.com$/i.test(location.hostname)
-      || /\\/(?:live|webcast)(?:\\/|$)/i.test(location.pathname),
+    liveRoom,
     hasArrow: !!arrow,
     stageShown,
     title: String((desc && desc.innerText) || '').slice(0, 120),
     author: String((author && author.innerText) || '').slice(0, 60),
-    isAd: /(^|[\\s·])广告($|[\\s·])/.test(String(panelScope.innerText || '')) ||
-      Array.from(document.querySelectorAll('[data-e2e="video-info"]')).some(el => {
-        const r = el.getBoundingClientRect();
-        return r.width > 8 && r.height > 8 && r.top < vh && r.bottom > 0 &&
-          /(^|[\\s·])广告($|[\\s·])/.test(String(el.innerText || ''));
-      }),
+    // Strong disclosure labels always qualify. Without one, require both a CTA
+    // and commercial copy in this video's visible panel to avoid skipping organic videos.
+    isAd: hasAdDisclosure || (hasPromoCta && hasCommercialCue),
     // 发布时间（相对文案）：浮层的 video-info 行常带「3天前」；单遍式靠它做
     // 开屏快判（时间窗筛选），丢了它每条视频都要等 AI 才能筛。
     publishedText: (() => {
-      const text = String(panelScope.innerText || '');
+      const dedicated = panelScope.querySelector('[data-e2e="video-publish-time"]');
+      const timeNode = panelScope.querySelector('time[datetime]');
+      if (dedicated && String(dedicated.innerText || dedicated.textContent || '').trim())
+        return String(dedicated.innerText || dedicated.textContent).trim();
+      if (timeNode && String(timeNode.getAttribute('datetime') || '').trim())
+        return String(timeNode.getAttribute('datetime')).trim();
+      const info = panelScope.querySelector('[data-e2e="video-info"]');
+      const text = String((info && info.innerText) || '');
       const m = text.match(/\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日|\d+\s*(?:分钟|小时|天|周|个月|年)前|刚刚/)
         || text.match(/\d{4}-\d{1,2}-\d{1,2}/)
         || text.match(/\d{1,2}-\d{1,2}/);
       return m ? m[0] : '';
     })(),
+    description: String((desc && desc.innerText) || '').slice(0, 500),
     paused: stage ? !!stage.paused : null,
-    verify: !!document.querySelector('#captcha_container,[data-e2e="verify-dialog"]'),
+    verify: Array.from(document.querySelectorAll('#captcha_container,[data-e2e="verify-dialog"]'))
+      .some(element => (${verificationVisible.toString()})(element)),
   };
 })()`;
 
@@ -238,4 +305,56 @@ function verifiedPage(page,url) {
   // 页面身份：画面里正在播的那条优先（详情浮层不改地址），没有再退回地址。
   return (String(page.videoId||'')||String(id(page.url)||''))===target;
 }
-module.exports={VIDEO_METADATA_JS,VIDEO_STATE_JS,COMMENT_OPEN_JS,verifiedPage};
+
+function playVideoScript(url) {
+  const target=/\/video\/(\d{6,})/.exec(String(url||''))?.[1]||'';
+  return `(async () => {
+${STAGE_JS}
+    if(document.querySelector('#captcha_container,[data-e2e="verify-dialog"],#login-pannel,[data-e2e="login-guide"],.login-mask'))return {ok:false};
+    if(!stage || !${JSON.stringify(target)} || (panelId||feedId||urlId)!==${JSON.stringify(target)})return {ok:false};
+    try { await stage.play(); return {ok:true}; } catch (_) { return {ok:false}; }
+  })()`;
+}
+
+async function watchVideoPlayback(io,url,seconds) {
+  let item=await io.evaluate(VIDEO_METADATA_JS),watchedMs=0,recoveries=0,stalled=0;
+  const targetMs=seconds*1000;
+  const failure=()=>({ok:false,code:'video_playback_unconfirmed',error:'未确认目标视频正在播放（已尝试恢复当前视频）',
+    diag:{recoveries,watchedSeconds:Math.floor(watchedMs/1000),playing:!!item?.playing,
+      readyState:item?.readyState||0,ended:!!item?.ended,mediaError:item?.mediaError||null}});
+  while(true){
+    if(io.stopped())return {ok:false,stopped:true,error:'视频停留已停止'};
+    if(item?.verify){
+      if(typeof io.waitForVerification!=='function')
+        return {ok:false,needVerify:true,error:'视频页需要人工验证'};
+      const resumed=await io.waitForVerification(item);
+      if(!resumed?.ok)return {ok:false,stopped:!!resumed?.stopped,error:'视频页验证等待已结束'};
+      item=resumed.item;
+      continue;
+    }
+    if(item?.loginWall)return {ok:false,code:'login_required',error:'账号未登录'};
+    if(!verifiedPage(item,url))return {ok:false,error:'未能核对目标视频'};
+    if(watchedMs>=targetMs && (item.playing||item.ended))
+      return {ok:true,item,diag:{recoveries,watchedSeconds:Math.floor(watchedMs/1000)}};
+    if(!item.playing || stalled>=2){
+      if(recoveries>=3)return failure();
+      recoveries++;
+      await io.evaluate(playVideoScript(url));
+      await io.sleep(500);
+      item=await io.evaluate(VIDEO_METADATA_JS);
+      stalled=0;
+      continue;
+    }
+    const before=Number(item.currentTime),began=io.now();
+    await io.sleep(Math.min(1000,Math.max(100,targetMs-watchedMs)));
+    item=await io.evaluate(VIDEO_METADATA_JS);
+    const after=Number(item?.currentTime);
+    const progressed=Number.isFinite(before)&&Number.isFinite(after)&&Math.abs(after-before)>0.01;
+    if(verifiedPage(item,url) && progressed && (item.playing||item.ended)){
+      watchedMs+=Math.min(1000,Math.max(0,io.now()-began));
+      stalled=0;
+    }else stalled++;
+  }
+}
+module.exports={VIDEO_METADATA_JS,VIDEO_STATE_JS,COMMENT_OPEN_JS,FIND_LIVE_FEED_JS,CLICK_FEED_NEXT_JS,verifiedPage,verificationVisible,
+  parseCompactPublishDate,playVideoScript,watchVideoPlayback};

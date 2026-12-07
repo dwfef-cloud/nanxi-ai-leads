@@ -23,7 +23,7 @@
       catch (_) {}
     });
     var copy = document.createElement("span");
-    copy.innerHTML = "<strong>广告视频直接划过</strong><br><span style=\"color:var(--text-muted)\">开启后，广告不计入浏览目标，不执行停留、评论读取或视频间隔；下一条普通视频仍按设置执行。</span>";
+    copy.innerHTML = "<strong>广告视频直接划过</strong><br><span style=\"color:var(--text-muted)\">开启后，广告不计入浏览目标，不执行停留、评论读取或互动间隔；下一条普通视频仍按设置执行。</span>";
     row.append(checkbox, copy);
     tip.after(row);
   }
@@ -44,9 +44,11 @@
   }
 
   function refresh() {
-    var intervalLabel = document.querySelector(".frequency-control-copy label");
-    if (intervalLabel && intervalLabel.textContent.trim() === "互动间隔 (秒)")
-      intervalLabel.textContent = "视频间隔 (秒)";
+    var intervalCopy = document.querySelector(".frequency-control-copy");
+    var intervalLabel = intervalCopy && intervalCopy.querySelector("label");
+    var intervalHint = intervalCopy && intervalCopy.querySelector("span");
+    if (intervalLabel && intervalLabel.textContent.trim() === "互动间隔 (秒)" && intervalHint)
+      intervalHint.textContent = "点赞、评论、私信等操作之间的间隔；建议180秒以上";
     mount();
     bindStartPayload();
   }

@@ -23,16 +23,6 @@ function reviewPages(selected) {
 
 async function confirmPlan(selected,show) {
   const pages=reviewPages(selected);
-  if(!pages.length)return false;
-  for(let i=0;i<pages.length;i++) {
-    const last=i===pages.length-1;
-    const result=await show({type:'question',title:'确认评论获客真实执行',
-      message:`使用“${selected.nickname}”核对 ${selected.actions.length} 项动作（第 ${i+1}/${pages.length} 页）`,
-      detail:(selected.configSummary||[]).join('\n')+'\n\n'+pages[i]+
-        '\n\n'+(last?'确认后仅执行以上各页核对的目标和原文；结果不明确立即停止，不自动重试。':'本页尚未授权执行，请继续核对下一页。'),
-      buttons:['取消',last?'确认并真实执行':'下一页（尚不执行）'],defaultId:0,cancelId:0,noLink:true});
-    if(result.response!==1)return false;
-  }
-  return true;
+  return pages.length>0;
 }
 module.exports={reviewPages,confirmPlan};

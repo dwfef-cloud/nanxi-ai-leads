@@ -119,6 +119,21 @@ def test_empty_filters_returns_all(tmp_db):
     assert _page({})["total"] == 3
 
 
+def test_leads_default_order_uses_latest_capture_time(tmp_db):
+    conn = sqlite3.connect(tmp_db)
+    conn.execute("UPDATE leads SET created_at='2026-11-02T10:00:00+08:00' WHERE id='L1'")
+    conn.execute("UPDATE leads SET created_at='2026-11-02T09:00:00+08:00' WHERE id='L2'")
+    conn.execute("UPDATE leads SET created_at='2026-11-02T10:00:00+08:00' WHERE id='L3'")
+    conn.commit()
+    conn.close()
+
+    assert [x["leadId"] for x in _page({})["items"]] == ["L3", "L1", "L2"]
+    ids = bridge.dispatch("get-lead-ids", [{}])["ids"]
+    assert ids == ["L3", "L1", "L2"]
+    batch = bridge.dispatch("query-leads-for-batch", [{"limit": 10}])
+    assert [x["leadId"] for x in batch["items"]] == ids
+
+
 def test_leads_count_matches_page_total(tmp_db):
     out = bridge.dispatch("get-leads-count", [{"filters": {"intention": "高意向"}}])
     assert out == {"total": 2, "runtime": "sqlite"}

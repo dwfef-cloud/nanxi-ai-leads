@@ -11,6 +11,13 @@ from app.execution import leadgen_config as settings
 from app.execution.persistent_gate import PersistentWriteSafetyGate
 from app.runtime import browser
 
+
+class PageScriptTimeout(RuntimeError):
+    def __init__(self, command_type: str, detail: str):
+        self.command_type = command_type
+        super().__init__(f"{command_type}：{detail}")
+
+
 # 壳回传的诊断里，只有这些字段是「用户能对账的计数或结论」。
 # 页面原文、选择器清单、DOM 片段一律不外传：既避免把页面内容带到界面，
 # 也保证诊断信息不会反过来变成一堆噪音。
@@ -114,13 +121,15 @@ def _empty_reason(config, candidates, searched, inspected, skipped, totals):
             + detail + "。未发送")
 
 
-def build(db_path, payload, account, *, check, progress, comment_cache=None):
+def build(db_path, payload, account, *, check, progress, comment_cache=None, video_time_config=None):
     from app.execution.live_leadgen import generate, classify_intent, evidence
     from app.execution.live_workflow import action_key, checked_text, valid_video
     report = settings.inspect(payload, account_id=account["id"])
     if not report["success"]:
         raise ValueError("；".join(report["errors"]))
     config = settings.normalize(payload, account_id=account["id"])
+    if video_time_config is None:
+        video_time_config = config
     if not config["keywords"] and config["videoSources"] == ["search"]:
         raise ValueError("此账号尚未领取搜索关键词")
     task_id = payload.get("leadgenTaskId") or payload["taskId"]
@@ -139,7 +148,10 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
     def record(action, candidate, status, reason, text=""):
         evidence(db_path, task_id, action=action, keyword=candidate.get("keyword", ""),
                  title=candidate.get("title", ""), url=candidate.get("videoUrl", ""),
-                 text=text, status=status, code=reason, account_id=account["id"], run_id=payload["taskId"])
+                 text=text, status=status, code=reason, account_id=account["id"],
+                 run_id=payload["taskId"], author=candidate.get("author", ""),
+                 published_at=candidate.get("publishedAt", ""),
+                 published_text=candidate.get("publishedText", ""))
 
     def read(command):
         check()
@@ -149,9 +161,11 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
         if not result.get("ok"):
             if result.get("needVerify"):
                 raise ValueError("平台需要人工验证，采集窗口已自动弹出，完成验证后重新准备；尚未发送")
+            error = str(result.get("error") or "读取平台页面失败，尚未发送")
+            if "页面脚本执行超时" in error:
+                raise PageScriptTimeout(str(command.get("type") or "unknown"), error)
             brief = diag_text(result.get("diag"))
-            raise ValueError((result.get("error") or "读取平台页面失败，尚未发送")
-                             + (f"（{brief}）" if brief else ""))
+            raise ValueError(error + (f"（{brief}）" if brief else ""))
         return result
 
     if config["videoSources"] == ["search"]:
@@ -166,7 +180,8 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
             candidates.extend({**item, "videoUrl": item["url"], "keyword": keyword} for item in usable)
     elif config["videoSources"] == ["specific"]:
         for url in settings.video_urls(config.get("specifiedUrls")):
-            progress("正在读取视频信息，尚未发送")
+            if not payload.get("_streamMode"):
+                progress("正在读取视频信息，尚未发送")
             result = read({"type": "inspect-video", "videoUrl": url})
             item = result.get("item") or {}
             # 单遍式流程透传的 feed 卡片信息（_prefillCandidate）：详情浮层经常读不到
@@ -238,14 +253,16 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
                     return None
                 if generated.get("code") == "invalid_length":
                     label = {"post-comment": "主评", "reply-comment": "回复"}.get(kind, "评论")
-                    progress("AI生成的" + label + "正文长度不符合10到60字要求（" +
+                    progress("AI生成的" + label + "正文长度不符合5到60字要求（" +
                              str(generated.get("reason") or "长度不符合要求") + "）；已跳过该动作并继续")
                     return None
                 raise ValueError(generated.get("reason") or "AI未生成有效正文")
             text = generated["text"]
         if config.get(suffix):
-            text += random.choice([" 🙂", " 👍", " 😊"])
-        checked_text(text)
+            suffix_text = random.choice([" 🙂", " 👍", " 😊"])
+            if kind not in {"post-comment", "reply-comment"} or len(text) + len(suffix_text) <= 60:
+                text += suffix_text
+        checked_text(text, maximum=60 if kind in {"post-comment", "reply-comment"} else 200)
         action = {"type": kind, "videoUrl": candidate["videoUrl"], "keyword": candidate["keyword"],
                 "title": candidate.get("title", ""), "text": text,
                 **({"commentId": source["commentId"], "commentAuthor": source["nickname"],
@@ -255,7 +272,11 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
             action.update(random.choice(config["_" + prefix + "Images"]))
         if prefix:
             cap = prefix[0].upper() + prefix[1:]
-            gif = config.get("enable" + cap + "Expression") and random.randint(1, 100) <= config[prefix + "AttachmentPercent"]
+            # Native Douyin stickers are an explicit attachment mode. Once the
+            # switch is enabled, always resolve a platform sticker instead of
+            # silently falling back to plain text because the legacy image
+            # attachment probability defaults to 20%.
+            gif = config.get("enable" + cap + "Expression") is True
             names = config.get("_" + prefix + "Mentions", []) if random.randint(1, 100) <= config[prefix + "MentionPercent"] else []
             if gif or names:
                 extra = read({"type": "inspect-comment-extras", "videoUrl": action["videoUrl"],
@@ -458,7 +479,7 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
         if candidate["videoUrl"] in seen:
             continue
         seen.add(candidate["videoUrl"])
-        reason = settings.video_reason(config, candidate)
+        reason = settings.video_reason(config, candidate, video_time_config=video_time_config)
         if reason.endswith("平台未提供指标") or reason in {"视频发布时间未知", "未读到视频标题"}:
             metadata = read({"type": "inspect-video", "videoUrl": candidate["videoUrl"]})
             # 只补空缺，不用空值覆盖搜索卡片已经拿到的标题/作者：
@@ -470,7 +491,7 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
                                   "diag": diag_brief(metadata.get("diag"))})
             candidate = {**candidate, **patch,
                          "videoUrl": candidate["videoUrl"], "keyword": candidate["keyword"]}
-            reason = settings.video_reason(config, candidate)
+            reason = settings.video_reason(config, candidate, video_time_config=video_time_config)
         if reason:
             record("search-video", candidate, "skipped", reason)
             # 视频级筛选也要进 skippedActions：以前只写证据表，接口里 skippedActions
@@ -478,12 +499,18 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
             skipped.append({"type": "search-video", "reason": reason})
             # 同时打进任务日志：2026-11-20 真机，设置「只处理 3 天内发布」后每条
             # 视频都被静默跳过，实况里只见视频一条条刷过去、0 互动，原因全不可见。
+            detail = reason
+            if reason == "视频发布时间超出范围":
+                window = settings.video_time_window(video_time_config, video_time_config["videoSources"][0])
+                detail = settings.publish_time_outside_message(candidate, window)
             progress("视频「" + str(candidate.get("title") or candidate["videoUrl"])[:40]
-                     + "」不满足筛选条件，已跳过：" + reason)
+                     + "」不满足筛选条件，已跳过：" + detail)
             continue
         if config.get("enablePersonaVideoFilter") and config.get("aiReplyMode"):
             decision = classify_intent(db_path, config, candidate, video_only=True)
             check()
+            if decision.get("fallbackUsed"):
+                progress(f"主模型连续失败 3 次，视频意向判断已切换到「{decision.get('modelLabel') or '备用模型'}」")
             if not decision["matched"]:
                 record("search-video", candidate, "skipped", decision["reason"])
                 skipped.append({"type": "search-video", "reason": decision["reason"]})
@@ -571,6 +598,8 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None):
                 if mode == "ai" and config.get("aiReplyMode"):
                     decision = classify_intent(db_path, config, {**candidate, **source})
                     check()
+                    if decision.get("fallbackUsed"):
+                        progress(f"主模型连续失败 3 次，评论意向判断已切换到「{decision.get('modelLabel') or '备用模型'}」")
                 else:
                     matched = mode == "all" or not config["intentionKeywords"] or any(w in source["text"] for w in config["intentionKeywords"])
                     decision = {"matched": matched, "reason": "全部命中" if mode == "all" else "关键词匹配" if matched else "未命中意向词"}

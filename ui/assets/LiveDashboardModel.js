@@ -3,9 +3,9 @@ export function projectLiveCards(items = [], occupied = new Set(), dismissed = n
   const cards = new Map();
   for (const item of [...items].sort((a, b) => b.startedAt - a.startedAt)) {
     if (item.mode !== "live" || item.taskKind !== "comment_like" || !item.runId || !item.accountId) continue;
-    if (dismissed.has(item.runId) || occupied.has(item.accountId) || cards.has(item.accountId)) continue;
+    if (dismissed.has(item.runId) || occupied.has(item.runId) || cards.has(item.runId)) continue;
     const stats = item.stats || {};
-    cards.set(item.accountId, {...item, id: item.accountId, taskKind: "entity_leadgen",
+    cards.set(item.runId, {...item, id: executionCardId(item), taskKind: "entity_leadgen",
       dashboardKind: "comment_like", entityLeadgenTaskId: item.taskId, sourceTypes: ["comment_like"],
       finishReason: stats.commentLikeUncertain ? "uncertain" : item.status,
       displayStats: {status: item.isSessionFinished ? "finished" : "running", action: item.phase,
@@ -16,6 +16,58 @@ export function projectLiveCards(items = [], occupied = new Set(), dismissed = n
           uncertain: stats.commentLikeUncertain || 0, failed: stats.commentLikeFailed || 0}}});
   }
   return [...cards.values()];
+}
+
+export function executionCardId(run) {
+  return [run.kind || run.taskKind, run.taskId, run.runId, run.accountId]
+    .map(value => encodeURIComponent(String(value || ""))).join(":");
+}
+
+export function preferredDashboardLogId(cards = [], selectedId = null) {
+  const selected = cards.find(card => String(card.id) === String(selectedId));
+  if (selected && !selected.isSessionFinished) return selected.id;
+  return cards.find(card => !card.isSessionFinished)?.id || null;
+}
+
+export function projectExecutionCards(executions = [], accounts = [], viewKeys = [], storeCards = [], views = []) {
+  const byAccount = new Map((accounts || []).map(account => [String(account.id), account]));
+  const previews = new Set((viewKeys || []).map(String));
+  return (executions || []).filter(run =>
+    ["entity", "leadgen"].includes(run.kind) && run.taskId && run.runId && run.accountId
+  ).map(run => {
+    const accountId = String(run.accountId);
+    const account = byAccount.get(accountId);
+    const storeCard = storeCards.find(card =>
+      String(card.accountId || card.id) === accountId &&
+      (String(card.taskId || "") === String(run.taskId) ||
+       String(card.entityLeadgenTaskId || "") === String(run.leadgenTaskId || run.taskId)));
+    const defaultView = `${run.kind === "leadgen" ? "douyin" : "entity"}_${accountId}`;
+    const observedView = (views || []).find(view =>
+      String(view.accountId) === accountId && view.runId &&
+      (view.runId === run.runId || view.runId === run.taskId));
+    const viewKey = observedView?.viewKey ||
+      (previews.has(defaultView) ? defaultView : storeCard?.viewKey || defaultView);
+    const stats = run.stats || {};
+    const logs = Array.isArray(run.logs) ? run.logs : [];
+    return {
+      ...storeCard, id: executionCardId(run), accountId, taskId: run.taskId, runId: run.runId,
+      entityLeadgenTaskId: run.kind === "entity" ? run.taskId : run.leadgenTaskId,
+      taskKind: run.kind === "entity" ? "entity_leadgen" : "leadgen",
+      name: account?.name || run.name || storeCard?.name || "",
+      nickname: account?.nickname || run.name || storeCard?.nickname || "",
+      platform: account?.platform || storeCard?.platform || "douyin",
+      sourceTypes: storeCard?.sourceTypes || [], viewKey, logs, executionKind: run.kind,
+      isSessionFinished: false,
+      displayStats: {
+        status: run.stopping ? "stopping" : "running",
+        action: logs.at(-1)?.message || storeCard?.displayStats?.action || "运行中",
+        actionLevel: logs.at(-1)?.level || "normal",
+        videos: Number(stats.videos || 0),
+        entityStats: {collected: Number(stats.leads || 0), duplicates: Number(stats.duplicated || 0),
+          comment: Number(stats.comments || 0), video: Number(stats.videos || 0)},
+      },
+    };
+  });
 }
 
 export function liveStatusText(card) {

@@ -22,6 +22,11 @@ VIDEO = "https://www.douyin.com/video/7400000000000000001"
 OTHER = "https://www.douyin.com/video/7400000000000000002"
 
 
+def test_video_page_commands_allow_time_for_manual_verification():
+    assert browser.TIMEOUTS["inspect-video"] == 8 * 60 * 60
+    assert browser.TIMEOUTS["watch-video"] == 8 * 60 * 60
+
+
 @pytest.fixture
 def isolated(tmp_path, monkeypatch):
     db = tmp_path / "isolated.db"
@@ -63,6 +68,15 @@ def test_all_keywords_and_separators_preserve_phrases():
     assert cfg.words(json.dumps('带"引号"的 phrase', ensure_ascii=False) + '；工作流') == ['带"引号"的 phrase', '工作流']
 
 
+def test_global_keyword_pool_claim_is_split_into_all_search_terms():
+    payload = {"keywords": "智能体开发, 工作流搭建", "useGlobalKeywordPool": True,
+               "accountKeywords": {"a": "本地装修", "b": ""},
+               "enableVideoComment": True, "videoCommentMode": "custom",
+               "videoCommentContent": "这条内容讲得很清楚"}
+    assert cfg.normalize(payload, account_id="a")["keywords"] == ["本地装修"]
+    assert cfg.normalize(payload, account_id="b")["keywords"] == ["智能体开发", "工作流搭建"]
+
+
 def test_video_stay_defaults_match_real_user_pacing():
     """默认停留 8-15 秒（2026-11-20 全网口径：单视频均值 8.2 秒、
     50.35% 用户完整观看 1-10 秒）。设置页填了值仍以设置页为准。"""
@@ -84,24 +98,19 @@ def test_ad_skip_defaults_on_and_accepts_explicit_toggle():
         cfg.normalize({**base, "skipAdVideos": "false"})
 
 
-def test_infer_publish_time_from_comment_ages():
-    """发布时间推断：取最早一条评论（最大 ageMinutes）折算回相对时间。"""
-    from app.execution import leadgen_stream
-    assert leadgen_stream.infer_publish_time([
-        {"ageMinutes": 30}, {"ageMinutes": 4320}, {"ageMinutes": 120}]) == "3天前"
-    assert leadgen_stream.infer_publish_time([{"ageMinutes": 0.5}, {"ageMinutes": 0}]) == "刚刚"
-    assert leadgen_stream.infer_publish_time([{"ageMinutes": 90}]) == "1小时前"
-    assert leadgen_stream.infer_publish_time([{"ageMinutes": 10080 * 3}]) == "3周前"
-    # 没有可解析的时间 → 空串（不猜）
-    assert leadgen_stream.infer_publish_time([{"ageMinutes": None}, {"text": "x"}]) == ""
-    assert leadgen_stream.infer_publish_time([]) == ""
-    assert leadgen_stream.infer_publish_time(None) == ""
+def test_ad_text_filter_requires_clear_disclosure_or_combined_commercial_cues():
+    from app.execution.leadgen_stream import _text_is_ad
+    assert _text_is_ad({"title": "广告 · 新品体验"})
+    assert _text_is_ad({"description": "品牌合作，点击购买这款产品"})
+    assert not _text_is_ad({"title": "今天聊聊品牌发展"})
+    assert not _text_is_ad({"title": "大家觉得这个产品怎么样？"})
 
 
 @pytest.mark.parametrize("change", [
     {"interactionLimit": 0}, {"interactionLimitMin": 3, "interactionLimitMax": 2},
     {"videoMin": 0}, {"intervalMax": float("nan")}, {"likeMin": -1}, {"mainVideoLikePercent": 101},
     {"videoCommentContent": "短"}, {"videoCommentContent": "有效模板正文\n短"},
+    {"videoCommentContent": "文" * 61},
     {"commentTimeFilter": "custom", "commentTimeCustomValue": 366, "commentTimeCustomUnit": "day"},
     {"locationFilterRegions": "广东"}, {"searchSort": "1"}, {"enableWarmup": True},
     {"videoSources": ["live"]}, {"videoSources": ["search", "specific"]},
@@ -112,6 +121,29 @@ def test_invalid_settings_fail_before_any_browser_work(isolated, change):
         flow.preview(db, {**payload, **change})
     assert calls == []
     assert not registry._ACCOUNT_LEASES
+
+
+@pytest.mark.parametrize("field,enabled,mode", [
+    ("videoCommentContent", "enableVideoComment", "videoCommentMode"),
+    ("commentContent", "enableComment", "commentReplyMode"),
+])
+@pytest.mark.parametrize("length", [5, 60])
+def test_custom_comment_templates_accept_five_to_sixty_chars(field, enabled, mode, length):
+    payload = {"keywords": "智能体开发", enabled: True, mode: "custom", field: "文" * length}
+    assert cfg.normalize(payload)[field] == "文" * length
+    assert cfg.inspect(payload)["success"]
+
+
+@pytest.mark.parametrize("field,enabled,mode", [
+    ("videoCommentContent", "enableVideoComment", "videoCommentMode"),
+    ("commentContent", "enableComment", "commentReplyMode"),
+])
+@pytest.mark.parametrize("length", [4, 61])
+def test_custom_comment_templates_reject_outside_five_to_sixty_chars(field, enabled, mode, length):
+    payload = {"keywords": "智能体开发", enabled: True, mode: "custom", field: "文" * length}
+    result = cfg.inspect(payload)
+    assert not result["success"]
+    assert any("每条5到60字" in error for error in result["errors"])
 
 
 @pytest.mark.parametrize("time_value,seconds", [("1y", 31536000), ("1mo", 2592000), ("1w", 604800),
@@ -190,7 +222,7 @@ def test_ai_invalid_length_skips_main_comment_without_stopping_other_actions(iso
                    enableVideoComment=True, videoCommentMode="ai", aiReplyMode=True,
                    enableLike=False, enableComment=False)
     monkeypatch.setattr("app.execution.live_leadgen.generate", lambda *a, **k: {
-        "ok": False, "code": "invalid_length", "reason": "AI评论正文长度为61字，需要10到60字；未发送"})
+        "ok": False, "code": "invalid_length", "reason": "AI评论正文长度为61字，需要5到60字；未发送"})
     account = {"id": "a", "nickname": "测试甲"}
 
     class Check:
@@ -596,6 +628,73 @@ def test_prefill_candidate_keeps_feed_publish_time_for_time_filter(isolated):
         flow.preview(db, {**config, "_prefillCandidate": {}})
 
 
+def test_stream_plan_logs_publish_time_without_repeating_unsent_status(isolated, monkeypatch):
+    from app.execution.leadgen_plan import build
+
+    db, payload, calls, _ = isolated
+    account = {"id": "a", "nickname": "测试甲"}
+    config = {**payload, "videoSources": ["specific"], "specifiedUrls": VIDEO,
+              "recommendVideoTimeFilter": "3d", "_streamMode": True}
+    logs = []
+
+    class Check:
+        def __call__(self):
+            return None
+
+        def stopped(self):
+            return False
+
+    def inspect_video(command, **_):
+        calls.append(command)
+        return {"ok": True, "item": {"title": "旧视频",
+                                     "publishedAt": "2020-01-02T07:30:00Z",
+                                     "publishedText": "2020年1月2日"}}
+
+    monkeypatch.setattr(browser, "execute", inspect_video)
+    result = build(db, config, account, check=Check(), progress=logs.append)
+
+    assert not result["actions"]
+    assert [call["type"] for call in calls] == ["inspect-video"]
+    assert all("尚未发送" not in message for message in logs)
+    assert any("视频发布时间为 2020-01-02 15:30:00，超出筛选范围（近3天）" in message
+               for message in logs)
+
+
+@pytest.mark.parametrize(("search_filter", "should_plan"), [("all", True), ("7d", False)])
+def test_stream_plan_keeps_search_time_filter_when_reading_a_specific_video(
+        isolated, monkeypatch, search_filter, should_plan):
+    from app.execution.leadgen_plan import build
+
+    db, payload, calls, comments = isolated
+    account = {"id": "a", "nickname": "测试甲"}
+    source_config = {**payload, "videoSources": ["search"], "searchVideoTimeFilter": search_filter,
+                     "recommendVideoTimeFilter": "3d"}
+    per_video = {**source_config, "videoSources": ["specific"], "specifiedUrls": VIDEO, "_streamMode": True}
+    logs = []
+
+    class Check:
+        def __call__(self):
+            return None
+
+        def stopped(self):
+            return False
+
+    def inspect_video(command, **_):
+        calls.append(command)
+        return {"ok": True, "item": {"title": "测试视频", "publishedText": "20天前"}}
+
+    monkeypatch.setattr(browser, "execute", inspect_video)
+    result = build(db, per_video, account, check=Check(), progress=logs.append,
+                   comment_cache={VIDEO: {"ok": True, "comments": comments}}, video_time_config=source_config)
+
+    assert bool(result["actions"]) is should_plan
+    assert [call["type"] for call in calls] == ["inspect-video"]
+    if should_plan:
+        assert all("超出筛选范围" not in message for message in logs)
+    else:
+        assert any("视频发布时间为 20天前，超出筛选范围（近7天）" in message for message in logs)
+
+
 def test_config_inspect_reports_title_filter_overlap_and_blocks_total_cancellation(isolated):
     _, payload, _, _ = isolated
     partial = cfg.inspect({**payload, "includeTitleKeywords": "智能体,工作流",
@@ -620,9 +719,23 @@ def test_config_inspect_explains_shared_budget_and_estimates_configured_time(iso
     assert any(item.startswith("互动总上限：") and "3" in item and "5" in item
                for item in report["summary"])
     assert "视频赞、主评、评论赞、回复、私信、关注、分享共用此上限" in report["summary"][3]
-    assert "停留与视频间隔预计：" in report["summary"][-1]
-    assert "600" in report["summary"][-1] and "1020" in report["summary"][-1]
-    assert "不含评论加载/阅读与互动处理时间" in report["summary"][-1]
+    assert "互动间隔配置合计 360–1200秒" in report["summary"][-1]
+    assert "间隔可能被浏览、读评等自然耗时覆盖" in report["summary"][-1]
+    assert "两次互动操作之间" in report["summary"][-2]
+
+
+def test_config_inspect_warns_when_shared_budget_cannot_cover_enabled_action_types(isolated):
+    _, payload, _, _ = isolated
+    underfunded = cfg.inspect({**payload, "interactionLimitMin": 2, "interactionLimitMax": 4,
+                               "enableLike": True, "enableDM": True})
+    assert underfunded["success"]
+    assert any("已启用3类互动动作" in item and "下限仅2次" in item and "仅提示，不阻止启动" in item
+               for item in underfunded["warnings"])
+
+    sufficient = cfg.inspect({**payload, "interactionLimitMin": 3, "interactionLimitMax": 4,
+                              "enableLike": True, "enableDM": True})
+    assert sufficient["success"]
+    assert not any("类互动动作" in item for item in sufficient["warnings"])
 
 
 def test_config_inspect_explains_unsupported_search_filters_and_missing_source_time(isolated):

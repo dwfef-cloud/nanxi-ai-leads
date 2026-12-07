@@ -82,6 +82,15 @@ def video_urls(value):
     return list(dict.fromkeys("https://www.douyin.com/video/" + v for v in ids))
 
 
+def target_video_count(config):
+    source = config["videoSources"][0]
+    if source == "specific":
+        return len(video_urls(config.get("specifiedUrls")))
+    if source in {"search", "hashtag"}:
+        return config["videoMax"] * max(1, len(config["keywords"]))
+    return config["videoMax"]
+
+
 def scope_duration(config, actions):
     duration = (600 + len(actions) * 210
                 + len({a["videoUrl"] for a in actions}) * config.get("stayMax", 0)
@@ -109,8 +118,7 @@ def normalize(payload, *, sample=True, account_id=""):
     config["videoSources"] = sources
     config["skipAdVideos"] = config.get("skipAdVideos", True)
     keyword_value = config.get("keywords")
-    config["keywords"] = ([keyword_value.strip()] if config.get("useGlobalKeywordPool") and isinstance(keyword_value, str)
-                           and keyword_value.strip() else words(keyword_value))
+    config["keywords"] = words(keyword_value)
     # 账号专属关键词：设置页「专属关键词（留空则用全局）」以前只在校验兜底里出现，
     # 实际搜索永远走全局词 —— 填了专属词的账号会被静默忽略；全局留空只填专属词时
     # 又会在 build 里报「此账号尚未领取搜索关键词」。这里按执行账号解析一次。
@@ -243,12 +251,7 @@ def inspect(payload, *, account_id=""):
     except ValueError as exc:
         return {"success": False, "errors": [str(exc)], "warnings": [], "summary": []}
     source = config["videoSources"][0]
-    if source in {"search", "hashtag"}:
-        target_videos = config["videoMax"] * max(1, len(config["keywords"]))
-    elif source == "specific":
-        target_videos = len(video_urls(config.get("specifiedUrls")))
-    else:
-        target_videos = config["videoMax"]
+    target_videos = target_video_count(config)
     budget_min = integer(config.get("interactionLimitMin", 3), "互动总上限最小值", 1, MAX_ACTIONS)
     budget_max = config["interactionLimitMax"]
     if "interactionLimit" in payload:
@@ -286,6 +289,9 @@ def inspect(payload, *, account_id=""):
             warnings.append("标题包含词与排除词有重叠（" + overlap_text + "）；命中排除词的视频仍会跳过")
     if budget_min < target_videos:
         warnings.append(f"互动总上限下限为{budget_min}次，低于目标视频数{target_videos}；互动次数可能先用完，导致部分目标视频没有互动。可提高互动上限下限或减少视频/关键词数量")
+    enabled_action_types = [flag for flag in ACTION_FLAGS if config.get(flag) is True]
+    if len(enabled_action_types) > budget_min:
+        warnings.append(f"已启用{len(enabled_action_types)}类互动动作，但互动总上限下限仅{budget_min}次；所有动作共用此上限，按最低预算执行时无法保证每类动作至少执行一次。此项仅提示，不阻止启动")
     for field, label in PENDING.items():
         if field.startswith("enableVideoComment") and not config.get("enableVideoComment"):
             continue
@@ -298,8 +304,8 @@ def inspect(payload, *, account_id=""):
     if (config.get("commentOnProfileFirstWork") and config.get("enableProfileFirstComment")
             and config.get("videoCommentMode", "ai") == "custom"):
         first_templates = [s.strip() for s in str(config.get("videoCommentContent") or "").splitlines() if s.strip()]
-        if not first_templates or any(not 5 <= len(s.replace("{nickname}", "测试用户")) <= 200 for s in first_templates):
-            errors.append("首作评论沿用主评模板：主评模板需一行一条，每条5到200字")
+        if not first_templates or any(not 5 <= len(s.replace("{nickname}", "测试用户")) <= 60 for s in first_templates):
+            errors.append("首作评论沿用主评模板：主评模板需一行一条，每条5到60字")
     if config.get("commentOnProfileFirstWork") and config.get("enableProfileFirstComment") \
             and config.get("videoCommentMode", "ai") == "ai" and not config.get("aiReplyMode") and not pending_persona:
         warnings.append("未绑定智能体，首作评论将使用主评自定义模板正文")
@@ -320,8 +326,9 @@ def inspect(payload, *, account_id=""):
         fallback = mode is not None and config.get(mode, "ai") == "ai" and config.get("aiReplyMode") is False and not pending_persona
         if config.get(enabled) and (mode is None or config.get(mode) == "custom" or fallback):
             templates = [s.strip() for s in str(config.get(field) or "").splitlines() if s.strip()]
-            if not templates or any(not 5 <= len(s.replace("{nickname}", "测试用户")) <= 200 for s in templates):
-                errors.append(label + "模板需一行一条，每条5到200字")
+            max_length = 60 if enabled in {"enableVideoComment", "enableComment"} else 200
+            if not templates or any(not 5 <= len(s.replace("{nickname}", "测试用户")) <= max_length for s in templates):
+                errors.append(label + f"模板需一行一条，每条5到{max_length}字")
             if fallback:
                 warnings.append(label + "未绑定智能体，本次使用自定义模板正文")
     if config.get("taskMode") == "scrape":
@@ -331,7 +338,7 @@ def inspect(payload, *, account_id=""):
     if config.get("enablePersonaVideoFilter") and not config.get("aiReplyMode") and not pending_persona:
         errors.append("人设视频筛选需要绑定智能体，请绑定后启动或关闭此筛选")
     if config.get("useGlobalKeywordPool"):
-        warnings.append("本次将按顺序逐个处理此账号已领取的关键词")
+        warnings.append("未设置账号专属关键词的账号将依次搜索全部全局关键词")
     if pending_persona:
         warnings.append("所选账号已设置智能体绑定；启动时逐账号核对智能体是否有效，再生成正文")
     if any(config.get(f) for f in ("enableLike", "enableComment", "enableDM", "enableFollow", "enableProfileShare", "enableCommentShare")):
@@ -344,14 +351,15 @@ def inspect(payload, *, account_id=""):
         warnings.append("平台未提供的指标不能视为0或已达标；缺少必需指标的视频会跳过")
     dwell_min = target_videos * config["stayMin"]
     dwell_max = target_videos * config["stayMax"]
-    interval_count = max(0, target_videos - 1)
-    timing_min = dwell_min + interval_count * config["intervalMin"]
-    timing_max = dwell_max + interval_count * config["intervalMax"]
+    interval_count_min = max(0, budget_min - 1)
+    interval_count_max = max(0, budget_max - 1)
+    interaction_wait_min = interval_count_min * config["intervalMin"]
+    interaction_wait_max = interval_count_max * config["intervalMax"]
     warnings.append("点击启动即按本配置顺序浏览目标；失败不算成功，结果待核验时停止且不重发")
     for enabled, prefix, label in (("enableVideoComment", "videoComment", "主评"), ("enableComment", "comment", "回复")):
         cap = prefix[0].upper() + prefix[1:]
         if config.get(enabled) and config.get("enable" + cap + "Expression"):
-            warnings.append(f"{label}GIF按前{config[prefix + 'ExpressionCount']}张顺序轮询，概率{config[prefix + 'AttachmentPercent']}%；平台表情不足会停止准备")
+            warnings.append(f"{label}使用抖音原生GIF，按前{config[prefix + 'ExpressionCount']}张顺序轮询；平台表情不足会停止准备")
         if config.get(enabled) and config.get("enable" + cap + "Mention"):
             warnings.append(f"{label}@账号概率{config[prefix + 'MentionPercent']}%；解析全部配置账号，重名需改用准确抖音号")
     if config.get("enableProfileShare") and config.get("profileShareSaveQr"):
@@ -360,8 +368,8 @@ def inspect(payload, *, account_id=""):
             "summary": ["视频来源：" + SOURCES[source], f"关键词：{len(config['keywords'])}个（完整保留）",
                         f"本次目标视频数：{target_videos}（平台不足或筛选未命中时按实际结果记录）",
                         f"互动总上限：{budget_min}–{budget_max}次；视频赞、主评、评论赞、回复、私信、关注、分享共用此上限",
-                        f"每条视频停留：{config['stayMin']}–{config['stayMax']}秒（按设置区间执行）；视频间隔：{config['intervalMin']}–{config['intervalMax']}秒",
-                        f"停留与视频间隔预计：{timing_min}–{timing_max}秒（不含评论加载/阅读与互动处理时间）"],
+                        f"每条视频停留：{config['stayMin']}–{config['stayMax']}秒；互动间隔：{config['intervalMin']}–{config['intervalMax']}秒（两次互动操作之间，浏览与读评耗时计入间隔）",
+                        f"按互动总上限估算，视频停留合计 {dwell_min}–{dwell_max}秒；互动间隔配置合计 {interaction_wait_min}–{interaction_wait_max}秒（间隔可能被浏览、读评等自然耗时覆盖）"],
             "supportedActions": list(ACTION_FLAGS.values()), "pendingControls": PENDING}
 
 
@@ -458,6 +466,39 @@ def age_seconds(item, now=None):
     return None
 
 
+def publish_time_label(item):
+    value = item.get("publishedAt") or item.get("createTime")
+    beijing = timezone(timedelta(hours=8))
+    try:
+        if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
+            stamp = float(value)
+            if stamp > 1e12:
+                stamp /= 1000
+            return datetime.fromtimestamp(stamp, beijing).strftime("%Y-%m-%d %H:%M:%S")
+        if value:
+            timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if timestamp.tzinfo is not None:
+                return timestamp.astimezone(beijing).strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return str(item.get("publishedText") or "").split("·", 1)[0].strip()[:80] or "未读取到"
+
+
+def publish_window_label(seconds):
+    for unit, divisor in (("天", 86400), ("小时", 3600), ("分钟", 60), ("秒", 1)):
+        if seconds % divisor == 0:
+            return f"近{seconds // divisor}{unit}"
+
+
+def video_time_window(config, source):
+    prefix = {"search": "searchVideoTime", "hashtag": "hashtagVideoTime"}.get(source, "recommendVideoTime")
+    return time_window(config, prefix)
+
+
+def publish_time_outside_message(item, window):
+    return f"视频发布时间为 {publish_time_label(item)}，超出筛选范围（{publish_window_label(window)}）"
+
+
 def count_of(value):
     if isinstance(value, bool) or value is None:
         return None
@@ -469,7 +510,7 @@ def author_excluded(config, name):
     return any(fnmatch.fnmatchcase(str(name or ""), pattern) for pattern in config["excludeAuthorAccounts"])
 
 
-def video_reason(config, item):
+def video_reason(config, item, *, video_time_config=None):
     title = str(item.get("title") or "")
     if not title:
         return "未读到视频标题"
@@ -479,9 +520,8 @@ def video_reason(config, item):
         return "未命中标题包含词"
     if author_excluded(config, item.get("author")):
         return "命中排除作者"
-    prefix = {"search": "searchVideoTime", "hashtag": "hashtagVideoTime"}.get(
-        config["videoSources"][0], "recommendVideoTime")
-    window = time_window(config, prefix)
+    time_config = config if video_time_config is None else video_time_config
+    window = video_time_window(time_config, time_config["videoSources"][0])
     if window is not None:
         age = age_seconds(item)
         if age is None or age > window:
