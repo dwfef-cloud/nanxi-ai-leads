@@ -20,14 +20,11 @@ from app.api import event_bus, ipc_bridge as bridge, task_runner
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     db = tmp_path / "lead_system.db"
-    con = sqlite3.connect(db)
-    con.execute(
-        "CREATE TABLE leads (id TEXT PRIMARY KEY, nickname TEXT, comment TEXT, "
-        "source_keyword TEXT, matched_keywords TEXT, status TEXT, score INTEGER, "
-        "intent_level TEXT, tags TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, "
-        "updated_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-    con.commit()
-    con.close()
+    # 用生产 schema 建库：手写简单 DDL 少列（leads.source 等），
+    # bridge_server 启动/统计一查就 "no such column: source"。
+    from app.db.init import init_db
+
+    init_db(db)
 
     monkeypatch.setattr(event_bus, "EVENTS_DB", tmp_path / "events.db")
     monkeypatch.setattr(bridge, "DB_PATH", db)
@@ -250,10 +247,12 @@ def test_multi_account_task_totals_and_account_names(env):
     from app import leadgen_pools
 
     con = sqlite3.connect(env)
-    con.execute("CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT, nickname TEXT)")
+    # accounts 由 init_db 建好，created_at/updated_at 是 NOT NULL 且无默认值，
+    # 插入时必须显式给时间。
     con.executemany(
-        "INSERT INTO accounts (id, name, nickname) VALUES (?, ?, ?)",
-        [("account-a", "账号甲", "甲"), ("account-b", "账号乙", "乙")],
+        "INSERT INTO accounts (id, name, nickname, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        [("account-a", "账号甲", "甲", "2026-01-01T00:00:00", "2026-01-01T00:00:00"),
+         ("account-b", "账号乙", "乙", "2026-01-01T00:00:00", "2026-01-01T00:00:00")],
     )
     con.commit()
     con.close()

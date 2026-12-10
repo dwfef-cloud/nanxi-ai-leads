@@ -100,20 +100,13 @@ def _make_ctx(tmp_path):
                        name="x", account_id="acc", run_id="r1")
 
 
-LEADS_DDL = """CREATE TABLE IF NOT EXISTS leads (
-    id TEXT PRIMARY KEY, nickname TEXT DEFAULT '', comment TEXT DEFAULT '',
-    source_keyword TEXT DEFAULT '', source TEXT DEFAULT '', source_task_id TEXT DEFAULT '',
-    source_url TEXT DEFAULT '', video_id TEXT DEFAULT '', comment_id TEXT DEFAULT '',
-    comment_user_id TEXT DEFAULT '', comment_time TEXT DEFAULT '', account TEXT DEFAULT '',
-    status TEXT DEFAULT 'collected', score INTEGER DEFAULT 0, intent_level TEXT DEFAULT 'C',
-    platform TEXT DEFAULT 'douyin', created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '')"""
-
-
 def _ensure_leads(db):
-    con = sqlite3.connect(db)
-    con.execute(LEADS_DDL)
-    con.commit()
-    con.close()
+    # 用生产 schema（app/db/schema.sql）建库。原来这里手写精简 DDL，漏了
+    # leads.video 等列，_match_comments 落线索直接 "no column named video"，
+    # 测的是建表语病而不是业务逻辑。
+    from app.db.init import init_db
+
+    init_db(db)
 
 
 def _patch_match(monkeypatch):

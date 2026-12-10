@@ -18,18 +18,11 @@ from app.api import desktop_commands, event_bus, ipc_bridge as bridge, task_runn
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     db = tmp_path / "lead_system.db"
-    con = sqlite3.connect(db)
-    con.execute(
-        "CREATE TABLE leads (id TEXT PRIMARY KEY, nickname TEXT, comment TEXT, "
-        "source_keyword TEXT, source TEXT, source_task_id TEXT, source_url TEXT, "
-        "video TEXT, video_id TEXT, comment_id TEXT, comment_user_id TEXT, "
-        "account TEXT, note TEXT, region TEXT, matched_keywords TEXT, status TEXT, score INTEGER, "
-        "intent_level TEXT, tags TEXT, created_at TEXT, updated_at TEXT)")
-    con.execute(
-        "CREATE TABLE system_settings (category TEXT NOT NULL, key TEXT NOT NULL, "
-        "value TEXT, updated_at TEXT, PRIMARY KEY (category, key))")
-    con.commit()
-    con.close()
+    # 直接用生产 schema 建库，别再手写精简 DDL：手写版漏了 leads.platform 等列，
+    # 采集链路一查就 "no such column: platform"，测的是测试自己的建表语病。
+    from app.db.init import init_db
+
+    init_db(db)
 
     monkeypatch.setattr(event_bus, "EVENTS_DB", tmp_path / "events.db")
     monkeypatch.setattr(bridge, "DB_PATH", db)
