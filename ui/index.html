@@ -27,7 +27,7 @@
     <script src="./navigation-groups.js?v=20261127-lead-management-v1"></script>
     <!-- 行业获客方案库入口：克隆侧栏 nav-item，iframe 嵌入 ./industry-playbook/（不改 bundle）。
          必须在 navigation-groups.js 之后加载，才能读到分组重排后的 order。 -->
-    <script src="./industry-playbook-entry.js?v=20261207-playbook-v3"></script>
+    <script src="./industry-playbook-entry.js?v=20261208-theme-sync-v1"></script>
     <script src="./offline-entry.js?v=20261121-hidden-entry"></script>
     <script src="./model-settings-entry.js?v=20261121-hidden-entry"></script>
     <script src="./live-acceptance-entry.js?v=20261115"></script>
@@ -36,6 +36,9 @@
     <script type="module" src="./assets/index-1pPBwPwk.js?v=20261126-keyword-close-stop-v1"></script>
     <script type="module" src="./assets/LiveDashboardRuntime.js?v=20261124-run-identity-v1"></script>
     <link rel="stylesheet" href="./assets/index-P3z6CmKq.css">
+    <!-- 全局配色：对齐「行业获客方案库」深海军蓝科技风。必须排在打包样式之后，
+         否则 bundle 的 :root 变量会覆盖回来。以后改配色只改这个文件，不动 bundle。 -->
+    <link rel="stylesheet" href="./theme-global.css?v=20261208-global-navy-v1">
   </head>
   <body>
     <div id="app"></div>

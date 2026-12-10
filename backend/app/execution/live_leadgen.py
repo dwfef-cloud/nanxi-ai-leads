@@ -7,7 +7,7 @@ import sqlite3
 import time
 from urllib.error import HTTPError, URLError
 
-from app import ai_personas, leadgen_pools
+from app import ai_personas, leadgen_pools, playbook_library
 from app.api import event_bus
 from app.execution.live_scope import load_scope, signed_command
 from app.execution.persistent_gate import PersistentWriteSafetyGate
@@ -264,7 +264,10 @@ def generate(db_path, payload: dict, candidate: dict) -> dict:
              "当前生成的是视频公开主评，围绕与业务相关的话题自然交流。潜客需求在评论区另行识别；"
              "不能仅因视频标题没有采购需求就认定不适合评论。主题无关、无法写出相关内容或人设明确禁止时仍应跳过。")
     scene += "正文直接回应具体观点或细节，不要描述信息来自哪里；正文严禁出现“评论”二字，也不要写‘有人提到’‘评论区有人说’等转述来源的话。"
+    fewshot = playbook_library.fewshot_block(
+        str(candidate.get("comment") or candidate.get("title") or ""))
     config = {"aiRole": payload.get("aiRole") or "智能体与工作流开发者",
+              "playbookExamples": fewshot,
               "aiGoal": (payload.get("aiGoal") if replying else payload.get("videoGoal") or payload.get("aiGoal"))
                         or "回应视频及评论本身，结合当前业务交流，不留联系方式",
               "aiStyle": payload.get("aiStyle", "") if replying else payload.get("videoStyle") or payload.get("aiStyle", ""),

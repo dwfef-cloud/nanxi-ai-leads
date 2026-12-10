@@ -31,8 +31,10 @@ def test_video_page_commands_allow_time_for_manual_verification():
 def isolated(tmp_path, monkeypatch):
     db = tmp_path / "isolated.db"
     with sqlite3.connect(db) as con:
-        con.execute("CREATE TABLE accounts (id TEXT PRIMARY KEY,nickname TEXT,platform TEXT)")
-        con.executemany("INSERT INTO accounts VALUES (?,?,?)", [("a", "测试甲", "douyin"), ("b", "测试乙", "douyin")])
+        con.execute("CREATE TABLE accounts (id TEXT PRIMARY KEY,name TEXT NOT NULL DEFAULT '',"
+                    "nickname TEXT,platform TEXT,status TEXT NOT NULL DEFAULT 'active')")
+        con.executemany("INSERT INTO accounts (id,nickname,platform) VALUES (?,?,?)",
+                        [("a", "测试甲", "douyin"), ("b", "测试乙", "douyin")])
     calls = []
     comments = [{"commentId": str(123456700 + i), "nickname": "用户" + str(i), "text": "想请教工作流怎么搭建？",
                  "userId": "MS4wLjAB_user" + str(i), "publishedText": "1小时前 · 广东"} for i in range(5)]

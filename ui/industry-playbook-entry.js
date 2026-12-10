@@ -54,6 +54,45 @@
   }
 
   var savedTitle = null;
+
+  /* 主题同步：方案库页面自身写死 data-theme="dark"，宿主切浅色时必须跟着切，
+     否则全局配色会在这一页破口（白壳里嵌一块深色面板）。 */
+  function currentTheme() {
+    var t = document.documentElement.getAttribute("data-theme");
+    if (t === "light" || t === "dark") return t;
+    try {
+      return localStorage.getItem("ui_theme") === "light" ? "light" : "dark";
+    } catch (e) { return "dark"; }
+  }
+
+  function applyFrameTheme(frame) {
+    if (!frame) return;
+    var theme = currentTheme();
+    try {
+      var doc = frame.contentDocument;
+      if (doc && doc.documentElement) {
+        doc.documentElement.setAttribute("data-theme", theme);
+        doc.documentElement.style.colorScheme = theme;
+      }
+    } catch (e) { /* 跨源或未就绪：等 load 事件再试 */ }
+  }
+
+  function watchTheme() {
+    if (window.__PLAYBOOK_THEME_WATCH__) return;
+    window.__PLAYBOOK_THEME_WATCH__ = true;
+    if (window.MutationObserver) {
+      new MutationObserver(function () {
+        var f = document.querySelector("#" + PANE_ID + " iframe");
+        if (f) applyFrameTheme(f);
+      }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    }
+    window.addEventListener("storage", function (e) {
+      if (e.key && e.key !== "ui_theme") return;
+      var f = document.querySelector("#" + PANE_ID + " iframe");
+      if (f) applyFrameTheme(f);
+    });
+  }
+
   function markNav(on) {
     document.body.classList.toggle("playbook-pane-open", !!on);
     var item = document.getElementById(NAV_ID);
@@ -85,9 +124,12 @@
     /* 宿主页在 /ui/ 下：必须用相对路径 */
     var runnerUrl = new URL("./industry-playbook/index.html", window.location.href);
     runnerUrl.searchParams.set("embedded", "1");
+    runnerUrl.searchParams.set("theme", currentTheme());
     frame.src = runnerUrl.href;
     frame.setAttribute("title", "行业获客方案库");
     frame.setAttribute("allow", "clipboard-read; clipboard-write");
+    frame.addEventListener("load", function () { applyFrameTheme(frame); });
+    watchTheme();
 
     pane.appendChild(frame);
     main.appendChild(pane);

@@ -1,7 +1,8 @@
 """D13 AI 评论生成 —— persona 化 + 广告法措辞自检 + 失败即跳过。
 
 规格（DESIGN-DOC §3 M4 / D13）：
-- 评论内容由 AI 生成（persona 化，**禁营销话术模板**）；
+- 评论内容由 AI 生成（persona 化），必须参照系统话术库同类话术的行业视角与信息结构，
+  禁止照抄原文或群发模板（用户约定 2026-12-08）；
 - 内容必须通过本地广告法措辞自检（禁用词 + 形态校验）；
 - LLM 超时/失败：**不降级为模板群发**，返回 None → 该候选跳过
   （同 §0.3.6「宁可不养不可乱养」的取向，宁可不评不可乱评）；
@@ -16,6 +17,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from app import playbook_library
 from app.execution.params import FILTER
 from app.execution.scorer import DEFAULT_PROVIDERS, Provider, default_transport
 
@@ -31,7 +33,11 @@ PERSONA = (
 PROMPT_TEMPLATE = (
     "请以指定人设，针对这条公开评论所在的视频语境，写一条自然的评论回复。\n"
     "严格返回 JSON，不要 markdown 代码块：{\"text\": \"评论内容\"}\n\n"
-    "人设要求：__PERSONA__\n\n"
+    "人设要求：__PERSONA__\n"
+    "视频标题：__VIDEO_TITLE__\n\n"
+    "系统话术库同类场景参考（只学习行业视角、信息结构和语气，"
+    "禁止照抄原文或复用整句，必须结合当前视频与原评论写出新内容）：\n"
+    "__EXAMPLES__\n\n"
     "原评论：__COMMENT__\n"
 )
 
@@ -72,7 +78,10 @@ class AICommentGenerator:
         """生成一条评论。全部供应商失败或产出不自检 → None（跳过，不降级）。"""
         if not str(comment_text or "").strip():
             return None
+        examples = playbook_library.fewshot_block(str(comment_text))
         prompt = PROMPT_TEMPLATE.replace("__PERSONA__", self.persona) \
+                                .replace("__VIDEO_TITLE__", str(video_title or "")[:200]) \
+                                .replace("__EXAMPLES__", examples) \
                                 .replace("__COMMENT__", str(comment_text)[:200])
         attempts: list[str] = []
         for provider in self.providers:
@@ -83,7 +92,7 @@ class AICommentGenerator:
                 body = json.dumps({
                     "model": provider.model,
                     "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.9,
+                    "temperature": 0.7,
                 }, ensure_ascii=False).encode("utf-8")
                 raw = self.transport(
                     provider.endpoint, {"body": body},

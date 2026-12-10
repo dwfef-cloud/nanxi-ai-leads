@@ -1,0 +1,486 @@
+/* ============================================================
+   全局配色 · 对齐「行业获客方案库」
+   ------------------------------------------------------------
+   设计语言：深海军蓝科技风（暗色默认）/ 黑白极简（浅色）
+   来源：ui/industry-playbook/styles.css（页面自身即这套令牌）
+   加载：必须排在 assets/index-*.css 之后（见 ui/index.html）
+   说明：主 bundle 的颜色几乎全部走 CSS 变量，其中大量中间层
+        用 --surface-* / --card-* / --ink-* 的 rgba(15,23,42|30,41,59)
+        写死，这里按「同一透明度、换基色」的方式整体平移到深海军蓝，
+        这样无需改动任何打包产物即可全局换肤。
+   ============================================================ */
+
+/* ---------------- 1. 暗色令牌 ---------------- */
+:root,
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* 品牌与主色 */
+  --primary-color: #2e7dff;
+  --primary-strong: #4b93ff;
+  --primary-soft: rgba(46, 125, 255, .16);
+  --primary-border: rgba(46, 125, 255, .42);
+
+  /* 背景层 */
+  --bg-gradient: linear-gradient(180deg, #0d2f56 0%, #0a2542 42%, #04101f 100%);
+  --bg-dark: #04101f;
+  --bg-app: #04101f;
+  --bg-deep: #04101f;
+  --bg-sidebar: rgba(10, 37, 66, .86);
+  --bg-elevated: #0a2542;
+  --bg-card: rgba(10, 37, 66, .78);
+  --bg-card-glass: rgba(10, 37, 66, .68);
+  --bg-sidebar-glass: rgba(10, 37, 66, .86);
+  --bg-nav-active: rgba(46, 125, 255, .18);
+  --bg-panel: rgba(10, 37, 66, .58);
+  --bg-panel-strong: rgba(10, 37, 66, .78);
+  --bg-panel-solid: rgba(10, 37, 66, .96);
+
+  /* 文字层 */
+  --text-main: #ffffff;
+  --text-strong: #ffffff;
+  --text-secondary: #d6e7fa;
+  --text-secondary-2: #b7d1ed;
+  --text-dim: #9fc0e8;
+  --text-muted: #7798bf;
+
+  /* 强调色 */
+  --accent-cyan: #3fd8ff;
+  --accent-cyan-glow: rgba(63, 216, 255, .34);
+  --accent-blue-soft: #83b5ff;
+  --accent-blue-pale: #bad6ff;
+  --accent-green: #49e0a0;
+  --accent-amber: #ffb547;
+  --accent-amber-soft: #ffd18a;
+  --accent-red: #ff6b6b;
+  --accent-rose: #ff8f9c;
+  --accent-purple: #9d8cff;
+  --accent-purple-soft: #b9adff;
+  --accent-purple-strong: #d9d2ff;
+  --accent-violet-pale: #e2dcff;
+
+  /* 表格操作类动作色 */
+  --action-detail: #3fd8ff;
+  --action-config: #9d8cff;
+  --action-copy: #49e0a0;
+  --action-log: #9fc0e8;
+  --action-monitor: #ffb547;
+  --action-restart: #4b93ff;
+
+  /* 边框层：统一带蓝调的发丝线 */
+  --border-subtle: rgba(120, 180, 255, .14);
+  --border-soft: rgba(120, 180, 255, .18);
+  --border-medium: rgba(120, 180, 255, .22);
+  --border-strong: rgba(120, 180, 255, .28);
+  --border-stronger: rgba(120, 180, 255, .34);
+  --border-heavy: rgba(120, 180, 255, .40);
+  --border-glass: rgba(120, 180, 255, .28);
+  --border-sidebar: rgba(120, 180, 255, .22);
+
+  /* 覆盖层（原有白色透明，改为淡蓝透明） */
+  --overlay-01: rgba(120, 180, 255, .02);
+  --overlay-02: rgba(120, 180, 255, .03);
+  --overlay-03: rgba(120, 180, 255, .04);
+  --overlay-04: rgba(120, 180, 255, .05);
+  --overlay-05: rgba(120, 180, 255, .07);
+  --overlay-06: rgba(120, 180, 255, .08);
+  --overlay-08: rgba(120, 180, 255, .10);
+  --overlay-09: rgba(120, 180, 255, .11);
+  --overlay-10: rgba(120, 180, 255, .12);
+  --overlay-12: rgba(120, 180, 255, .15);
+  --overlay-15: rgba(120, 180, 255, .18);
+  --overlay-20: rgba(120, 180, 255, .24);
+  --overlay-30: rgba(2, 12, 26, .34);
+  --overlay-40: rgba(2, 12, 26, .44);
+
+  /* 中间层：基色从 slate 平移到深海军蓝 */
+  --surface-20: rgba(4, 16, 31, .20);
+  --surface-24: rgba(4, 16, 31, .24);
+  --surface-28: rgba(4, 16, 31, .28);
+  --surface-30: rgba(4, 16, 31, .30);
+  --surface-35: rgba(4, 16, 31, .35);
+  --surface-40: rgba(4, 16, 31, .40);
+  --surface-42: rgba(4, 16, 31, .42);
+  --surface-45: rgba(4, 16, 31, .45);
+  --surface-48: rgba(4, 16, 31, .48);
+  --surface-50: rgba(4, 16, 31, .50);
+  --surface-55: rgba(4, 16, 31, .55);
+  --surface-56: rgba(4, 16, 31, .56);
+  --surface-60: rgba(4, 16, 31, .60);
+  --surface-65: rgba(4, 16, 31, .65);
+  --surface-70: rgba(4, 16, 31, .70);
+  --surface-72: rgba(4, 16, 31, .72);
+  --surface-75: rgba(4, 16, 31, .75);
+  --surface-80: rgba(4, 16, 31, .80);
+  --surface-85: rgba(4, 16, 31, .85);
+  --surface-90: rgba(4, 16, 31, .90);
+  --surface-95: rgba(4, 16, 31, .95);
+  --surface-96: rgba(4, 16, 31, .96);
+  --surface-98: rgba(4, 16, 31, .98);
+
+  --card-20: rgba(10, 37, 66, .20);
+  --card-25: rgba(10, 37, 66, .25);
+  --card-30: rgba(10, 37, 66, .30);
+  --card-40: rgba(10, 37, 66, .40);
+  --card-45: rgba(10, 37, 66, .45);
+  --card-50: rgba(10, 37, 66, .50);
+  --card-55: rgba(10, 37, 66, .55);
+  --card-60: rgba(10, 37, 66, .60);
+  --card-65: rgba(10, 37, 66, .65);
+  --card-70: rgba(10, 37, 66, .70);
+  --card-80: rgba(10, 37, 66, .80);
+  --card-90: rgba(10, 37, 66, .90);
+  --card-98: rgba(10, 37, 66, .98);
+
+  /* 阴影 */
+  --shadow-soft: 0 4px 16px rgba(2, 12, 28, .34);
+  --shadow-1: 0 4px 16px rgba(2, 12, 28, .34);
+  --shadow-2: 0 14px 40px rgba(2, 12, 28, .50);
+  --shadow-3: 0 28px 70px rgba(2, 12, 28, .62);
+  --shadow-primary: 0 4px 16px rgba(46, 125, 255, .34);
+
+  /* 氛围 */
+  --grid-line: rgba(63, 216, 255, .11);
+  --ambient-glow: rgba(46, 125, 255, .16);
+  --particle-color: rgba(63, 216, 255, .38);
+
+  /* 滚动条 / Logo / 主题开关 */
+  --scrollbar-thumb: rgba(120, 180, 255, .22);
+  --scrollbar-thumb-hover: rgba(120, 180, 255, .38);
+  --logo-gradient-from: #ffffff;
+  --logo-gradient-to: #3fd8ff;
+  --theme-toggle-bg: rgba(63, 216, 255, .06);
+  --theme-toggle-border: rgba(120, 180, 255, .24);
+  --theme-toggle-hover: rgba(63, 216, 255, .12);
+}
+
+/* ---------------- 2. 氛围层：渐变底 + 透视网格 + 环境光晕 ---------------- */
+html[data-theme="dark"] body,
+html[data-theme="dark"] #app {
+  background: var(--bg-gradient);
+  background-attachment: fixed;
+  color: var(--text-main);
+}
+
+html[data-theme="dark"] .app-container,
+html[data-theme="dark"] .main-content {
+  background: transparent;
+}
+
+html[data-theme="dark"] .main-content {
+  position: relative;
+  isolation: isolate;
+}
+
+html[data-theme="dark"] .main-content::before,
+html[data-theme="dark"] .main-content::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+}
+
+html[data-theme="dark"] .main-content::before {
+  left: -8%;
+  right: -8%;
+  bottom: -22%;
+  height: 58%;
+  background-image:
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+  background-size: 52px 52px;
+  transform: perspective(420px) rotateX(62deg);
+  transform-origin: center bottom;
+  -webkit-mask-image: linear-gradient(to top, rgba(0, 0, 0, .82), transparent 88%);
+  mask-image: linear-gradient(to top, rgba(0, 0, 0, .82), transparent 88%);
+}
+
+html[data-theme="dark"] .main-content::after {
+  inset: 4% 2% 8% auto;
+  width: min(54%, 760px);
+  background:
+    radial-gradient(ellipse at 70% 15%, var(--ambient-glow), transparent 68%),
+    radial-gradient(circle at 14px 18px, var(--particle-color) 1px, transparent 2px),
+    radial-gradient(circle at 64px 72px, var(--particle-color) 1px, transparent 2px),
+    radial-gradient(circle at 110px 36px, var(--particle-color) 1px, transparent 2px);
+  background-size: auto, 144px 128px, 144px 128px, 144px 128px;
+  opacity: .5;
+  animation: theme-ambient-drift 12s ease-in-out infinite alternate;
+}
+
+@keyframes theme-ambient-drift {
+  from { opacity: .34; transform: translateY(0); }
+  to   { opacity: .58; transform: translateY(-10px); }
+}
+
+/* ---------------- 3. 侧栏 / 顶栏 ---------------- */
+html[data-theme="dark"] .sidebar {
+  background: var(--bg-sidebar-glass);
+  border-right-color: var(--border-sidebar);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+
+/* 侧栏导航：选中态改为青色 + 左侧发光竖条（对齐方案库页） */
+html[data-theme="dark"] .nav-item.active {
+  background: var(--bg-nav-active);
+  color: var(--accent-cyan);
+  box-shadow: inset 2px 0 0 var(--accent-cyan), 0 0 18px rgba(63, 216, 255, .22);
+}
+
+html[data-theme="dark"] .nav-item:hover:not(.active):not(.disabled) {
+  background: rgba(46, 125, 255, .10);
+  color: var(--text-main);
+}
+
+html[data-theme="dark"] .app-header {
+  background: var(--surface-80);
+  border-bottom-color: var(--border-subtle);
+}
+
+/* ---------------- 4. 卡片 / 面板 / 表格 / 弹层 ---------------- */
+html[data-theme="dark"] .ant-card,
+html[data-theme="dark"] .glass-panel,
+html[data-theme="dark"] .editor-glass-card,
+html[data-theme="dark"] .glass-nested-box {
+  background: var(--bg-card-glass);
+  border-color: var(--border-glass);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+html[data-theme="dark"] .ant-card {
+  box-shadow: var(--shadow-soft);
+}
+
+html[data-theme="dark"] .ant-table-thead > tr > th {
+  background: var(--table-head);
+  color: var(--text-secondary);
+  border-bottom-color: var(--border-soft);
+}
+
+/* 表格本体用不透明海军蓝：固定列（操作列）与表体必须同色，否则横向滚动时
+   会出现一条明显的接缝色块。部分组件样式给固定列写了 !important 的 --bg-app，
+   这里用更高特异性的选择器统一拉回同一底色。 */
+html[data-theme="dark"] {
+  --table-body: #0a2440;
+  --table-head: #0c2b4c;
+  --table-body-hover: #0d2b4f;
+}
+
+html[data-theme="dark"] .ant-table,
+html[data-theme="dark"] .ant-table-container,
+html[data-theme="dark"] .ant-table-content,
+html[data-theme="dark"] .ant-table-body,
+html[data-theme="dark"] .ant-table-tbody {
+  background: var(--table-body);
+}
+
+html[data-theme="dark"] .ant-table-wrapper .ant-table-tbody > tr > td.ant-table-cell-fix-right,
+html[data-theme="dark"] .ant-table-wrapper .ant-table-tbody > tr > td.ant-table-cell-fix-left {
+  background: var(--table-body) !important;
+}
+
+html[data-theme="dark"] .ant-table-wrapper .ant-table-thead > tr > th.ant-table-cell-fix-right,
+html[data-theme="dark"] .ant-table-wrapper .ant-table-thead > tr > th.ant-table-cell-fix-left {
+  background: var(--table-head) !important;
+}
+
+/* 表头统一底色：各页面自己的 thead 底色深浅不一，会切出一条明显色块 */
+html[data-theme="dark"] .ant-table-wrapper .ant-table-thead > tr > th {
+  background: var(--table-head) !important;
+}
+
+html[data-theme="dark"] .ant-table-wrapper .ant-table-tbody > tr:hover > td.ant-table-cell-fix-right,
+html[data-theme="dark"] .ant-table-wrapper .ant-table-tbody > tr:hover > td.ant-table-cell-fix-left,
+html[data-theme="dark"] .ant-table-wrapper .ant-table-tbody > tr.ant-table-row-hover > td.ant-table-cell-fix-right,
+html[data-theme="dark"] .ant-table-wrapper .ant-table-tbody > tr.ant-table-row-hover > td.ant-table-cell-fix-left {
+  background: var(--table-body-hover) !important;
+}
+
+html[data-theme="dark"] .ant-table-tbody > tr > td {
+  border-bottom-color: var(--border-subtle);
+}
+
+html[data-theme="dark"] .ant-table-tbody > tr:hover > td,
+html[data-theme="dark"] .ant-table-tbody > tr.ant-table-row-hover > td {
+  background: rgba(46, 125, 255, .08) !important;
+}
+
+html[data-theme="dark"] .ant-modal-content,
+html[data-theme="dark"] .ant-drawer-content,
+html[data-theme="dark"] .ant-popover-inner,
+html[data-theme="dark"] .ant-select-dropdown,
+html[data-theme="dark"] .ant-dropdown-menu {
+  background: var(--bg-panel-solid);
+  border-color: var(--border-glass);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+
+/* ---------------- 5. 按钮 / 输入 / 标签 ---------------- */
+html[data-theme="dark"] .ant-btn-primary {
+  background: var(--primary-color);
+  border-color: var(--primary-color);
+  box-shadow: var(--shadow-primary);
+  /* 部分页面按钮文字被算成暗蓝，落在主色底上几乎看不见，这里钉死白字 */
+  color: #ffffff !important;
+}
+
+html[data-theme="dark"] .ant-btn-primary > span,
+html[data-theme="dark"] .ant-btn-primary > span > span {
+  color: #ffffff !important;
+}
+
+html[data-theme="dark"] .ant-btn-primary:hover,
+html[data-theme="dark"] .ant-btn-primary:focus {
+  background: var(--primary-strong);
+  border-color: var(--primary-strong);
+}
+
+html[data-theme="dark"] .ant-btn-default {
+  background: var(--bg-elevated);
+  border-color: var(--border-medium);
+  color: var(--text-secondary);
+}
+
+html[data-theme="dark"] .ant-btn-default:hover {
+  border-color: var(--primary-border);
+  color: var(--accent-cyan);
+}
+
+html[data-theme="dark"] .ant-input,
+html[data-theme="dark"] .ant-input-affix-wrapper,
+html[data-theme="dark"] .ant-select-selector,
+html[data-theme="dark"] .ant-picker {
+  background: var(--bg-elevated) !important;
+  border-color: var(--border-medium) !important;
+  color: var(--text-main) !important;
+}
+
+html[data-theme="dark"] .ant-input:focus,
+html[data-theme="dark"] .ant-input-affix-wrapper-focused,
+html[data-theme="dark"] .ant-input-affix-wrapper:focus-within {
+  border-color: var(--primary-border) !important;
+  box-shadow: 0 0 0 3px var(--primary-soft) !important;
+}
+
+html[data-theme="dark"] .ant-pagination-item-active {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+}
+
+html[data-theme="dark"] .ant-pagination-item-active a {
+  color: var(--accent-cyan);
+}
+
+html[data-theme="dark"] .accent-cyan,
+html[data-theme="dark"] .keyword-highlight {
+  color: var(--accent-cyan);
+  text-shadow: 0 0 12px var(--accent-cyan-glow);
+}
+
+/* ---------------- 5.1 兜底：早期页面把浅色主题的深灰写死了 ----------------
+   #475569 / #64748b 在深海军蓝底上几乎不可读（空态、终端日志时间、禁用态），
+   统一提到 --text-muted / --text-dim 一档。 */
+html[data-theme="dark"] .empty-preview,
+html[data-theme="dark"] .empty-terminal,
+html[data-theme="dark"] .empty-state,
+html[data-theme="dark"] .no-status,
+html[data-theme="dark"] .trigger-off,
+html[data-theme="dark"] .action-icon,
+html[data-theme="dark"] .terminal-line .time {
+  color: var(--text-muted) !important;
+}
+
+html[data-theme="dark"] .empty-preview *,
+html[data-theme="dark"] .empty-terminal * {
+  color: var(--text-muted) !important;
+}
+
+/* 空态容器原本用 opacity 压暗，深底上会糊成一片，这里恢复实色 */
+html[data-theme="dark"] .empty-preview,
+html[data-theme="dark"] .empty-terminal,
+html[data-theme="dark"] .empty-state {
+  opacity: 1 !important;
+}
+
+/* ---------------- 6. 浅色：黑白极简（对齐方案库浅色） ---------------- */
+html[data-theme="light"] {
+  --primary-color: #171717;
+  --primary-strong: #333333;
+  --primary-soft: rgba(17, 17, 17, .07);
+  --primary-border: rgba(17, 17, 17, .16);
+
+  --bg-gradient: #ffffff;
+  --bg-dark: #ffffff;
+  --bg-app: #ffffff;
+  --bg-deep: #f6f6f6;
+  --bg-sidebar: #f0f0f0;
+  --bg-elevated: #ffffff;
+  --bg-card: #ffffff;
+  --bg-panel: rgba(255, 255, 255, .92);
+  --bg-panel-strong: rgba(255, 255, 255, .96);
+  --bg-panel-solid: #ffffff;
+
+  --text-main: #171717;
+  --text-strong: #111111;
+  --text-secondary: #292929;
+  --text-secondary-2: #4a4a4a;
+  --text-dim: #565656;
+  --text-muted: #737373;
+
+  --accent-cyan: #5b5b5b;
+  --accent-cyan-glow: rgba(0, 0, 0, .08);
+  --accent-green: #0f8f78;
+  --accent-amber: #9a6b0b;
+  --accent-red: #c43d3d;
+
+  --border-subtle: rgba(0, 0, 0, .07);
+  --border-soft: rgba(0, 0, 0, .09);
+  --border-medium: rgba(0, 0, 0, .12);
+  --border-strong: rgba(0, 0, 0, .16);
+  --border-stronger: rgba(0, 0, 0, .19);
+  --border-heavy: rgba(0, 0, 0, .23);
+
+  --logo-gradient-from: #171717;
+  --logo-gradient-to: #5b5b5b;
+  --shadow-soft: 0 2px 10px rgba(0, 0, 0, .05);
+  --shadow-primary: 0 4px 16px rgba(0, 0, 0, .12);
+}
+
+html[data-theme="light"] .sidebar {
+  background: #f0f0f0;
+  border-right-color: rgba(0, 0, 0, .08);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+html[data-theme="light"] .nav-item.active {
+  background: #e5e5e5;
+  color: #171717;
+  box-shadow: inset 2px 0 0 #171717;
+}
+
+html[data-theme="light"] .nav-item:hover:not(.active):not(.disabled) {
+  background: rgba(0, 0, 0, .045);
+  color: #171717;
+}
+
+html[data-theme="light"] .ant-btn-primary {
+  background: #171717;
+  border-color: #171717;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .ant-btn-primary:hover,
+html[data-theme="light"] .ant-btn-primary:focus {
+  background: #333333;
+  border-color: #333333;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="dark"] .main-content::after {
+    animation: none;
+  }
+}

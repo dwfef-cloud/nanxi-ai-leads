@@ -10,8 +10,15 @@
     // 只切换一个 data 属性，样式层据此收起自身侧栏/顶栏，避免与主系统双层导航。
     (function () {
       try {
-        if (new URLSearchParams(location.search).get("embedded") === "1") {
+        var params = new URLSearchParams(location.search);
+        if (params.get("embedded") === "1") {
           document.documentElement.setAttribute("data-embedded", "1");
+        }
+        // 主题跟随宿主：?theme=light|dark（宿主注入），独立打开时回落 dark。
+        var theme = params.get("theme");
+        if (theme === "light" || theme === "dark") {
+          document.documentElement.setAttribute("data-theme", theme);
+          document.documentElement.style.colorScheme = theme;
         }
       } catch (e) { /* 老浏览器忽略 */ }
     })();
@@ -67,6 +74,14 @@
       </header>
 
       <div class="content">
+        <!-- 系统数据接入状态条：嵌入模式与独立模式都可见 -->
+        <div class="system-strip" id="system-strip">
+          <span class="sys-dot" id="sys-dot" aria-hidden="true"></span>
+          <span id="sys-source">正在连接系统数据…</span>
+          <span class="sys-spacer"></span>
+          <button class="sys-btn" id="sync-playbook" type="button">全量接入系统话术库</button>
+        </div>
+
         <section class="view active" id="view-overview" data-view="overview" aria-labelledby="view-title">
           <div class="hero-grid">
             <article class="hero-panel panel reveal">
@@ -257,6 +272,6 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="data/data.js"></script>
-  <script src="app.js?v=20261207-persona-v1"></script>
+  <script src="app.js?v=20261208-system-sync-v1"></script>
 </body>
 </html>

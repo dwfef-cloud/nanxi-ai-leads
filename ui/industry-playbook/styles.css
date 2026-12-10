@@ -719,3 +719,29 @@ html[data-embedded="1"] .reveal {
   opacity: 1 !important;
   transform: none !important;
 }
+
+/* ── 系统数据接入状态条（2026-12-08）──────────────────────────────────── */
+.system-strip {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 14px; margin: 0 0 18px;
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+  font-family: var(--font-mono); font-size: 11px; color: var(--text-dim);
+  letter-spacing: .02em;
+}
+.system-strip #sys-source { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sys-dot { width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--accent-cyan); box-shadow: 0 0 10px var(--accent-cyan); }
+.sys-dot.off { background: #e8a34a; box-shadow: 0 0 10px #e8a34a; }
+.sys-spacer { flex: 1 1 auto; }
+.sys-btn {
+  flex: none; padding: 6px 12px; border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong); background: transparent;
+  color: var(--accent-cyan); font-size: 11px; font-family: var(--font-mono);
+  cursor: pointer; transition: background .18s ease, border-color .18s ease;
+}
+.sys-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent-cyan) 14%, transparent); }
+.sys-btn:disabled { opacity: .55; cursor: wait; }
+html[data-theme="light"] .system-strip { background: rgba(255,255,255,.85); color: #555; }
+html[data-theme="light"] .sys-btn { color: #1668c7; }
+html[data-embedded="1"] .system-strip { margin-bottom: 16px; }

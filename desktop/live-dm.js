@@ -9,12 +9,68 @@ const {trace}=require('./diag-log');
  * recipient_profile_not_verified，分不清是 页面没到 / 昵称对不上 / 按钮有多个 /
  * 按钮点不中（被遮挡）。2026-11-18 真机就是「关注能成、私信必定 not_verified」，
  * 只凭返回码完全没法判断卡在哪一条。
+ *
+ * 2026-12-08 补充：diag 以前直接 JSON.stringify(payload)，evaluate 抛错或返回
+ * undefined 时日志只有半个 tag，等于没有取证。这里统一兜底成可读字符串。
  */
 function diag(tag,payload) {
-  try{console.error('['+tag+']',JSON.stringify(payload));}catch(_){}
-  try{trace(tag,JSON.stringify(payload));}catch(_){}
+  let text;
+  try{text=JSON.stringify(payload===undefined?null:payload);}catch(_){text='"<unserializable>"';}
+  if(typeof text!=='string')text=String(text);
+  try{console.error('['+tag+']',text);}catch(_){}
+  try{trace(tag,text);}catch(_){}
 }
 const profileUrl=id=>/^[A-Za-z0-9_-]{6,160}$/.test(String(id||''))?'https://www.douyin.com/user/'+id:'';
+
+// 抖音 PC 私信输入框改过几轮：textarea[placeholder*=消息]、contenteditable（无 role）、
+// slate editor、新版的圆角 div 都有出现。只按一种写死会让「编辑器明明在眼前」却判 0 个。
+const EDITOR_SEL = [
+  'textarea[placeholder*="消息"]','textarea[placeholder*="发送"]',
+  'input[placeholder*="消息"]','input[placeholder*="发送"]',
+  '[contenteditable="true"]','[contenteditable="plaintext-only"]',
+  '[role="textbox"]','[data-slate-editor="true"]'
+].join(',');
+
+// 生成期注入到页面脚本里的公共片段：可见性、昵称归一化、可点击坐标。
+// norm 去掉空白/零宽字符/标点/emoji，让「程 程程 👍」与「程程」能对上。
+const COMMON_JS = `
+    const visible=e=>{try{const r=e.getBoundingClientRect();
+      const h=typeof innerHeight!=='undefined'?innerHeight:100000;
+      return r.width>8&&r.height>8&&r.top>=0&&r.bottom<=h;}catch(_){return false;}};
+    const norm=s=>String(s||'').replace(/[\\s\\u200b-\\u200d\\ufeff]/g,'')
+      .replace(/[\\p{P}\\p{S}]/gu,'').toLowerCase();
+    const point=e=>{if(!e)return null;try{
+      if(e.disabled)return null;
+      const ga=e.getAttribute?e.getAttribute('aria-disabled'):null;
+      if(ga==='true')return null;
+      const r=e.getBoundingClientRect();
+      if(r.width<8||r.height<8)return null;
+      return {x:r.left+r.width/2,y:r.top+r.height/2};
+    }catch(_){return null;}};
+    const label=e=>String((e.innerText||'')+' '+(e.getAttribute&&e.getAttribute('aria-label')||'')+' '
+      +(e.getAttribute&&e.getAttribute('data-e2e')||'')+' '+(e.getAttribute&&e.getAttribute('title')||'')+' '
+      +(e.className||'')).toLowerCase();
+`;
+
+// 从编辑器向上找私信抽屉。不依赖 class 名：抖音用 CSS Modules 生成的
+// componentsRightPanel* 系列。按「右侧抽屉的量级」锁定并取最外层满足者，
+// 收件人头部在 inputArea 的兄弟节点里，只取最内层拿不到。
+// 2026-12-08：宽度下限放宽到 200（窄抽屉）、高度下限 160；并加一层兜底，
+// 避免新版抽屉尺寸变化后 panel 直接为 null。
+const PANEL_FIND_JS = `
+    let panel=null;
+    if(editor)for(let n=editor.parentElement;n&&n!==document.body;n=n.parentElement){
+      const pr=n.getBoundingClientRect();
+      if(pr.width<200||pr.width>720||pr.height<160)continue;
+      panel=n;
+    }
+    if(!panel&&editor){
+      let n=editor;
+      for(let i=0;i<5&&n.parentElement&&n.parentElement!==document.body;i++)n=n.parentElement;
+      if(n&&n.getBoundingClientRect().width<=960)panel=n;
+    }
+`;
+
 function profileProbe(command,nickname) {
   return `(() => {
     const expected=${JSON.stringify(command.commentAuthor)},nickname=${JSON.stringify(nickname)};
@@ -22,13 +78,19 @@ function profileProbe(command,nickname) {
     if(document.querySelector('#login-pannel,#captcha_container,[data-e2e="verify-dialog"]'))return null;
     const self=Array.from(document.querySelectorAll('header [class*="userMenuPanel"]')).map(e=>e.textContent||'').join(' ');
     if(!self.startsWith(nickname+'关注'))return null;
+    // 昵称带空格/emoji 时精确相等会失败（评论里抓到的昵称常带表情）。
+    // 保留精确匹配，另加归一化匹配兜底：去空白/标点/emoji 后互相包含即算同一人。
     const titles=Array.from(document.querySelectorAll('h1,[data-e2e="user-title"]'));
-    if(!titles.some(e=>(e.innerText||'').trim()===expected))return null;
+    const plain=s=>String(s||'').replace(/[\\s\\u200b-\\u200d\\ufeff]/g,'').replace(/[\\p{P}\\p{S}]/gu,'').toLowerCase();
+    const titleOk=titles.some(e=>{const t=String(e.innerText||'').trim();
+      if(t===expected)return true;
+      const a=plain(t),b=plain(expected);
+      return b.length>=2&&(a===b||a.includes(b)||b.includes(a));});
+    if(!titleOk)return null;
     // 抖音主页会同时挂一个 0×0 的隐藏「私信」节点（预置菜单/骨架），
     // 按全局唯一判定会让每一次私信都判 not_verified —— 2026-11-18 真机：
     // dmButtons=[{88×33,hit},{0×0}]，dmCount=2，而「关注」那边只有一个按钮所以一直正常。
-    // 这里先按可见尺寸过滤，再要求恰好一个；不放宽成「取第一个」——
-    // 真要出现两个可见同名按钮，那是有歧义的页面，应该停下来等人看。
+    // 这里先按可见尺寸过滤，再要求恰好一个；不放宽成「取第一个」。
     const buttons=Array.from(document.querySelectorAll('button,[role="button"]'))
       .filter(e=>{const r=e.getBoundingClientRect();return r.width>8&&r.height>8;})
       .filter(e=>(e.innerText||'').trim()==='私信');
@@ -58,109 +120,167 @@ function dmDiagProbe(command,nickname) {
       self:String(self).slice(0,140),
       dmButtons:dm, dmCount:dm.length,
       ready:document.readyState,
+      privateAccount:/私密账号/.test(String(document.body?.innerText||'')),
       loginWall:!!document.querySelector('#login-pannel'),
       verify:!!document.querySelector('#captcha_container,[data-e2e="verify-dialog"]')
     };
   })()`;
 }
 /**
- * 聊天面板核验失败时的取证：逐条回答「编辑器/面板/头部/收件人链接/发送」哪一条没过。
- * 只读，不发任何内容。
+ * 聊天面板核验失败时的取证（2026-12-08 增强）：逐条把新版页面结构摊开，
+ * 编辑器数量、面板尺寸、收件人链接/标题、发送按钮、私密账号标记都留下，
+ * 不再出现「日志只有 tag 没有内容」的情况。只读，不发任何内容。
  */
 function chatDiagProbe(command,nickname) {
   return `(() => {
     const target=${JSON.stringify(profileUrl(command.recipientId))},name=${JSON.stringify(command.commentAuthor)};
-    const visible=e=>{const r=e.getBoundingClientRect();return r.width>8&&r.height>8&&r.top>=0&&r.bottom<=innerHeight;};
-    const self=Array.from(document.querySelectorAll('header [class*="userMenuPanel"]')).map(e=>e.textContent||'').join(' ');
-    const editorSel='textarea[placeholder*="消息"],[contenteditable="true"][role="textbox"],[contenteditable="true"][data-slate-editor="true"]';
-    const all=Array.from(document.querySelectorAll(editorSel));
-    const vis=all.filter(visible);
-    const editor=vis[0]||null;
+${COMMON_JS}
+    const width=typeof innerWidth!=='undefined'?innerWidth:1000;
+    const all=Array.from(document.querySelectorAll(${JSON.stringify(EDITOR_SEL)})).filter(visible);
+    const right=all.filter(e=>e.getBoundingClientRect().left>width*0.45);
+    const editors=right.length===1?right:all;
+    const editor=editors.length===1?editors[0]:null;
 ${PANEL_FIND_JS}
-    const links=panel?Array.from(panel.querySelectorAll('a[href*="/user/"]')).map(a=>({href:a.href.split('?')[0],text:(a.innerText||'').trim(),hrefOk:a.href.split('?')[0]===target,textOk:(a.innerText||'').trim()===name})):[];
-    const sends=panel?Array.from(panel.querySelectorAll('button,[role="button"]')).filter(e=>visible(e)&&(e.innerText||e.getAttribute('aria-label')||'').trim()==='发送').length:0;
-    const pr=panel?.getBoundingClientRect();
-    const headers=panel?Array.from(panel.querySelectorAll('h1,h2,h3,[role="heading"],[class*="header"],[class*="Header"]'))
-      .filter(e=>visible(e)&&e.getBoundingClientRect().top>=pr.top-4&&e.getBoundingClientRect().bottom<=pr.top+140)
-      .map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()).filter(Boolean).slice(0,8):[];
-    // 编辑器祖先链：定位失败时最想知道的是「真正的面板长什么样、有多宽」。
+    const pr=panel?panel.getBoundingClientRect():null;
+    const links=panel?Array.from(panel.querySelectorAll('a[href*="/user/"]')).filter(visible)
+      .map(a=>({href:a.href.split('?')[0],text:(a.innerText||'').trim(),hrefOk:a.href.split('?')[0]===target})):[];
+    const er=editor?editor.getBoundingClientRect():null;
+    const headers=panel&&er?Array.from(panel.querySelectorAll('*')).filter(visible)
+      .filter(e=>{const r=e.getBoundingClientRect();return r.bottom<=er.top+6&&r.top>=pr.top-8;})
+      .map(e=>String(e.innerText||e.textContent||'').replace(/\\s+/g,' ').trim())
+      .filter(t=>t&&t.length<=60).slice(0,12):[];
+    const btns=panel?Array.from(panel.querySelectorAll('button,[role="button"],[data-e2e]')).filter(visible)
+      .map(b=>({tag:b.tagName,txt:label(b).slice(0,60),x:Math.round(b.getBoundingClientRect().left)})):[];
     const chain=[];
-    if(editor)for(let n=editor.parentElement;n&&n!==document.body&&chain.length<6;n=n.parentElement){
+    if(editor)for(let n=editor.parentElement;n&&n!==document.body&&chain.length<7;n=n.parentElement){
       const r=n.getBoundingClientRect();
       chain.push(Math.round(r.width)+'x'+Math.round(r.height)+'|'+String(n.className||'').slice(0,40));
     }
-    const panelBtns=panel?Array.from(panel.querySelectorAll('button,[role="button"]')).slice(0,10)
-      .map(b=>(b.innerText||b.getAttribute('aria-label')||'').trim()).filter(Boolean):[];
-    return {url:location.href.slice(0,120), expectTarget:target,
-      selfOk:self.startsWith(${JSON.stringify(nickname)}+'关注'),
-      editorsTotal:all.length, editorsVisible:vis.length,
-      editorTag:editor?editor.tagName.toLowerCase():'', editorPlaceholder:editor?(editor.getAttribute('placeholder')||''):'',
-      panelFound:!!panel, panelSize:panel?(Math.round(panel.getBoundingClientRect().width)+'x'+Math.round(panel.getBoundingClientRect().height)):'',
-      recipientLinks:links.slice(0,3), sendButtons:sends,
-      recipientHeaderCandidates:headers,
-      panelButtons:panelBtns, ancestorChain:chain,
-      panelSize2:panel?(Math.round(panel.getBoundingClientRect().width)+'x'+Math.round(panel.getBoundingClientRect().height)):'',
-      panelLinkCount:panel?panel.querySelectorAll('a[href*="/user/"]').length:0,
-      panelText:panel?String(panel.innerText||'').replace(/\s+/g,' ').slice(0,180):'',
+    return {
+      url:location.href.slice(0,120), urlOk:location.href.split('?')[0]===target,
+      expectTarget:target, expectName:name,
+      editorsTotal:all.length, editorsRight:right.length,
+      editorTag:editor?editor.tagName.toLowerCase():'',
+      editorPlaceholder:editor?(editor.getAttribute&&editor.getAttribute('placeholder')||editor.getAttribute&&editor.getAttribute('data-placeholder')||''):'',
+      panelFound:!!panel, panelSize:pr?(Math.round(pr.width)+'x'+Math.round(pr.height)):'',
+      recipientLinks:links.slice(0,6), headerCandidates:headers,
+      panelButtons:btns.slice(0,12), ancestorChain:chain,
+      panelText:panel?String(panel.innerText||'').replace(/\\s+/g,' ').slice(0,220):'',
+      privateAccount:/私密账号/.test(String(document.body?.innerText||'')),
       loginWall:!!document.querySelector('#login-pannel'),
-      verify:!!document.querySelector('#captcha_container,[data-e2e="verify-dialog"]')};
+      verify:!!document.querySelector('#captcha_container,[data-e2e="verify-dialog"]')
+    };
   })()`;
 }
-// 从编辑器向上找私信面板。不依赖 class 名：2026-11-18 真机实测抖音用的是
-// CSS Modules 生成的 componentsRightPanel* 系列，conversation-panel / chat-panel
-// 这些传统类名一个都不存在。真机拿到的祖先链：
-//   186x44 messageEditor imChatEditorContainer → 310x44 messageMsgInput* →
-//   342x44 messageMsgInput container → 342x76 componentsRightPanel inputArea →
-//   342x782 componentsRightPanel notHeaderArea（更外层还有抽屉根）
-// 所以按「右侧抽屉的量级」锁定：宽度 240–720、高度 ≥200，并取**最外层**满足者 ——
-// 收件人头部在 inputArea 的兄弟节点里，只取最内层拿不到。
-// 不要求「含用户链接或发送按钮」：网页版私信是回车发送，面板里没有「发送」按钮。
-const PANEL_FIND_JS = `
-    let panel=null;
-    if(editor)for(let n=editor.parentElement;n&&n!==document.body;n=n.parentElement){
-      const pr=n.getBoundingClientRect();
-      if(pr.width<240||pr.width>720||pr.height<200)continue;
-      panel=n;
-    }
-`;
 
+/**
+ * 聊天面板核验（2026-12-08 重写）。
+ *
+ * 旧版三条判据把真机全卡死在 recipient_chat_not_verified：
+ *   1) 编辑器只认 textarea/contenteditable[role=textbox]/slate，新版圆角 div 一个都不匹配；
+ *   2) 收件人要求「面板内恰好 1 个指向目标的链接」或「精确等于昵称的标题」，
+ *      抖音把昵称渲染成带 emoji/空格的普通 span 时必然为 0；
+ *   3) 只认 innerText==='发送' 的按钮，新版是粉色圆形上箭头（无文字）。
+ * 现在：URL 仍在目标主页 + 面板里没有指向别人的链接 + 有目标昵称/链接证据，
+ * 三条同时成立才放行；发送按钮按文字/aria/data-e2e/class 多信号识别，再兜底回车。
+ * 安全底线不变：绝不在「消息列表」或别人的会话里发内容。
+ */
 function chatProbe(command,nickname) {
   return `(() => {
     const target=${JSON.stringify(profileUrl(command.recipientId))},name=${JSON.stringify(command.commentAuthor)};
     if(document.querySelector('#login-pannel,#captcha_container,[data-e2e="verify-dialog"]'))return null;
-    const self=Array.from(document.querySelectorAll('header [class*="userMenuPanel"]')).map(e=>e.textContent||'').join(' ');
-    if(!self.startsWith(${JSON.stringify(nickname)}+'关注'))return null;
-    const visible=e=>{const r=e.getBoundingClientRect();return r.width>8&&r.height>8&&r.top>=0&&r.bottom<=innerHeight;};
-    const editors=Array.from(document.querySelectorAll('textarea[placeholder*="消息"],[contenteditable="true"][role="textbox"],[contenteditable="true"][data-slate-editor="true"]')).filter(visible);
+${COMMON_JS}
+    const width=typeof innerWidth!=='undefined'?innerWidth:1000;
+    const all=Array.from(document.querySelectorAll(${JSON.stringify(EDITOR_SEL)})).filter(visible);
+    // 主页本身可能还有别的 contenteditable（搜索/评论框）：优先锁定右半屏的抽屉编辑器。
+    const right=all.filter(e=>e.getBoundingClientRect().left>width*0.45);
+    const editors=right.length===1?right:all;
     if(editors.length!==1)return null;
     const editor=editors[0];
 ${PANEL_FIND_JS}
     if(!panel)return null;
-    // 私信面板可能不把收件人渲染成主页链接；用编辑框所在面板顶部的当前会话标题核验。
-    // 不接受侧栏联系人行：标题必须位于编辑框上方、文字与目标昵称完全一致。
-    const links=Array.from(panel.querySelectorAll('a[href*="/user/"]')).filter(e=>visible(e)&&e.href.split('?')[0]===target&&(e.innerText||'').trim()===name);
-    const er=editor.getBoundingClientRect();
-    const headerCandidates=Array.from(panel.querySelectorAll('h1,h2,h3,[role="heading"],[class*="header"],[class*="Header"]'))
-      .filter(e=>{const r=e.getBoundingClientRect(),pr=panel.getBoundingClientRect();
-        return visible(e)&&r.top>=pr.top-4&&r.bottom<=pr.top+140&&r.bottom<=er.top;})
-      .filter(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()===name);
-    const recipient=links.length===1||headerCandidates.length===1;
-    if(!recipient)return null;
-    const buttons=Array.from(panel.querySelectorAll('button,[role="button"]')).filter(e=>visible(e)&&(e.innerText||e.getAttribute('aria-label')||'').trim()==='发送');
-    const point=e=>{if(!e||e.disabled||e.getAttribute('aria-disabled')==='true')return null;
-      const r=e.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,hit=document.elementFromPoint(x,y);
-      return hit&&(hit===e||e.contains(hit))?{x,y}:null;};
-    const submit=buttons.length===1?point(buttons[0]):null;
-    return {draft:String(editor.value==null?editor.innerText||'':editor.value).trim(),
-      editor:point(editor),submit,sendByEnter:!submit,recipient:true,focused:document.activeElement===editor};
+    // 从目标主页点开的私信是同页浮层；URL 变了（例如跳 /chat 消息列表）一律拒绝。
+    const urlOk=(typeof location!=='undefined')&&location.href.split('?')[0]===target;
+    const links=Array.from(panel.querySelectorAll('a[href*="/user/"]')).filter(visible);
+    const wrong=links.filter(a=>a.href.split('?')[0]!==target);
+    if(wrong.length)return null;                 // 明显停在别人的会话/列表
+    const targetLinks=links.filter(lnk=>{
+      if(lnk.href.split('?')[0]!==target)return false;
+      const a=norm(lnk.innerText||''),b=norm(name);
+      return b.length>=2&&(a===b||a.includes(b)||b.includes(a));
+    });
+    const er=editor.getBoundingClientRect(),pr=panel.getBoundingClientRect();
+    // 头部标题不再限 h1/h2/h3：编辑器上方 160px 内任意可见短文本，归一化后对上昵称即可。
+    const headerCandidates=Array.from(panel.querySelectorAll('*')).filter(e=>{
+      if(!visible(e))return false;
+      const r=e.getBoundingClientRect();
+      if(r.bottom>er.top+6||r.top<pr.top-8)return false;
+      const t=String(e.innerText||e.textContent||'').replace(/\\s+/g,' ').trim();
+      if(!t||t.length>60)return false;
+      const a=norm(t),b=norm(name);
+      return b.length>=2&&(a===b||a.includes(b)||b.includes(a));
+    });
+    if(!urlOk||(!targetLinks.length&&!headerCandidates.length))return null;
+    // 发送控件：文字「发送」/ aria-label / data-e2e / class 都算；找不到时，
+    // 在输入区里取最右侧、且不是表情/图片/文件的按钮（新版粉色圆形上箭头）。
+    const allBtns=Array.from(panel.querySelectorAll('button,[role="button"],[data-e2e]')).filter(visible);
+    let submit=null,fallback=null;
+    const named=allBtns.filter(e=>/发送|send|submit/.test(label(e)))
+      .sort((a,b)=>b.getBoundingClientRect().left-a.getBoundingClientRect().left);
+    if(named.length)submit=point(named[0]);
+    if(!submit){
+      let zone=editor;
+      try{for(let i=0;i<4&&zone.parentElement;i++)zone=zone.parentElement;}catch(_){}
+      if(zone&&typeof zone.querySelectorAll==='function'){
+        const cands=Array.from(zone.querySelectorAll('button,[role="button"]')).filter(visible)
+          .filter(e=>!/表情|图片|文件|emoji|image|file|sticker|folder/i.test(label(e)))
+          .sort((a,b)=>b.getBoundingClientRect().left-a.getBoundingClientRect().left);
+        if(cands.length)fallback=point(cands[0]);
+      }
+    }
+    const ed=point(editor);
+    if(!ed)return null;
+    // 2026-12-09（第二轮）：抖音私信编辑器空态常驻一个零宽字符(U+200B)占位，
+    // String.trim() 去不掉它 → 旧逻辑误判"草稿非空"，清空后仍与目标文案不等，
+    // 每次都被判 dm_draft_or_recipient_changed。这里统一剥离零宽字符再 trim，
+    // 让"只有占位符"的编辑器视为真空。
+    const draftRaw=String(editor.value==null?(editor.innerText||''):editor.value);
+    const draft=draftRaw.replace(/[\u200b-\u200d\ufeff]/g,'').trim();
+    // 占位属性一并留证（有些版本把 placeholder 渲染成文本节点，另一些放属性）。
+    const ph=(editor.getAttribute&&(editor.getAttribute('placeholder')||editor.getAttribute('data-placeholder')||''))||'';
+    return {draft,
+      editor:ed,submit,fallback,sendByEnter:!submit,recipient:true,
+      focused:document.activeElement===editor||(editor.contains&&document.activeElement&&editor.contains(document.activeElement)),
+      diag:{urlOk,targetLinks:targetLinks.length,headerCandidates:headerCandidates.length,
+        wrongLinks:wrong.length,buttons:allBtns.length,
+        panelSize:Math.round(pr.width)+'x'+Math.round(pr.height),
+        draftLen:draft.length,draftHead:draft.slice(0,40),editorTag:String(editor.tagName||'').toLowerCase(),editorPlaceholder:ph,
+        privateAccount:/私密账号/.test(String(document.body&&document.body.innerText||''))}};
+  })()`;
+}
+
+// 发送后的 DOM 回执：网络 hook 抓不到（接口换路径/WebSocket）时，
+// 「草稿清空 + 出现自己发的同文本气泡」也是可信的发送证据。
+function domSentProbe(command) {
+  return `(() => {
+    const text=${JSON.stringify(command.text)};
+    const visible=e=>{try{const r=e.getBoundingClientRect();return r.width>4&&r.height>4&&r.top>=0&&r.bottom<=innerHeight;}catch(_){return false;}};
+    const els=Array.from(document.querySelectorAll('[class*="MessageItem"],[class*="messageItem"],[class*="bubble"],[class*="Bubble"],[data-e2e*="message"],[class*="chatItem"]')).filter(visible);
+    const hits=els.filter(e=>String(e.innerText||'').trim()===text);
+    const mine=hits.filter(e=>/isFromMe|isSelf|mine|self|right|sendByMe/i.test(String(e.className||'')+' '
+      +String(e.parentElement&&e.parentElement.className||'')+' '
+      +String(e.parentElement&&e.parentElement.parentElement&&e.parentElement.parentElement.className||'')));
+    return {bubble:hits.length>0,mine:mine.length>0,count:hits.length};
   })()`;
 }
 
 // Accept only a JSON send acknowledgement containing the exact recipient,
 // content, a server message id and status 0. Binary/unknown protocols stay unknown.
+// 2026-12-08：抖音把发送接口挪到 imapi / aweme web im 路径，正则同步放宽。
 const DM_HOOK_JS=`(() => {
   if(window.__leadDmHook)return;window.__leadDmHook=true;window.__leadDmReceipts=[];window.__leadDmSeq=0;
-  const relevant=url=>/\\/(?:im|message)[^?]*\\/(?:send|send_message)(?:[/?]|$)/.test(String(url));
+  const relevant=url=>/\\/(?:im|message|imapi)[^?]*\\/(?:send|send_message|send_msg)(?:[/?]|$)/i.test(String(url))
+    ||/\\/aweme\\/v\\d+\\/web\\/im\\/[^?]*send/i.test(String(url));
   const add=(url,status,body)=>{if(!relevant(url))return;let value;
     try {const b=JSON.parse(body),m=b.message||b.data?.message;
       value={seq:++window.__leadDmSeq,http:status,code:b.status_code,
@@ -198,7 +318,6 @@ async function executeDm(command,io,guard) {
       if(open)break;await io.sleep(500);
     }
     if(!open){
-      // 定位不到「私信」就把判据逐条摊开：下次真机不用再猜是哪一条没过。
       try{diag('dm-diag',await io.evaluate(dmDiagProbe(command,guard.scope.nickname)));}catch(_){}
       return skipped('recipient_profile_not_verified');
     }
@@ -221,13 +340,11 @@ async function executeDm(command,io,guard) {
         }
         return out;
       })()`);
-      trace('dm-post-click',JSON.stringify(seen));
+      trace('dm-post-click',JSON.stringify(seen===undefined?null:seen));
     }catch(e){trace('dm-post-click-failed',String((e&&e.message)||e).slice(0,160));}
     const probe=chatProbe(command,guard.scope.nickname);
-    // 编辑器计数：用来区分「面板根本没开」和「开了但定位不合格」。
-    // 前者可以再点一次；后者绝不能重点 —— 私信面板是 toggle，再点会把面板关掉。
     const countEditors=()=>io.evaluate(`(() => {
-      const s='textarea[placeholder*="消息"],[contenteditable="true"][role="textbox"],[contenteditable="true"][data-slate-editor="true"]';
+      const s=${JSON.stringify(EDITOR_SEL)};
       const vis=e=>{const r=e.getBoundingClientRect();return r.width>8&&r.height>8&&r.top>=0&&r.bottom<=innerHeight;};
       return Array.from(document.querySelectorAll(s)).filter(vis).length;
     })()`).catch(()=>-1);
@@ -236,7 +353,6 @@ async function executeDm(command,io,guard) {
     for(let attempt=0;attempt<3;attempt++) {
       if(!guard.active())return skipped('stopped');
       if(attempt>0) {
-        // 重新取一次按钮位置：面板/浮层可能已经改变了布局。
         const again=await io.evaluate(profileProbe(command,guard.scope.nickname));
         if(again)open=again;
         await io.sleep(600);
@@ -252,35 +368,85 @@ async function executeDm(command,io,guard) {
       if(openedEditors>0)break;   // 面板开着只是定位不合格：停止，交给诊断
       trace('dm-click-retry',`attempt=${attempt+1} editors=0`);
     }
-    if(!chat?.editor||(!chat.submit&&!chat.sendByEnter)){
+    if(!chat?.editor||(!chat.submit&&!chat.fallback&&!chat.sendByEnter)){
       try{diag('dm-chat-diag',await io.evaluate(chatDiagProbe(command,guard.scope.nickname)));}
       catch(e){trace('dm-chat-diag-failed',String((e&&e.message)||e).slice(0,200));}
       trace('dm-chat-giveup',`editors=${openedEditors}`);
       return skipped('recipient_chat_not_verified');
     }
-    if(chat.draft)return skipped('existing_dm_draft_preserved');
+    if(chat.diag)trace('dm-chat-verified',JSON.stringify(chat.diag));
+    // 2026-12-09 修复：抖音新版把占位提示渲染成真实文本节点，editor.innerText 非空
+    // 被旧版误判成"用户草稿"直接跳过 → 80 条私信无一发出。改为：草稿已等于目标文案
+    // 就直接发送；不相等则视为占位/残留，全选清空后重新输入目标文案。
+    // 安全底线不变：下方仍严格核验 draft===command.text 且收件人一致才点发送。
     await io.evaluate(DM_HOOK_JS);
     const seq=await io.evaluate('window.__leadDmSeq || 0');
     if(!guard.active())return skipped('stopped');
-    await io.click(chat.editor.x,chat.editor.y);await io.type(command.text);
-    chat=await io.evaluate(probe);
-    if(!chat?.focused||chat.draft!==command.text||(!chat.submit&&!chat.sendByEnter)||!guard.active())return skipped('dm_draft_or_recipient_changed');
-    if(!chat.submit&&!io.key)return skipped('dm_send_control_unavailable');
+    await io.click(chat.editor.x,chat.editor.y);
+    await io.sleep(150);
+    // 草稿已剥离零宽占位符：只有真实可见文字才算"有草稿"。
+    // 有真实残留（且不是本次要发的内容）→ 全选清空，避免拼在目标文案前面。
+    if(chat.draft && chat.draft!==command.text) {
+      trace('dm-draft-clearing',JSON.stringify({len:chat.draft.length,head:String(chat.draft).slice(0,40)}));
+      if(io.key){await io.key('A',['control']);await io.key('Backspace');}
+      else for(let d=0;d<Math.min(chat.draft.length+2,300);d++)await io.key('BACKSPACE');
+      await io.sleep(120);
+    }
+    await io.type(command.text);
+    // sendInputEvent / insertText 是排队到渲染器的异步动作，立刻 evaluate 可能读到旧 DOM。
+    // 轮询最多 ~2.5s，既避开这个竞态，也能容忍编辑器首帧尚未就绪。
+    for(let i=0;i<10;i++){
+      await io.sleep(250);
+      const now=await io.evaluate(probe);
+      if(now){
+        chat=now;
+        if(chat.focused&&chat.draft===command.text)break;
+        // 第一次没对上且草稿是"目标文案以外的东西"：再清一次重输，最多一次，绝不重复发。
+        if(i===3&&chat.draft!==command.text&&io.key){
+          await io.key('A',['control']);await io.key('Backspace');await io.sleep(120);
+          await io.type(command.text);await io.sleep(250);
+        }
+      }
+    }
+    if(!chat?.focused){
+      trace('dm-precheck-failed',JSON.stringify({reason:'not_focused',draftLen:(chat&&chat.draft||'').length}));
+      return skipped('dm_editor_not_focused');
+    }
+    if(chat.draft!==command.text){
+      trace('dm-precheck-failed',JSON.stringify({reason:'draft_mismatch',expect:command.text.slice(0,50),got:String(chat.draft||'').slice(0,50)}));
+      return skipped('dm_draft_mismatch_before_send');
+    }
+    if(!chat.submit&&!chat.fallback&&!chat.sendByEnter)return skipped('dm_send_control_missing');
+    if(!guard.active())return skipped('stopped');
+    const sendPoint=chat.submit||chat.fallback||null;
+    if(!sendPoint&&!io.key)return skipped('dm_send_control_unavailable');
     if(!guard.claim())return skipped('acceptance_attempt_consumed');
     submitted=true;
-    if(chat.submit)await io.click(chat.submit.x,chat.submit.y);
+    if(sendPoint)await io.click(sendPoint.x,sendPoint.y);
     else await io.key('ENTER');
+    let retried=false;
     for(let i=0;i<20;i++) {
       await io.sleep(500);
       const receipts=await io.evaluate('(window.__leadDmReceipts||[]).filter(e=>e.seq>'+Number(seq)+')');
       const status=classifyDmReceipts(receipts,command);
-      if(status!=='uncertain') {
-        const after=await io.evaluate(probe);
-        if(status==='sent_ok'&&(!after||after.draft))continue;
-        return {ok:status==='sent_ok',status,code:status==='sent_ok'?'dm_server_receipt_and_recipient_verified':'dm_send_rejected',recipientId:command.recipientId};
+      const after=await io.evaluate(probe).catch(()=>null);
+      const draftCleared=!!after&&typeof after.draft==='string'&&after.draft==='';
+      const bubble=await io.evaluate(domSentProbe(command)).catch(()=>null);
+      if(status==='sent_fail')return {ok:false,status,code:'dm_send_rejected',recipientId:command.recipientId};
+      if(status==='sent_ok'&&draftCleared)
+        return {ok:true,status,code:'dm_server_receipt_and_recipient_verified',recipientId:command.recipientId};
+      // 接口换路径/WebSocket 时网络回执抓不到，但草稿已清空且出现自己发的气泡 → 判成功。
+      if(draftCleared&&bubble&&(bubble.mine||bubble.bubble))
+        return {ok:true,status:'sent_ok',code:'dm_dom_receipt_verified',recipientId:command.recipientId};
+      // 新版把「发送」做成圆形图标按钮：按钮没点中/回车无效时，草稿会一直留在框里。
+      // 只在草稿仍在、且还有另一种发送方式时补一次，绝不重复发。
+      if(i===4&&!draftCleared&&!retried){
+        retried=true;
+        if(sendPoint&&io.key)await io.key('ENTER');
+        else if(!sendPoint&&chat.fallback)await io.click(chat.fallback.x,chat.fallback.y);
       }
     }
     return {ok:false,status:'uncertain',code:'dm_receipt_missing_no_retry'};
   } catch(_) {return {ok:false,status:submitted?'uncertain':'skipped',code:submitted?'dm_outcome_unknown':'dm_page_not_verified'};}
 }
-module.exports={profileUrl,profileProbe,chatProbe,DM_HOOK_JS,classifyDmReceipts,executeDm};
+module.exports={profileUrl,profileProbe,chatProbe,chatDiagProbe,domSentProbe,DM_HOOK_JS,classifyDmReceipts,executeDm};

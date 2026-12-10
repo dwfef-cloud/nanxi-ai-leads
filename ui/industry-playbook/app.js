@@ -1,10 +1,15 @@
-const DATA = window.PLAYBOOK_DATA;
-const INDUSTRIES = DATA.industries;
-const KEYWORDS = DATA.keywords;
-const COMMENTS = DATA.comments;
-const DELIVERY = DATA.delivery;
-const COMPLIANCE = DATA.compliance;
-const SOURCES = DATA.sources;
+// 数据优先从系统后端 /ipc 读取；独立打开（file://）或后端未启动时回退静态 data.js。
+// 2026-12-08：话术库已接进系统数据层，不再只是前端静态展示。
+let DATA = window.PLAYBOOK_DATA || {};
+let INDUSTRIES = DATA.industries || [];
+let KEYWORDS = DATA.keywords || [];
+let COMMENTS = DATA.comments || [];
+let DELIVERY = DATA.delivery || [];
+let COMPLIANCE = DATA.compliance || [];
+let SOURCES = DATA.sources || [];
+let DATA_SOURCE = "本地静态数据";
+let SYS_STATUS = null;
+const CAN_IPC = /^https?:$/.test(location.protocol);
 
 const VIEW_TITLES = {
   overview: "总览",
@@ -31,6 +36,89 @@ const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
 }[char]));
 const includes = (value, query) => String(value ?? "").toLowerCase().includes(String(query ?? "").toLowerCase());
 const unique = (items) => Array.from(new Set(items.filter(Boolean)));
+
+// ── 系统数据桥接 ──────────────────────────────────────────────────────────
+// POST /ipc/{channel}，外层 packet.data 是通道返回值。
+async function ipc(channel, args = {}) {
+  const resp = await fetch(`/ipc/${channel}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ args: [args] })
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const packet = await resp.json();
+  if (!packet || packet.success === false) throw new Error((packet && packet.error) || "通道未接通");
+  const data = packet.data;
+  if (data && data.success === false) throw new Error(data.error || data.msg || "系统返回失败");
+  return data;
+}
+
+function applyData(lib, source) {
+  if (!lib || !Array.isArray(lib.industries) || !Array.isArray(lib.comments)) return false;
+  DATA = lib;
+  INDUSTRIES = lib.industries || [];
+  KEYWORDS = lib.keywords || [];
+  COMMENTS = lib.comments || [];
+  DELIVERY = lib.delivery || [];
+  COMPLIANCE = lib.compliance || [];
+  SOURCES = lib.sources || [];
+  DATA_SOURCE = source;
+  return true;
+}
+
+function installedInfo() {
+  return (SYS_STATUS && SYS_STATUS.installed) ? SYS_STATUS.installed : {};
+}
+
+function updateSourceBadge() {
+  const el = $("#sys-source");
+  if (!el) return;
+  const dot = $("#sys-dot");
+  const info = installedInfo();
+  const online = DATA_SOURCE === "系统数据库";
+  if (dot) dot.classList.toggle("off", !online);
+  el.textContent = online
+    ? `系统数据库 · 已接入 ${info.industryCount || 0} 个行业 / ${info.variants || 0} 条话术 · ${INDUSTRIES.length} 行业 / ${COMMENTS.length} 评论可读`
+    : `${DATA_SOURCE} · ${INDUSTRIES.length} 行业 / ${COMMENTS.length} 评论`;
+}
+
+async function refreshStatus() {
+  try { SYS_STATUS = await ipc("get-playbook-status", {}); } catch (e) { /* 状态刷新失败不阻断展示 */ }
+  updateSourceBadge();
+}
+
+async function syncPlaybook(force = false) {
+  if (!CAN_IPC) { toast("当前为独立演示模式，请在系统内打开方案库"); return; }
+  const btn = $("#sync-playbook");
+  if (btn) { btn.disabled = true; btn.textContent = "接入中…"; }
+  try {
+    const data = await ipc("sync-playbook-library", { force: !!force });
+    await refreshStatus();
+    const info = installedInfo();
+    toast(data && data.skipped
+      ? `话术库已是最新：${info.industryCount || 0} 个行业已接入`
+      : `已接入 ${(data && data.industries) || info.industryCount || 0} 个行业 / ${(data && data.variants) || info.variants || 0} 条话术`);
+  } catch (err) {
+    toast(`接入失败：${err.message || err}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "全量接入系统话术库"; }
+  }
+}
+
+async function installIndustry(name) {
+  if (!CAN_IPC) { toast("请在系统内打开方案库后再接入"); return; }
+  const btn = document.querySelector('[data-drawer-action="install"]');
+  if (btn) { btn.disabled = true; btn.textContent = "正在接入…"; }
+  try {
+    const data = await ipc("install-playbook-industry", { industry: name });
+    toast(`已接入系统话术库：${name}（${(data && data.variants) || 0} 条评论）`);
+    if (btn) btn.textContent = "✓ 已接入系统话术库";
+    await refreshStatus();
+  } catch (err) {
+    toast(`接入失败：${err.message || err}`);
+    if (btn) { btn.disabled = false; btn.textContent = "接入系统话术库"; }
+  }
+}
 
 function toast(message) {
   const el = $("#toast");
@@ -455,6 +543,7 @@ function openIndustry(name) {
     { label: "关联数据", value: `${kwCount} 条关键词 · ${cmCount} 条评论` }
   ], [
     { label: "设为IP人设 →", action: "set-persona", value: name, primary: true },
+    { label: "接入系统话术库", action: "install", value: name },
     { label: "查看关键词", action: "keywords", value: name },
     { label: "查看评论", action: "comments", value: name },
     { label: "查看交付方案", action: "delivery", value: name }
@@ -665,6 +754,7 @@ function initEvents() {
 
 function handleDrawerAction(action, value) {
   if (action === "set-persona") { setIndustryAsPersona(value); return; }
+  if (action === "install") { installIndustry(value); return; }
   if (action === "keywords") {
     closeDrawer();
     $('[data-filter="keyword-industry"]').value = value;
@@ -698,6 +788,8 @@ function init() {
   $("#data-status").textContent = `${INDUSTRIES.length} 行业 / ${COMMENTS.length} 评论`;
   initFilters();
   initEvents();
+  const syncBtn = $("#sync-playbook");
+  if (syncBtn) syncBtn.addEventListener("click", () => syncPlaybook(true));
   renderOverview();
   renderIndustries();
   renderKeywords();
@@ -707,6 +799,25 @@ function init() {
   renderSearch();
   updateExportPreview();
   observeReveals();
+  updateSourceBadge();
 }
 
-init();
+// 先连系统后端取数并幂等接入话术库，再一次性初始化，避免重复绑定事件。
+// 后端未启动 / 独立演示（file://）时自动回退到静态 data.js，页面仍完整可用。
+async function bootstrap() {
+  if (CAN_IPC) {
+    try {
+      const lib = await ipc("get-playbook-library", {});
+      if (!applyData(lib, "系统数据库")) DATA_SOURCE = "本地静态数据";
+      await refreshStatus();
+      // 首次打开自动接入（后端带版本标记，已是最新则跳过写库）
+      try { await ipc("sync-playbook-library", {}); } catch (e) { /* 只读展示仍可用 */ }
+      await refreshStatus();
+    } catch (e) {
+      DATA_SOURCE = "本地静态数据（未连接系统）";
+    }
+  }
+  init();
+}
+
+bootstrap();

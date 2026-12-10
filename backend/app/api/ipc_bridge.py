@@ -43,7 +43,7 @@ from fastapi.responses import HTMLResponse
 from starlette.concurrency import run_in_threadpool
 
 from app import (ai_personas, collector, comment_likes, export_files, leadgen_pools, nurture_config,
-                 scheduler, schedules, webhook_test)
+                 playbook_library, scheduler, schedules, webhook_test)
 from app.api import (account_data, account_pool, aggregate, app_settings, cookie_session,
                      desktop_commands, event_bus, faq_content, faq_feedback, license_local,
                      live_dashboard, task_logs, task_runner, task_store, self_warmup,
@@ -1351,6 +1351,69 @@ def _upsert_playbook_persona(args: Any) -> dict:
     if not ok:
         return {"success": False, "msg": "IP人设未能写入本地数据库，请重试"}
     return {"success": True, "id": pid, "count": count}
+
+
+# ── 行业获客方案库 → 系统数据层 ────────────────────────────────────────────
+# 原先方案库只有前端静态 data.js；下面这组通道让 33 行业 / 198 关键词 /
+# 1200 条评论 / 交付 / 合规 / 来源成为系统内可读、可查、可落库的真实资产。
+# 写通道只动本地 SQLite 的 scripts / script_variants / script_templates /
+# system_settings，不触发任何平台请求，也不整表覆盖用户已有数据。
+def _playbook_library_get(_: Any) -> dict:
+    try:
+        payload = playbook_library.library_payload()
+        # dataOrigin 标数据来源为系统后端；payload.source 保留资料出处，勿互相覆盖
+        return {"success": True, **payload, "dataOrigin": "system"}
+    except (OSError, ValueError) as exc:
+        return {"success": False, "error": f"话术库数据读取失败：{exc}"}
+
+
+def _playbook_status(_: Any) -> dict:
+    try:
+        return {"success": True, "stats": playbook_library.stats(),
+                "installed": playbook_library.installed_stats(DB_PATH)}
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return {"success": False, "error": f"话术库状态读取失败：{exc}"}
+
+
+def _playbook_sync(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        return playbook_library.sync_all(DB_PATH, force=bool(payload.get("force")))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return {"success": False, "error": f"话术库接入失败：{exc}"}
+
+
+def _playbook_query(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        result = playbook_library.query_comments(
+            industry=str(payload.get("industry") or "").strip(),
+            kind=str(payload.get("kind") or payload.get("type") or "").strip(),
+            keyword=str(payload.get("keyword") or "").strip(),
+            q=str(payload.get("q") or "").strip(),
+            limit=int(payload.get("limit") or 50),
+            offset=int(payload.get("offset") or 0),
+        )
+        return {"success": True, **result}
+    except (OSError, ValueError, TypeError) as exc:
+        return {"success": False, "error": f"话术检索失败：{exc}"}
+
+
+def _playbook_install(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    industry = str(payload.get("industry") or "").strip()
+    try:
+        return playbook_library.install_industries(
+            DB_PATH, [industry] if industry else None)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return {"success": False, "error": f"行业话术接入失败：{exc}"}
+
+
+def _playbook_presets(_: Any) -> dict:
+    try:
+        return {"success": True, **playbook_library.load_presets()}
+    except (OSError, ValueError) as exc:
+        return {"success": False, "error": f"预置方案读取失败：{exc}"}
 
 
 def _persona_test_quota(_: dict) -> dict:
@@ -4869,6 +4932,13 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "save-ai-agents": _save_ai_agents,
     "delete-ai-agent": _delete_ai_agent,
     "upsert-playbook-persona": _upsert_playbook_persona,
+    # 行业获客方案库：系统内数据读取 / 检索 / 幂等接入 / 预置
+    "get-playbook-library": _playbook_library_get,
+    "get-playbook-status": _playbook_status,
+    "sync-playbook-library": _playbook_sync,
+    "query-playbook-comments": _playbook_query,
+    "install-playbook-industry": _playbook_install,
+    "get-playbook-presets": _playbook_presets,
     "get-persona-test-quota": _persona_test_quota,
     "dev-test-persona-ai": _persona_test,
     "get-task-model-settings": lambda a: ai_personas.public_model_settings(DB_PATH),

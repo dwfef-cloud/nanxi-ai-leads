@@ -24,6 +24,14 @@ const RESULT_TEXT={
   profile_qr_not_saved:'目标主页二维码未能保存，未发送主页分享',
   profile_qr_saved_share_not_sent:'二维码已保存，主页分享未提交',
   native_extras_not_verified:'平台GIF或@账号没有按确认清单留在编辑器中，未提交评论',
+  dm_editor_not_focused:'私信输入框未获得焦点，未发送',
+  dm_draft_mismatch_before_send:'私信输入框内容与目标文案不一致，未发送',
+  dm_send_control_missing:'未找到可用的私信发送按钮，未发送',
+  dm_draft_or_recipient_changed:'私信草稿或接收人发生变化，未发送',
+  dm_send_control_unavailable:'当前客户端缺少发送控件与回车能力，未发送',
+  dm_page_not_verified:'未能核对私信页面，未发送',
+  dm_outcome_unknown:'私信已提交但结果不确定，已停止不重发',
+  dm_receipt_missing_no_retry:'私信已提交但未取得平台回执，已停止不重发',
 };
 function describeResult(result){return result&&RESULT_TEXT[result.code]?{...result,error:RESULT_TEXT[result.code]}:result;}
 module.exports={EXTRA_FIELDS,signatureFields,describeResult};
