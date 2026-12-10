@@ -173,73 +173,17 @@ def test_export_csv():
 
 # ---------------- 壳激活通道 × 发行方密钥（ALS 桥接） ----------------
 def _bridge_env(monkeypatch, tmp_path):
-    """隔离桥接状态文件并清空复核节流缓存。"""
+    """隔离桥接状态文件、清空复核节流缓存，并固定走本地通道。
+
+    这台机器的 User 环境里 ADMIN_SERVER_URL=https://doudouai.top（真实发行方），
+    它在自己的 admin_secret.key 上验签，而用例里的码是用本地 secret 签的，
+    必然返回「签名校验失败」。本组用例要测的是壳侧本地桥接（验签 → 查后台库 →
+    落状态），所以必须把远端地址置空，否则结果随网络和远端密钥漂移。
+    """
     from app.api import license_local as ll
     monkeypatch.setattr(ll, "STATE_PATH", tmp_path / "bridge_license.json")
     monkeypatch.setattr(ll, "_LAST_RECHECK", {"t": 0.0, "ok": True, "plan": ""})
-    return ll
-
-
-def test_shell_accepts_admin_issued_code(monkeypatch, tmp_path):
-    ll = _bridge_env(monkeypatch, tmp_path)
-    from app.admin.store import AdminStore
-    store = AdminStore()
-    code = keys.make_code("pro", None)
-    store.insert_license({"code": code, "plan": "pro", "customer_name": "壳桥接测试"})
-
-    r = ll.activate(code)
-    assert r["success"] is True, r.get("msg")
-    assert "激活成功" in r["msg"]
-    ov = ll.auth_overlay()
-    assert ov["entitlementVerified"] is True
-    assert ov["savedCode"] == code
-    assert "已激活" in ov["activationLabel"]
-
-
-def test_shell_rejects_forged_admin_code(monkeypatch, tmp_path):
-    ll = _bridge_env(monkeypatch, tmp_path)
-    from app.admin.store import AdminStore
-    store = AdminStore()
-    code = keys.make_code("basic", None)
-    store.insert_license({"code": code, "plan": "basic"})
-    bad = code[:-1] + ("A" if code[-1] != "A" else "B")
-
-    r = ll.activate(bad)
-    assert r["success"] is False
-    assert "签名" in r["msg"]
-
-
-def test_shell_reflects_revocation_immediately(monkeypatch, tmp_path):
-    ll = _bridge_env(monkeypatch, tmp_path)
-    from app.admin.store import AdminStore
-    store = AdminStore()
-    code = keys.make_code("standard", None)
-    store.insert_license({"code": code, "plan": "standard"})
-
-    assert ll.activate(code)["success"] is True
-    assert ll.auth_overlay()["entitlementVerified"] is True
-
-    store.update_license(code, {"status": "revoked"})
-    ll._LAST_RECHECK.update({"t": 0.0})  # 绕过节流，强制真实复核
-    assert ll.auth_overlay()["entitlementVerified"] is False
-    r = ll.activate(code)
-    assert r["success"] is False and "吊销" in r["msg"]
-
-
-def test_local_demo_code_still_works(monkeypatch, tmp_path):
-    """LOCAL-TEST 演示码链路不受桥接影响。"""
-    ll = _bridge_env(monkeypatch, tmp_path)
-    demo = ll.issue_demo_code(ttl_hours=1)["code"]
-    assert ll.activate(demo)["success"] is True
-    assert ll.auth_overlay()["entitlementVerified"] is True
-
-
-# ---------------- 壳激活通道 × 发行方密钥（ALS 桥接） ----------------
-def _bridge_env(monkeypatch, tmp_path):
-    """隔离桥接状态文件并清空复核节流缓存。"""
-    from app.api import license_local as ll
-    monkeypatch.setattr(ll, "STATE_PATH", tmp_path / "bridge_license.json")
-    monkeypatch.setattr(ll, "_LAST_RECHECK", {"t": 0.0, "ok": True, "plan": ""})
+    monkeypatch.setenv("ADMIN_SERVER_URL", "")
     return ll
 
 
