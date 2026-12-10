@@ -688,7 +688,10 @@ async function executeLive(command, io) {
       if(result==="sent_fail") {
         const failure=commentFailureDetails(receipts,expected);
         return {ok:false,status:"sent_fail",code:"comment_receipt_failed",...failure,
-          error:`平台拒绝本次评论（HTTP ${failure.platformHttp}，平台错误码 ${failure.platformCode}）；本轮写入已停止，请在该账号页面核对平台提示后再处理`,
+          // 「平台拒绝这一条」不等于账号被停：运行库里错误码 3002121 出现过 5 次，
+          // 每次之后同一账号几分钟内仍能正常发出评论。所以这里只说明本条被拒 +
+          // 会冷却后自动恢复，不要再写「本轮写入已停止」误导用户。
+          error:`平台拒绝本次评论（HTTP ${failure.platformHttp}，平台错误码 ${failure.platformCode}）；该条不再重试，冷却 5 分钟后自动恢复写入`,
           text:command.text.trim(),videoUrl:command.videoUrl,...(imageUri?{imageUri}:{})};
       }
     }

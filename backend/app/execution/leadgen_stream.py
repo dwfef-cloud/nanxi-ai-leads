@@ -727,6 +727,10 @@ def run(ctx, scope):
                                      "title": step.get("title") or "",
                                      "description": step.get("description") or "",
                                      "author": step.get("author") or "",
+                                     # 与 search 路径一致，保留「下一个」切到的视频发布时间；
+                                     # 丢了它会让每条都触发一次 inspect-video 元数据核验，且
+                                     # 用户设的「只处理 N 天内发布」会把它们全判成发布时间未知。
+                                     "publishedAt": step.get("publishedAt") or "",
                                      "publishedText": step.get("publishedText") or "",
                                      "isAd": step.get("isAd") is True}
                     else:

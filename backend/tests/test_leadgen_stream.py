@@ -39,14 +39,28 @@ def _run_stream(monkeypatch, tmp_path, *, config=None, items, processed=(),
             events.append(("browser", command["type"]))
         kind = command["type"]
         if kind == "search-videos":
-            return {"ok": True, "items": [({"url": item} if isinstance(item, str) else dict(item)) for item in items]}
+            # 搜索结果的视频默认带发布时间：流程会在缺少 publishedAt 时多发一条
+            # inspect-video 去核验发布时间（见 leadgen_stream 阅读前的元数据核验），
+            # 会让「指令序列」断言多出一步。真实搜索都会带发布时间，这里对齐。
+            out = []
+            for item in items:
+                entry = {"url": item} if isinstance(item, str) else dict(item)
+                entry.setdefault("publishedAt", "2026-12-01")
+                out.append(entry)
+            return {"ok": True, "items": out}
         if kind == "open-video":
             return {"ok": True, "mode": "clicked-card"}
         if kind == "next-video":
             if next_videos is not None:
-                return next_videos.pop(0) if next_videos else {
+                step = next_videos.pop(0) if next_videos else {
                     "ok": False, "error": "当前页没有「下一个」切换控件"}
-            return next_video or {"ok": False, "error": "当前页没有「下一个」切换控件"}
+            else:
+                step = next_video or {"ok": False, "error": "当前页没有「下一个」切换控件"}
+            # 「下一个」切到的视频同样带发布时间，避免多触发一次元数据核验。
+            step = dict(step)
+            if step.get("ok"):
+                step.setdefault("publishedAt", "2026-12-01")
+            return step
         if kind == "read-comments":
             if read_comments_results:
                 return read_comments_results.pop(0)
@@ -181,6 +195,14 @@ def test_stream_comment_rejection_cools_down_writes_without_failing_task(monkeyp
 
 
 def test_stream_stops_immediately_when_platform_says_account_stopped(monkeypatch, tmp_path):
+    """账号级停止（执行器明确报告）才终止整轮写入。
+
+    注意：单条评论被平台拒绝时 code 也是 comment_receipt_failed，平台错误码
+    2105 / 3002121 / 3002123 都只是「这条评论没过」，运行库里同一账号被拒后
+    几分钟内仍能正常发出评论。所以终止判定不能用 comment_receipt_failed，
+    必须靠账号级信号（这里用执行器的 account_stopped），否则一条偶发拒绝就会
+    让整轮任务 failed——相邻的冷却用例正是覆盖那种情况。
+    """
     url = "https://www.douyin.com/video/7400000000000000001"
     logs, finish_state, events = [], {}, []
     config = {**BASE_CONFIG, "videoMax": 1, "interactionLimit": 2}
@@ -191,16 +213,15 @@ def test_stream_stops_immediately_when_platform_says_account_stopped(monkeypatch
         finish_state=finish_state, events=events,
         build_actions=[{"type": "post-comment", "text": "已审核评论"},
                        {"type": "like-comment", "commentId": "123"}],
-        interaction_results=iter([{"ok": False, "status": "sent_fail", "code": "comment_receipt_failed",
-                                   "platformCode": 3002121,
-                                   "error": "平台拒绝本次评论（HTTP 200，平台错误码 3002121）；本轮写入已停止"}]),
+        interaction_results=iter([{"ok": False, "status": "sent_fail", "code": "account_stopped",
+                                   "error": "平台提示当前账号已停止，请重新登录后重试"}]),
     )
 
     assert finish_state["status"] == "failed"
     assert [event for event in events if event[0] == "interaction"] == [
         ("interaction", "post-comment")]
-    assert "平台明确拒绝本次评论" in finish_state["summary"]
-    assert any("已终止本轮后续写入" in message for message in logs)
+    assert "当前账号已停止" in finish_state["summary"]
+    assert any("已终止后续写入" in message for message in logs)
 
 
 def test_stream_uncertain_comment_is_not_retried_and_does_not_fail_task(monkeypatch, tmp_path):
@@ -278,10 +299,12 @@ def test_stream_watches_video_then_reads_comments_before_planning(monkeypatch, t
     def execute(command, **kwargs):
         events.append(("browser", command["type"]))
         if command["type"] == "search-videos":
-            return {"ok": True, "items": [{"url": url}]}
+            return {"ok": True, "items": [{"url": url, "publishedAt": "2026-12-01"}]}
         if command["type"] == "open-video":
             assert command["videoUrl"] == url
             return {"ok": True, "mode": "clicked-card"}
+        if command["type"] == "inspect-video":
+            return {"ok": True, "item": {"title": "标题", "publishedAt": "2026-12-01"}}
         if command["type"] == "read-comments":
             return {"ok": True, "comments": comments}
         raise AssertionError(command["type"])
@@ -662,12 +685,23 @@ def _run_feed(monkeypatch, tmp_path, *, feed_pages, next_videos=None,
         if order_log is not None:
             order_log.append(kind)
         if kind == "read-source-videos":
-            return {"ok": True, "items": feed_pages.pop(0) if feed_pages else []}
+            # 推荐/关注流的视频同样带发布时间，避免触发额外的 inspect-video 核验
+            # （否则测试的指令序列会多出一步，和真实返回不一致）。
+            page = feed_pages.pop(0) if feed_pages else []
+            out = []
+            for item in page:
+                entry = dict(item)
+                entry.setdefault("publishedAt", "2026-12-01")
+                out.append(entry)
+            return {"ok": True, "items": out}
         if kind == "open-video":
             return {"ok": True, "mode": "clicked-card"}
         if kind == "next-video":
             if next_videos:
-                return next_videos.pop(0)
+                step = dict(next_videos.pop(0))
+                if step.get("ok"):
+                    step.setdefault("publishedAt", "2026-12-01")
+                return step
             return {"ok": False, "error": "当前页没有「下一个」切换控件"}
         if kind == "read-comments":
             return {"ok": True, "comments": []}
@@ -961,7 +995,7 @@ def test_wait_active_emits_and_clears_ephemeral_countdown(monkeypatch):
     events = []
     ctx = SimpleNamespace(
         stop=threading.Event(), pause=threading.Event(), task_id="run",
-        leadgen_id="task", account_id="account",
+        leadgen_id="task", account_id="account", started_at=0,
     )
     monkeypatch.setattr(live_workflow, "_boundary", lambda _ctx: True)
     monkeypatch.setattr(task_runner, "_emit_task",
@@ -980,6 +1014,7 @@ def test_wait_active_emits_and_clears_ephemeral_countdown(monkeypatch):
         "action": "继续浏览下一条视频并读取评论",
         "remainingSeconds": 1,
         "paused": False,
+        "startedAt": 0,
     }
     assert countdowns[-1]["active"] is False
     account_countdowns = [payload for kind, payload in events if kind == "account-countdown"]
@@ -992,7 +1027,7 @@ def test_video_watch_publishes_dwell_countdown(monkeypatch):
     events = []
     ctx = SimpleNamespace(
         stop=threading.Event(), pause=threading.Event(), task_id="run",
-        leadgen_id="task", account_id="account", db_path=None,
+        leadgen_id="task", account_id="account", db_path=None, started_at=0,
     )
     monkeypatch.setattr(live_workflow, "_boundary", lambda _ctx: True)
     monkeypatch.setattr(browser, "execute", lambda *_a, **_k: {"ok": True})

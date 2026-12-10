@@ -452,11 +452,13 @@ def test_readonly_watch_can_be_paused_twice_without_new_random_duration(isolated
 
 
 def test_watch_timeout_tracks_long_stay_and_stays_cancellable(monkeypatch):
+    # watch-video 的基础超时已改为 8 小时（见 test_video_page_commands_allow_time_for_manual_verification）；
+    # 停留 3600 秒（+90 缓冲=3690）远小于 28800，所以取基础超时 8 小时，且不可被配置缩短。
     observed = []
     monkeypatch.setattr(browser, "_via_shell", lambda cmd, **kwargs: observed.append(kwargs) or {"ok": True})
     stop = lambda: False
     assert browser.execute({"type": "watch-video", "seconds": 3600}, db_path="unused", engine="shell", stop_check=stop)["ok"]
-    assert observed[0]["timeout"] == 3690 and observed[0]["stop_check"] is stop
+    assert observed[0]["timeout"] == 8 * 60 * 60 and observed[0]["stop_check"] is stop
     assert not browser.execute({"type": "watch-video", "seconds": float("nan")}, db_path="unused", engine="shell")["ok"]
 
 
@@ -532,7 +534,7 @@ def test_python_batch_signatures_match_actual_node_worker(isolated, tmp_path, mo
 def test_main_and_reply_use_their_own_goals_prompts_and_styles(monkeypatch):
     prompts = []
     monkeypatch.setattr(live_leadgen.ai_personas, "_llm_settings", lambda _: {})
-    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda _, prompt:
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda _, prompt, **kwargs:
         prompts.append(prompt) or json.dumps({"should_reply": True, "reply_content": "可以先梳理输入输出和业务节点。"}))
     config = {"aiGoal": "回复目标", "aiStyle": "回复风格", "aiPrompt": "回复人设",
               "videoGoal": "主评目标", "videoStyle": "主评风格", "videoPrompt": "主评人设"}

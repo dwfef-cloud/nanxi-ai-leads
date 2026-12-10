@@ -164,8 +164,13 @@ def test_ai_skip_moves_to_next_video_and_keeps_reply_on_that_video(env, monkeypa
     assert all(c["type"] in {"search-videos", "read-comments"} for c in calls)
 
 
-@pytest.mark.parametrize("code,expected", [("not_suitable", 5), ("invalid_length", 1)])
-def test_ai_skip_is_bounded_and_invalid_response_does_not_try_other_videos(env, monkeypatch, code, expected):
+@pytest.mark.parametrize("code,expected", [("not_suitable", 5), ("invalid_length", 5)])
+def test_ai_skip_is_bounded_for_recoverable_codes(env, monkeypatch, code, expected):
+    """可恢复的 AI 未生成（话题不相关 / 正文长度不符）都只跳过该动作、继续下一个视频。
+
+    0841c57 起 invalid_length 也被归入 recoverable_codes（长度不符跳过并继续），
+    所以两种码都会尝试到视频上限（默认 5 个）再结束，而不是无效响应就立刻终止。
+    """
     db, payload, _ = env
     calls = []
     monkeypatch.setattr(browser, "execute", lambda *a, **k: {"ok": True, "items": [
@@ -653,18 +658,27 @@ def test_stream_searches_next_keyword_only_after_current_videos_are_processed(en
     first = "https://www.douyin.com/video/7400000000000000002"
     second = "https://www.douyin.com/video/7400000000000000003"
     third = "https://www.douyin.com/video/7400000000000000004"
+    fourth = "https://www.douyin.com/video/7400000000000000005"
     events = []
     def browser_call(cmd, **_):
         events.append(("browser", cmd["type"], cmd.get("keyword")))
         if cmd["type"] == "search-videos":
+            # 每个关键词都给够 videoMax 条：候选视频池不足 videoMax 时
+            # candidate_stream 会「目标未完成、稍后重搜」地持续重试（真机是有意的恢复逻辑），
+            # 测试里若不凑够条数就会一直等重试。带上 publishedAt 也免去额外的元数据核验。
             if cmd["keyword"] == "第一词":
-                return {"ok": True, "items": [{"url": first, "title": "视频一"}, {"url": second, "title": "视频二"}]}
-            return {"ok": True, "items": [{"url": third, "title": "视频三"}]}
+                return {"ok": True, "items": [{"url": first, "title": "视频一", "publishedAt": "2026-12-01"},
+                                              {"url": second, "title": "视频二", "publishedAt": "2026-12-01"}]}
+            return {"ok": True, "items": [{"url": third, "title": "视频三", "publishedAt": "2026-12-01"},
+                                          {"url": fourth, "title": "视频四", "publishedAt": "2026-12-01"}]}
         # 人式浏览：进视频点封面、看完点「下一个」；本用例只验证关键词顺序，两者都走兜底。
         if cmd["type"] == "open-video":
             return {"ok": True, "mode": "clicked-card"}
         if cmd["type"] == "next-video":
             return {"ok": False, "error": "当前页没有「下一个」切换控件"}
+        # 流式执行在读评论前可能核验视频元数据（发布时间/标题），补齐后不影响关键词顺序断言。
+        if cmd["type"] == "inspect-video":
+            return {"ok": True, "item": {"title": "视频", "publishedAt": "2026-12-01"}}
         if cmd["type"] == "read-comments":
             return {"ok": True, "comments": [{"commentId": "1", "text": "围绕视频的讨论"}]}
         pytest.fail(f"unexpected browser command: {cmd['type']}")
@@ -694,8 +708,8 @@ def test_stream_searches_next_keyword_only_after_current_videos_are_processed(en
     processed = [e for e in events if e[0] in {"plan", "send"} and e[-1] in {first, second}]
     assert sorted({e[-1] for e in processed}) == sorted([first, second])
     assert all(events.index(e) < search2_index for e in processed)
-    assert {e[2] for e in events if e[0] == "send"} == {first, second, third}
-    assert ctx.stats["published"] == 3
+    assert {e[2] for e in events if e[0] == "send"} == {first, second, third, fourth}
+    assert ctx.stats["published"] == 4
 
 
 def test_stream_skips_only_video_that_cannot_be_verified(env, monkeypatch):
@@ -763,7 +777,7 @@ def test_stream_main_comment_prompt_uses_untrusted_discussion_context(monkeypatc
 
     prompts = []
     monkeypatch.setattr(ai_personas, "_llm_settings", lambda _db: {"model": "fixture"})
-    monkeypatch.setattr(ai_personas, "_call_chat", lambda cfg, prompt:
+    monkeypatch.setattr(ai_personas, "_call_chat", lambda cfg, prompt, **kwargs:
         prompts.append(prompt) or '{"should_like":false,"should_reply":true,"reply_content":"围绕讨论的问题补充一个具体观点。","thought":"与视频讨论相关"}')
     result = live_leadgen.generate("unused", {}, {"title": "工作流怎么拆分", "discussionContext": "- 节点连接顺序怎么安排？"})
 

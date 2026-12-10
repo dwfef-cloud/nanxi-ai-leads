@@ -195,18 +195,62 @@ def _boundary(ctx):
 
 
 WRITE_FAILURE_COOLDOWN_SECONDS = 300
+# 评论被平台拒绝后的写入冷却闸门，与写入异常冷却同一套 5 分钟口径。
+COMMENT_REJECTION_COOLDOWN_SECONDS = WRITE_FAILURE_COOLDOWN_SECONDS
 
 
 def _write_failure_cooldown_deadline():
     return time.monotonic() + WRITE_FAILURE_COOLDOWN_SECONDS
 
 
+def _comment_rejection_cooldown_deadline():
+    return time.monotonic() + COMMENT_REJECTION_COOLDOWN_SECONDS
+
+
+def _comment_rejection_write_gate(ctx, deadline):
+    """评论拒绝后的 5 分钟写入冷却闸门。
+
+    run_reviewed 在本轮每个动作前调用它：手动停止 → stopped；冷却中 → cooldown
+    （只继续只读浏览，跳过写入）；冷却结束 → allow，并记一条自动恢复日志。
+    21e0a43 把调用方改成这个名字却漏了定义（旧名 _write_failure_gate 残留），
+    导致 reviewed 执行链路在第一个动作前就 NameError 崩溃。
+    """
+    if deadline is None:
+        return "allow", None
+    try:
+        if ctx.stop.is_set():
+            return "stopped", deadline
+    except AttributeError:
+        pass
+    if time.monotonic() < deadline:
+        return "cooldown", deadline
+
+    from app.api import task_runner as runner
+    runner._log(ctx, "评论拒绝后的 5 分钟写入冷却已结束，自动恢复后续互动", "warning")
+    return "allow", None
+
+
+# 只有账号级信号才终止整轮写入。单条评论被平台拒绝（comment_receipt_failed，
+# 例如平台错误码 2105 / 3002121 / 3002123）不是账号级信号：运行库
+# %APPDATA%/nanxi-desktop-shell/data/lead_system.db 里 3002121 共 5 次，每次之后
+# 同一账号仍在几分钟内正常发出评论（如 11-28 19:46 被拒 → 19:58 发出成功）。
+# 把偶发拒绝当账号停止，会让一条评论被拒就整轮任务 failed，与 run_reviewed 的
+# 5 分钟冷却后自动恢复也不一致。这类情况统一走冷却，不终止。
+ACCOUNT_STOP_CODES = frozenset({
+    "account_stopped", "account_banned", "account_restricted", "login_expired",
+})
+ACCOUNT_STOP_KEYWORDS = ("当前账号已停止", "账号已被封禁", "账号被限制", "登录已失效", "账号已退出")
+
+
 def _account_stopped_message(result):
+    """返回账号级停止的终止文案；非账号级失败返回空串，交由 5 分钟冷却处理。"""
     result = result or {}
+    code = str(result.get("code") or "")
     error = str(result.get("error") or "")
-    if result.get("status") == "sent_fail" and result.get("code") == "comment_receipt_failed":
-        return "平台明确拒绝本次评论；已终止本轮后续写入，请先在抖音账号页面核验平台提示"
-    if "当前账号已停止" in error:
+    stopped = result.get("accountStopped") is True or code in ACCOUNT_STOP_CODES
+    if not stopped:
+        stopped = any(word in error for word in ACCOUNT_STOP_KEYWORDS)
+    if stopped:
         return "平台提示当前账号已停止；已终止后续写入，请先在抖音账号页面核验状态"
     return ""
 

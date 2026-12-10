@@ -52,7 +52,7 @@ test('leadgen log display and copy share Chinese wording for live and saved mess
   const samples = [
     ['post-comment：skipped · existing_draft_or_editor_missing', '发表主评：已跳过 · 评论区已有草稿，或未找到评论输入框'],
     ['post-comment：skipped · comment_editor_missing_or_ambiguous', '发表主评：已跳过 · 未能唯一定位当前画面的评论输入框，未输入或发送'],
-    ['post-comment：sent_fail · comment_receipt_failed', '发表主评：失败 · 平台拒绝了本次评论，本轮写入已停止，请在该账号页面核对平台提示'],
+    ['post-comment：sent_fail · comment_receipt_failed', '发表主评：失败 · 平台拒绝了本次评论，该条不再重试，冷却 5 分钟后自动恢复写入'],
     ['like-comment：skipped · target_not_found_in_recommend_feed', '评论点赞：已跳过 · 在推荐流中未找到目标视频'],
     ['post-comment：sent_ok · receipt_verified', '发表主评：成功 · 已核验平台回执'],
     ['like-comment：skipped · future_code', '评论点赞：已跳过 · 系统未提供可显示的详细原因'],

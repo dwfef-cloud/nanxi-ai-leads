@@ -65,7 +65,7 @@ const REASONS = Object.freeze({
   visible_own_comment_verified: "已核验当前账号发出的评论",
   receipt_hook_unavailable: "暂时无法读取平台回执",
   receipt_hook_failed: "暂时无法读取平台回执",
-  comment_receipt_failed: "平台拒绝了本次评论，本轮写入已停止，请在该账号页面核对平台提示",
+  comment_receipt_failed: "平台拒绝了本次评论，该条不再重试，冷却 5 分钟后自动恢复写入",
   comment_visible_but_not_own: "无法确认页面上的评论由当前账号发出",
   comment_like_receipt_and_state_verified: "已核验平台回执及点赞状态",
   state_transition_verified: "已核验操作后的状态变化",

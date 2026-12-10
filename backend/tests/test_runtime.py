@@ -781,8 +781,9 @@ def test_active_automation_tasks_ignores_stale_db_rows(db):
 def _warmup_logs(db, task_id="warm_1") -> list[str]:
     from app.api import task_logs
 
+    # list_for 已在 21e0a43 去掉 limit 参数（改为全量返回）；这里不需要再传 limit。
     return [str(r.get("message") or "")
-            for r in task_logs.list_for(db, task_id, limit=200)]
+            for r in task_logs.list_for(db, task_id)]
 
 
 def test_warmup_logs_are_clean_and_reconcilable(db, shell_online, monkeypatch):
