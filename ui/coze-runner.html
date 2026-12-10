@@ -206,10 +206,22 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
 body.embedded{min-height:100%;overflow-x:hidden}
 body.embedded .page{width:100%;max-width:none;margin:0;padding:16px 20px 24px}
 body.embedded .page-head{display:none}
+/* 视频创作下的两个子页：扣子工作流 / 数字人口播。嵌进面板时页头被隐藏，
+   这条切换条要留在外面，否则用户进得去数字人、回不来。 */
+.seg{display:flex;gap:4px;padding:3px;margin:0 0 12px;width:max-content;
+  background:rgba(255,255,255,.04);border:1px solid var(--line);border-radius:8px}
+.seg a,.seg span{display:inline-flex;align-items:center;min-height:28px;padding:0 12px;border-radius:6px;
+  color:var(--ink-3);font-size:12px;text-decoration:none}
+.seg a:hover{color:var(--ink);background:rgba(255,255,255,.05)}
+.seg .on{background:var(--primary-soft);color:#93c5fd;font-weight:600}
 </style>
 </head>
 <body>
 <div class="page">
+  <div class="seg">
+    <span class="on">扣子工作流</span>
+    <a href="./dh-studio.html">数字人口播</a>
+  </div>
   <header class="page-head">
     <h1>视频创作</h1>
     <p>选择获客工作流，填写素材与内容参数后运行生成。</p>

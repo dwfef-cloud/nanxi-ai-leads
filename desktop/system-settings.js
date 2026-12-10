@@ -18,6 +18,44 @@
 const fs = require("fs");
 const path = require("path");
 
+const DH_AUDIO_EXT = ["mp3", "wav", "m4a", "aac", "flac", "ogg"];
+const DH_VIDEO_EXT = ["mp4", "mov", "m4v", "mkv", "webm"];
+
+/**
+ * 数字人素材选择：形象视频 / 配音音频，单选，返回绝对路径。
+ *
+ * 为什么不放进 cookie-session.js：那个模块不在 electron-builder 的 files 白名单里，
+ * 打包版 require("./cookie-session") 会 MODULE_NOT_FOUND（见 package.json 已补）。
+ * 这个函数放本模块，patch_asar 后立刻可用，不必等重新打包。
+ *
+ * 为什么不复用 pickPublishMedia：那个按「一篇作品一段视频」得多选 + 时长校验，
+ * 且过滤器里没有音频。数字人只要一个文件，音频还得能选。
+ */
+async function pickDhMedia(kind) {
+  const isAudio = String(kind || "video") === "audio";
+  const { dialog } = require("electron");
+  const res = await dialog.showOpenDialog({
+    title: isAudio
+      ? "选择配音音频（16kHz 单声道 mp3/wav 最佳）"
+      : "选择形象视频（正脸、光线均匀，10-30 秒）",
+    properties: ["openFile"],
+    filters: isAudio
+      ? [{ name: "音频", extensions: DH_AUDIO_EXT }]
+      : [{ name: "视频", extensions: DH_VIDEO_EXT }],
+  });
+  if (!res || res.canceled || !res.filePaths.length) {
+    return { success: false, canceled: true, msg: "已取消选择" };
+  }
+  const full = res.filePaths[0];
+  let size = 0;
+  try {
+    size = fs.statSync(full).size;
+  } catch (e) {
+    return { success: false, msg: `${path.basename(full)}：文件读取失败` };
+  }
+  return { success: true, files: [{ path: full, name: path.basename(full), size }] };
+}
+
 const DEFAULTS = {
   uiZoomFactor: 100,
   useSystemProxy: false,
@@ -312,8 +350,16 @@ async function handleShellCommand(cmd) {
     if (cmd.action === "clear-cache") return await clearCaches();
     if (cmd.action === "cleanup-idle-accounts") return cleanupIdlePartitions(cmd.days);
     if (cmd.action === "read-clipboard-image") return readClipboardImage();
+    // 数字人素材选择不依赖 cookie-session，放在 require 之前——
+    // 那个模块曾在打包白名单里缺失，一旦 require 抛错，这里的分支也会被一起吞掉。
+    if (cmd.action === "pick-dh-media") return await pickDhMedia(cmd.kind || cmd.mediaType);
     // 账号池 CK / 作品发布素材：登录态与文件系统都只在壳里，后端只能下发任务
-    const cookie = require("./cookie-session");
+    let cookie;
+    try {
+      cookie = require("./cookie-session");
+    } catch (e) {
+      return { ok: false, error: `壳侧素材模块缺失（cookie-session.js 未打进 app.asar）：${e.message}` };
+    }
     if (cmd.action === "apply-cookies") {
       return await cookie.applyCookies(cmd.accountId, cmd.cookies);
     }

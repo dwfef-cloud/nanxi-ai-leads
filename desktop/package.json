@@ -56,6 +56,7 @@
       "live-comment-extras.js",
       "autoreply-dm.js",
       "profile-qr.js",
+      "cookie-session.js",
       "offline-test.js",
       "_verify/offline_action_driver.js",
       "_verify/offline_dom_fixture.js",

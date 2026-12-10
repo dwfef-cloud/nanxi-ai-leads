@@ -42,8 +42,8 @@ from fastapi import APIRouter, Body, Request
 from fastapi.responses import HTMLResponse
 from starlette.concurrency import run_in_threadpool
 
-from app import (ai_personas, collector, comment_likes, export_files, leadgen_pools, nurture_config,
-                 playbook_library, scheduler, schedules, webhook_test)
+from app import (ai_personas, collector, comment_likes, digital_human, export_files, leadgen_pools,
+                 nurture_config, playbook_library, scheduler, schedules, webhook_test)
 from app.api import (account_data, account_pool, aggregate, app_settings, cookie_session,
                      desktop_commands, event_bus, faq_content, faq_feedback, license_local,
                      live_dashboard, task_logs, task_runner, task_store, self_warmup,
@@ -4783,7 +4783,83 @@ def _execution_history(payload: Any) -> dict:
     }
 
 
+def _dh_args(payload: Any) -> dict:
+    """通道入参归一：壳可能原样透传数组（见 _RAW_ARGS_CHANNELS），也可能给对象。"""
+    if isinstance(payload, list):
+        first = payload[0] if payload else {}
+        return dict(first) if isinstance(first, Mapping) else {}
+    return dict(payload) if isinstance(payload, Mapping) else {}
+
+
+def _dh_engines(_payload: Any) -> dict:
+    return digital_human.engines_status(str(DB_PATH))
+
+
+def _dh_settings(payload: Any) -> dict:
+    return digital_human.settings_save(str(DB_PATH), _dh_args(payload))
+
+
+def _dh_submit(payload: Any) -> dict:
+    return digital_human.submit(str(DB_PATH), _dh_args(payload))
+
+
+def _dh_task_id(payload: Any) -> str:
+    args = _dh_args(payload)
+    return str(args.get("id") or args.get("taskId") or "")
+
+
+def _dh_status(payload: Any) -> dict:
+    return digital_human.status(str(DB_PATH), _dh_task_id(payload))
+
+
+def _dh_tasks(payload: Any) -> dict:
+    args = _dh_args(payload)
+    try:
+        limit = int(args.get("limit") or 20)
+    except (TypeError, ValueError):
+        limit = 20
+    return digital_human.list_tasks(str(DB_PATH), limit)
+
+
+def _dh_cancel(payload: Any) -> dict:
+    return digital_human.cancel(str(DB_PATH), _dh_task_id(payload))
+
+
+def _dh_to_publish(payload: Any) -> dict:
+    args = _dh_args(payload)
+    extra = {key: args[key] for key in ("title", "description", "accountId") if key in args}
+    return digital_human.to_publish(str(DB_PATH), _dh_task_id(payload), extra)
+
+
+def _dh_pick_media(payload: Any) -> dict:
+    """数字人素材选择：走壳里的原生文件框。
+
+    浏览器（含 iframe）拿不到 <input type=file> 的真实路径，而 MuseTalk 需要的是
+    本地绝对路径，所以这一步必须由壳来选。壳没响应时退回「让用户粘贴路径」。
+    """
+    args = _dh_args(payload)
+    kind = "audio" if str(args.get("kind") or "").lower() == "audio" else "video"
+    res = _shell_task("pick-dh-media", timeout=600.0, kind=kind)
+    if res is None:
+        return {"success": False, "msg": "桌面壳未响应，无法打开文件选择框；也可以直接粘贴绝对路径"}
+    if res.get("canceled"):
+        return {"success": False, "canceled": True, "msg": "已取消选择"}
+    if not res.get("success", res.get("ok")):
+        return {"success": False, "msg": str(res.get("msg") or res.get("error") or "选择素材失败")}
+    return {"success": True, "files": res.get("files") or []}
+
+
 EXPLICIT: dict[str, Callable[[dict], Any]] = {
+    # 数字人口播：双引擎（本机 MuseTalk / 聚合 AI）。产物统一落 data/digital_human，
+    # 送发布只写 draft 任务，账号与排期仍由用户在「作品发布」确认。
+    "dh-engines": _dh_engines,
+    "dh-settings": _dh_settings,
+    "dh-submit": _dh_submit,
+    "dh-status": _dh_status,
+    "dh-tasks": _dh_tasks,
+    "dh-cancel": _dh_cancel,
+    "dh-to-publish": _dh_to_publish,
+    "dh-pick-media": _dh_pick_media,
     # 授权 / 系统信息
     "check-auth": _license,
     "refresh-auth": _license,

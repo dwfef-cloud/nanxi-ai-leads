@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta content="width=device-width, initial-scale=1.0" name="viewport">
+<title>数字人口播</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='23' font-size='16' font-weight='900' text-anchor='middle' fill='%233b82f6' font-family='sans-serif'%3E人%3C/text%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#0f172a; --card:#1e293b; --ink:#f8fafc; --ink-2:#cbd5e1; --ink-3:#94a3b8; --ink-4:#64748b;
+  --line:rgba(255,255,255,.08); --line-strong:rgba(255,255,255,.14);
+  --primary:#3b82f6; --primary-soft:rgba(59,130,246,.15);
+  --green:#34d399; --amber:#fbbf24; --red:#f87171; --purple:#a78bfa;
+  --mono:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,Courier,monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  background:var(--bg);color:var(--ink);min-height:100vh;font-size:13px}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:8px}
+.page{width:100%;max-width:1180px;margin:0 auto;padding:16px 24px 32px}
+.seg{display:flex;gap:4px;padding:3px;margin-bottom:14px;width:max-content;
+  background:rgba(255,255,255,.04);border:1px solid var(--line);border-radius:8px}
+.seg a,.seg span{display:inline-flex;align-items:center;min-height:30px;padding:0 14px;border-radius:6px;
+  color:var(--ink-3);font-size:12px;text-decoration:none;cursor:pointer}
+.seg a:hover{color:var(--ink);background:rgba(255,255,255,.05)}
+.seg .on{background:var(--primary-soft);color:#93c5fd;font-weight:600}
+h1{font-size:20px;font-weight:700;line-height:1.35}
+.sub{margin-top:5px;color:var(--ink-3);font-size:12px;line-height:1.6}
+.engines{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:14px 0 12px}
+.engine{position:relative;display:block;padding:12px 14px;border:1px solid var(--line);border-radius:8px;
+  background:var(--card);cursor:pointer;transition:border-color .15s,background .15s}
+.engine input{position:absolute;opacity:0;pointer-events:none}
+.engine:hover{border-color:var(--line-strong)}
+.engine.on{border-color:var(--primary);background:rgba(59,130,246,.08)}
+.engine.off{opacity:.6}
+.engine .ttl{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600}
+.engine .tag{margin-left:auto;padding:1px 7px;border-radius:5px;font-size:11px;font-weight:500}
+.engine .desc{margin-top:6px;color:var(--ink-3);font-size:11.5px;line-height:1.55}
+.engine .why{margin-top:6px;color:var(--amber);font-size:11.5px;line-height:1.55}
+.tag.ok{background:rgba(52,211,153,.14);color:var(--green)}
+.tag.no{background:rgba(251,191,36,.14);color:var(--amber)}
+.cols{display:grid;grid-template-columns:1.05fr .95fr 1.1fr;gap:12px;align-items:start}
+.card{padding:14px 16px;background:var(--card);border:1px solid var(--line);border-radius:8px}
+.card h2{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:13px;font-weight:650}
+.card h2 .hint{font-size:11px;font-weight:400;color:var(--ink-4)}
+label.f{display:block;margin-top:10px}
+label.f:first-of-type{margin-top:0}
+label.f > span{display:block;margin-bottom:5px;color:var(--ink-2);font-size:12px}
+label.f .req{color:var(--red)}
+.row{display:flex;gap:6px}
+input[type=text],textarea{width:100%;padding:7px 9px;background:rgba(255,255,255,.05);
+  border:1px solid var(--line);border-radius:6px;color:var(--ink);font:inherit;font-size:12px}
+textarea{resize:vertical;min-height:62px;line-height:1.6}
+input:focus,textarea:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 2px rgba(59,130,246,.16)}
+.btn{padding:6px 12px;border:1px solid var(--line-strong);border-radius:6px;background:rgba(255,255,255,.05);
+  color:var(--ink);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.btn:hover{background:rgba(255,255,255,.09)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.primary{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:600}
+.btn.primary:hover{background:#2f74e0}
+.btn.ghost{background:transparent}
+.btn.wide{width:100%;min-height:36px}
+.mono{font-family:var(--mono);font-size:11px;color:var(--ink-3);word-break:break-all}
+.bar{height:6px;margin:10px 0 6px;border-radius:4px;background:rgba(255,255,255,.08);overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--primary);transition:width .4s}
+.stage{display:flex;justify-content:space-between;color:var(--ink-2);font-size:12px}
+.log{margin-top:8px;max-height:150px;overflow:auto;padding:8px;border-radius:6px;
+  background:#0b1220;border:1px solid var(--line);font-family:var(--mono);font-size:11px;
+  line-height:1.6;color:var(--ink-3);white-space:pre-wrap;word-break:break-all}
+.tasks{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+.tasks .it{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.04);font-size:11.5px}
+.tasks .it:last-child{border-bottom:0}
+.tasks .it .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+.st{flex:none;padding:1px 6px;border-radius:5px;font-size:10.5px}
+.st.done{background:rgba(52,211,153,.14);color:var(--green)}
+.st.failed{background:rgba(248,113,113,.14);color:var(--red)}
+.st.running,.st.queued{background:rgba(59,130,246,.16);color:#93c5fd}
+.st.canceled{background:rgba(148,163,184,.16);color:var(--ink-3)}
+video{width:100%;margin-top:10px;border-radius:6px;background:#000}
+details{margin-top:10px}
+summary{cursor:pointer;color:var(--ink-3);font-size:11.5px;user-select:none}
+details[open] summary{margin-bottom:8px;color:var(--ink-2)}
+.note{margin-top:10px;padding:7px 9px;border-radius:6px;background:rgba(251,191,36,.08);
+  border:1px solid rgba(251,191,36,.18);color:#fcd34d;font-size:11px;line-height:1.6}
+#toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,16px);padding:9px 16px;border-radius:7px;
+  background:#111c30;border:1px solid var(--line-strong);color:var(--ink);font-size:12px;
+  opacity:0;pointer-events:none;transition:.22s;z-index:99}
+#toast.show{opacity:1;transform:translate(-50%,0)}
+@media(max-width:980px){.cols{grid-template-columns:1fr}.engines{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="seg">
+    <a href="./coze-runner.html?embedded=1">扣子工作流</a>
+    <span class="on">数字人口播</span>
+  </div>
+
+  <h1>数字人口播</h1>
+  <p class="sub">选引擎 → 形象视频 + 配音 → 生成口型同步成片 → 送入作品发布队列（需在「作品发布」确认账号与排期）</p>
+
+  <div class="engines" id="engines"></div>
+
+  <details>
+    <summary>引擎设置（本机目录 / 平台接口）</summary>
+    <div class="cols">
+      <div class="card">
+        <label class="f"><span>本机数字人目录</span>
+          <div class="row"><input id="cfgLocalDir" type="text" placeholder="含 run_generation.py 的目录"><button class="btn" onclick="detectDir()">探测</button></div>
+        </label>
+        <label class="f"><span>本机服务地址</span><input id="cfgLocalUrl" type="text" placeholder="http://127.0.0.1:7860"></label>
+        <label class="f"><span>成片目录（MuseTalk results/output/v15）</span><input id="cfgResultsDir" type="text" placeholder="留空按目录自动推导"></label>
+      </div>
+      <div class="card">
+        <label class="f"><span>平台接口地址</span><input id="cfgQuantvUrl" type="text" placeholder="待对接文档"></label>
+        <label class="f"><span>平台 API 密钥</span><input id="cfgQuantvKey" type="password" placeholder="留空表示不修改"></label>
+        <div class="note">平台侧还缺「创建任务 / 查询任务 / 取成片」的字段定义，填了也不会跑——等对接文档补齐后再启用。</div>
+      </div>
+      <div class="card">
+        <label class="f"><span>bbox_shift（嘴型偏移，默认 0）</span><input id="cfgBbox" type="text" placeholder="0"></label>
+        <label class="f"><span>解析模式</span><input id="cfgParsing" type="text" placeholder="jaw"></label>
+        <button class="btn wide" style="margin-top:12px" onclick="saveSettings()">保存设置</button>
+      </div>
+    </div>
+  </details>
+
+  <div class="cols" style="margin-top:12px">
+    <section class="card">
+      <h2>素材 <span class="hint">形象正脸、光线均匀</span></h2>
+      <label class="f"><span>形象视频 <b class="req">*</b>（10-30 秒）</span>
+        <div class="row"><input id="avatarPath" type="text" placeholder="粘贴绝对路径，或点右侧选择">
+          <button class="btn" onclick="pick('avatar')">选择</button></div>
+      </label>
+      <label class="f"><span>配音音频 <b class="req">*</b>（16kHz 单声道）</span>
+        <div class="row"><input id="audioPath" type="text" placeholder="粘贴 mp3/wav 绝对路径">
+          <button class="btn" onclick="pick('audio')">选择</button></div>
+      </label>
+      <div class="note">配音请用你现有的音色工具生成后放进来。系统暂不含 TTS，避免音色与真人不一致。</div>
+    </section>
+
+    <section class="card">
+      <h2>文案 <span class="hint">用于成片标题与描述</span></h2>
+      <label class="f"><span>标题</span><input id="title" type="text" placeholder="发布时用的标题，可留空"></label>
+      <label class="f"><span>描述 / 正文</span><textarea id="description" placeholder="作品描述，可留空；带话题会自动带上"></textarea></label>
+      <label class="f"><span>口播稿（仅记录，方便回查）</span><textarea id="script" placeholder="这段配音对应的文字稿"></textarea></label>
+    </section>
+
+    <section class="card">
+      <h2>任务</h2>
+      <div class="stage"><span id="stageText">尚未提交</span><span id="pctText">0%</span></div>
+      <div class="bar"><i id="barFill"></i></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" id="btnSubmit" onclick="submitTask()" style="flex:1">开始生成</button>
+        <button class="btn ghost" id="btnCancel" onclick="cancelTask()" disabled>取消</button>
+      </div>
+      <div id="resultBox"></div>
+      <div class="log" id="logBox">等待提交…</div>
+      <div class="tasks" id="taskList"></div>
+    </section>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+const LS = 'nmw_dh_form';
+const MEM = {};
+function lsGet(k){try{return localStorage.getItem(k)}catch(e){return MEM[k]||null}}
+function lsSet(k,v){try{localStorage.setItem(k,v)}catch(e){MEM[k]=v}}
+function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(t._tm);t._tm=setTimeout(()=>t.classList.remove('show'),2400)}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
+
+async function ipc(channel, args){
+  const resp = await fetch('/ipc/' + encodeURIComponent(channel), {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({args:[args||{}]})
+  });
+  if(!resp.ok) throw new Error('HTTP ' + resp.status);
+  const packet = await resp.json();
+  if(!packet || packet.success === false) throw new Error((packet && packet.error) || '通道未接通');
+  const data = packet.data;
+  if(data && data.success === false) throw new Error(data.error || data.msg || '系统返回失败');
+  return data;
+}
+
+let ENGINES = [];
+let CURRENT = null;
+let TIMER = null;
+
+const state = JSON.parse(lsGet(LS) || '{}');
+['avatarPath','audioPath','title','description','script'].forEach(k=>{
+  const el = $('#'+k); if(el && state[k]) el.value = state[k];
+  if(el) el.addEventListener('input', ()=>{ state[k]=el.value; lsSet(LS, JSON.stringify(state)); });
+});
+let ENGINE_KEY = state.engine || 'local';
+
+function cardHTML(e){
+  const on = e.key === ENGINE_KEY;
+  const tag = e.available ? '<span class="tag ok">可用</span>' : '<span class="tag no">不可用</span>';
+  const desc = e.key === 'local'
+    ? '零成本，跑本机 GPU；效果取决于形象素材质量，需要先启动 7860 服务'
+    : '按量计费，效果好；需要平台接口密钥';
+  return '<label class="engine ' + (on?'on':'') + (e.available?'':' off') + '" data-key="' + e.key + '">' +
+    '<input type="radio" name="engine" value="' + e.key + '"' + (on?' checked':'') + '>' +
+    '<div class="ttl">' + esc(e.label) + tag + '</div>' +
+    '<div class="desc">' + desc + '</div>' +
+    (e.available ? '' : '<div class="why">' + esc(e.reason || '不可用') + '</div>') +
+    '</label>';
+}
+
+function renderEngines(){
+  $('#engines').innerHTML = ENGINES.map(cardHTML).join('');
+  $('#engines').querySelectorAll('.engine').forEach(el=>{
+    el.addEventListener('click', ()=>{
+      ENGINE_KEY = el.dataset.key;
+      state.engine = ENGINE_KEY; lsSet(LS, JSON.stringify(state));
+      renderEngines();
+    });
+  });
+}
+
+async function loadEngines(){
+  try{
+    const data = await ipc('dh-engines', {});
+    ENGINES = data.engines || [];
+    const cfg = data.config || {};
+    if(cfg.local_dir) $('#cfgLocalDir').value = cfg.local_dir;
+    if(cfg.local_base_url) $('#cfgLocalUrl').value = cfg.local_base_url;
+    if(cfg.local_results_dir) $('#cfgResultsDir').value = cfg.local_results_dir;
+    if(cfg.quantv_base_url) $('#cfgQuantvUrl').value = cfg.quantv_base_url;
+    if(cfg.bbox_shift !== undefined) $('#cfgBbox').value = cfg.bbox_shift;
+    if(cfg.parsing_mode) $('#cfgParsing').value = cfg.parsing_mode;
+    if(cfg.quantv_key_configured) $('#cfgQuantvKey').placeholder = '已配置（留空不修改）';
+    if(!ENGINES.find(e=>e.key===ENGINE_KEY)){
+      const first = ENGINES.find(e=>e.available) || ENGINES[0];
+      if(first){ ENGINE_KEY = first.key; }
+    }
+    renderEngines();
+  }catch(err){
+    $('#engines').innerHTML = '<div class="engine off"><div class="ttl">引擎状态读取失败</div><div class="why">' + esc(err.message) + '</div></div>';
+  }
+}
+
+async function detectDir(){
+  await loadEngines();
+  const local = ENGINES.find(e => e.key === 'local');
+  if(local && local.available) toast('已探测到本机服务：' + (local.baseUrl || '7860 可用'));
+  else toast(local && local.reason ? local.reason : '没有探测到本机服务');
+}
+
+async function saveSettings(){
+  const patch = {
+    local_dir: $('#cfgLocalDir').value.trim(),
+    local_base_url: $('#cfgLocalUrl').value.trim() || 'http://127.0.0.1:7860',
+    local_results_dir: $('#cfgResultsDir').value.trim(),
+    quantv_base_url: $('#cfgQuantvUrl').value.trim(),
+    bbox_shift: Number($('#cfgBbox').value || 0),
+    parsing_mode: $('#cfgParsing').value.trim() || 'jaw',
+    default_engine: ENGINE_KEY,
+  };
+  const key = $('#cfgQuantvKey').value.trim();
+  if(key) patch.quantv_api_key = key;
+  try{
+    await ipc('dh-settings', patch);
+    $('#cfgQuantvKey').value = '';
+    toast('设置已保存');
+    loadEngines();
+  }catch(e){ toast('保存失败：' + e.message); }
+}
+
+async function pick(which){
+  const kind = which === 'avatar' ? 'video' : 'audio';
+  try{
+    const data = await ipc('dh-pick-media', {kind});
+    const files = data.files || [];
+    if(!files.length) return;
+    const item = files[0];
+    const path = typeof item === 'string' ? item : (item.path || item.filePath || '');
+    if(!path) return;
+    if(which === 'avatar'){ $('#avatarPath').value = path; state.avatarPath = path; }
+    else { $('#audioPath').value = path; state.audioPath = path; }
+    lsSet(LS, JSON.stringify(state));
+    if(which === 'audio') toast('确认是 16kHz 单声道，否则口型会漂');
+  }catch(e){ toast('打开选择框失败，请直接粘贴路径'); }
+}
+
+function setProgress(task){
+  const pct = Math.max(0, Math.min(100, Number(task.progress || 0)));
+  $('#barFill').style.width = pct + '%';
+  $('#pctText').textContent = pct + '%';
+  $('#stageText').textContent = task.stage || task.status || '—';
+  $('#logBox').textContent = task.log_text || '（暂无日志）';
+  $('#logBox').scrollTop = $('#logBox').scrollHeight;
+}
+
+function renderResult(task){
+  const box = $('#resultBox');
+  if(task.status === 'done' && task.output_path){
+    const src = '/dh-output/' + encodeURIComponent(task.id);
+    box.innerHTML = '<video controls preload="metadata" src="' + src + '"></video>' +
+      '<div class="row" style="margin-top:8px">' +
+      '<button class="btn primary" style="flex:1" onclick="sendToPublish()">送入发布队列</button>' +
+      '<a class="btn ghost" href="' + src + '" download>下载</a></div>';
+  } else if(task.status === 'failed'){
+    box.innerHTML = '<div class="note" style="background:rgba(248,113,113,.08);border-color:rgba(248,113,113,.2);color:#fca5a5">' +
+      esc(task.error || '生成失败') + '</div>';
+  } else if(task.publish_task_id){
+    box.innerHTML = '<div class="note">已加入发布队列，请到「作品发布」选账号并排期。</div>';
+  } else {
+    box.innerHTML = '';
+  }
+}
+
+async function submitTask(){
+  const avatar = $('#avatarPath').value.trim();
+  const audio = $('#audioPath').value.trim();
+  if(!avatar || !audio){ toast('形象视频和配音音频都要先选'); return; }
+  $('#btnSubmit').disabled = true;
+  try{
+    const data = await ipc('dh-submit', {
+      engine: ENGINE_KEY, avatarPath: avatar, audioPath: audio,
+      title: $('#title').value.trim(), description: $('#description').value.trim(),
+      script: $('#script').value.trim(),
+    });
+    CURRENT = data.task;
+    state.lastTaskId = CURRENT.id; lsSet(LS, JSON.stringify(state));
+    setProgress(CURRENT);
+    renderResult(CURRENT);
+    $('#btnCancel').disabled = false;
+    startPolling();
+    loadTasks();
+  }catch(e){
+    toast('提交失败：' + e.message);
+  }finally{
+    $('#btnSubmit').disabled = false;
+  }
+}
+
+function startPolling(){
+  clearInterval(TIMER);
+  TIMER = setInterval(async ()=>{
+    if(!CURRENT) return;
+    try{
+      const data = await ipc('dh-status', {id: CURRENT.id});
+      CURRENT = data.task;
+      setProgress(CURRENT);
+      renderResult(CURRENT);
+      if(['done','failed','canceled'].includes(CURRENT.status)){
+        clearInterval(TIMER); TIMER = null;
+        $('#btnCancel').disabled = true;
+        loadTasks();
+        if(CURRENT.status === 'done') toast('生成完成');
+      }
+    }catch(e){ /* 后端重启中，下一轮再试 */ }
+  }, 2000);
+}
+
+async function cancelTask(){
+  if(!CURRENT) return;
+  try{
+    await ipc('dh-cancel', {id: CURRENT.id});
+    $('#btnCancel').disabled = true;
+    toast('已取消');
+  }catch(e){ toast('取消失败：' + e.message); }
+}
+
+async function sendToPublish(){
+  if(!CURRENT) return;
+  try{
+    const data = await ipc('dh-to-publish', {id: CURRENT.id});
+    toast(data.note || '已加入发布队列');
+    renderResult({...CURRENT, publish_task_id: data.publishTaskId});
+    loadTasks();
+  }catch(e){ toast('送入失败：' + e.message); }
+}
+
+async function loadTasks(){
+  try{
+    const data = await ipc('dh-tasks', {limit: 8});
+    const list = data.tasks || [];
+    $('#taskList').innerHTML = list.map(t=>{
+      const name = t.title || (t.avatar_path ? t.avatar_path.split(/[\\/]/).pop() : t.id);
+      const label = {done:'完成', failed:'失败', running:'生成中', queued:'排队', canceled:'已取消'}[t.status] || t.status;
+      return '<div class="it"><span class="st ' + t.status + '">' + label + '</span>' +
+        '<span class="n" title="' + esc(t.error || name) + '">' + esc(name) + '</span>' +
+        '<span class="mono">' + esc((t.engine === 'local' ? '本机' : '平台')) + '</span></div>';
+    }).join('') || '<div class="it"><span class="n">还没有任务</span></div>';
+  }catch(e){ /* 忽略 */ }
+}
+
+loadEngines();
+loadTasks();
+if(state.lastTaskId){ CURRENT = {id: state.lastTaskId}; startPolling(); }
+</script>
+</body>
+</html>

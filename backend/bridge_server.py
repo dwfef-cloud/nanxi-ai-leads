@@ -33,7 +33,7 @@ from app.api.execution_dashboard import execution_dashboard_router
 from app.api.ipc_bridge import DB_PATH, RENDERER_DIR, router as ipc_router
 from app.api.pipeline_api import pipeline_router
 from app.api.router import api_router
-from app.paths import EXPORT_DIR, ensure
+from app.paths import DATA_DIR, EXPORT_DIR, ensure
 from app.engagement.api import engagement_router
 from app.engagement.pool_api import pool_router
 from app.execution.api import execution_router
@@ -124,6 +124,11 @@ if _MANAGE_DIR.is_dir() and os.getenv("LEGACY_MANAGE", "1") != "0":
 # 数据导出下载（export_service 把 CSV 落在 data/exports，返回 /exports/xxx）
 _EXPORT_DIR = ensure(EXPORT_DIR)
 app.mount("/exports", StaticFiles(directory=str(_EXPORT_DIR)), name="exports")
+
+# 数字人成片（/dh-output/<task>.mp4）：给前端 <video> 预览与下载。
+# 用 StaticFiles 而不是逐条 FileResponse —— 拖进度条要 Range 支持，它现成。
+_DH_OUTPUT_DIR = ensure(Path(DATA_DIR) / "digital_human")
+app.mount("/dh-output", StaticFiles(directory=str(_DH_OUTPUT_DIR)), name="dh-output")
 
 # 运营后台前端（/admin/）。先注册 /admin 的跳转，再挂静态目录——
 # Starlette 按注册顺序匹配，admin_router 已在其前面注册，/admin/api/* 不会被静态目录截走。
