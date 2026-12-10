@@ -116,6 +116,23 @@ def test_reply_actions_empty_when_nothing_selected():
     assert autoreply._reply_actions(_cfg(actionReplyReply=False)) == {}
 
 
+def test_reply_actions_reply_defaults_on_when_field_missing():
+    """老任务配置快照缺 actionReplyReply 时按 UI 默认（开启）处理，避免界面开着却不回。"""
+    cfg = _cfg()
+    cfg.pop("actionReplyReply", None)
+    got = autoreply._reply_actions(cfg)
+    assert got.get("reply-comment") == 1
+    # 只有自动回复缺省开；点赞/关注/私信仍需显式，不扩散写动作
+    assert "like-comment" not in got and "follow-user" not in got and "send-dm" not in got
+
+
+def test_reply_actions_missing_field_respects_explicit_off():
+    """显式 false 依然能关掉楼中楼回复（尊重用户自主权）。"""
+    cfg = _cfg()
+    cfg["actionReplyReply"] = False
+    assert "reply-comment" not in autoreply._reply_actions(cfg)
+
+
 def test_scope_actions_includes_reply_names():
     """作用域必须把回复链路的动作名摊进去，否则签名直接被判不在范围。"""
     acts = autoreply._scope_actions(

@@ -342,9 +342,16 @@ def _task_shape(row: Mapping, *, source_table: str) -> dict:
 # 真数据通道
 # --------------------------------------------------------------------------
 def _license(_: dict) -> dict:
+    # 注意：这里的 maxConcurrentAccounts 是「每平台可登录的上限配额」，不是当前账号数。
+    # 旧实现误取 accounts 表行数（已登 1 个就显示上限 1），导致授权弹窗里
+    # 「每个平台最多同时登录 N 个账号」显示成已用数量。改为取真实席位（旗舰 30）。
+    try:
+        seats = int(_license_entitlement({}).get("seats") or 0)
+    except Exception:  # noqa: BLE001 - 席位计算失败不阻断授权弹窗
+        seats = 0
     base = {
         "success": True,
-        "maxConcurrentAccounts": _scalar("SELECT COUNT(*) FROM accounts") if _table_exists("accounts") else 0,
+        "maxConcurrentAccounts": seats,
         "aiQuota": 0, "deviceId": _device_id(), "runtimeConfig": {}, "offline": True,
         "demo": False, "mode": "live",
     }
@@ -2885,17 +2892,37 @@ def _lead_history(_: dict) -> list[dict]:
     return list(groups.values())
 
 
+# 套餐权益保底席位（对应前端「版本权益对比表」）。
+# 旗舰版承诺「每平台最多同时登录 30 个账号」，故 ALS-U 码即使后台漏登/错登为 1，
+# 也要按 30 席放行；其余套餐维持既有口径（后台登记优先，未登记兜底 1），
+# 避免擅自扩大商业授权范围。后台显式登记更高席位时始终遵从后台。
+_PLAN_FLOOR_SEATS = {"ultimate": 30}
+
+
 def _als_license_seats(code: str) -> int:
-    """商业码（ALS-）的席位按发行方后台登记的 seats 算；后台不可用时按 1 兜底。"""
+    """商业码（ALS-）席位：后台登记优先；旗舰码按权益表保底 30 席。
+
+    - 从码内解析套餐（离线可校验，换机/后台库不可用也能识别旗舰版）；
+    - 后台登记的 seats 更大时遵从后台，更小或未登记时用套餐保底席位；
+    - 非旗舰套餐保底 1，保持旧行为不变。
+    """
+    floor = 1
+    try:
+        from app.admin.keys import parse_code
+
+        parsed = parse_code(code) or {}
+        floor = int(_PLAN_FLOOR_SEATS.get(str(parsed.get("plan") or ""), 1))
+    except Exception:  # noqa: BLE001 - 解析失败按旧口径兜底
+        pass
     try:
         from app.admin.store import AdminStore
 
         lic = AdminStore().get_license(code)
         if lic:
-            return max(1, int(lic.get("seats") or 1))
-    except Exception:  # noqa: BLE001 - 后台库缺失/换机部署时按 1 席兜底
+            return max(int(lic.get("seats") or 1), floor)
+    except Exception:  # noqa: BLE001 - 后台库缺失/换机部署时用套餐保底席位
         pass
-    return 1
+    return floor
 
 
 def _demo_license_seats(state: dict) -> int:
@@ -2951,8 +2978,8 @@ def _license_entitlement(_: dict) -> dict:
         "licenseTier": overlay.get("licenseTier") or "local-demo",
         "licenseTierLabel": overlay.get("licenseTierLabel") or "本地演示授权",
         "activatedCodes": len(state.get("codes") or []),
-        "rule": "1 个已激活授权码 = 1 个账号席位",
-        "note": "席位按授权登记折算；本地演示授权不代表商业授权额度",
+        "rule": "旗舰版按权益保底 30 席；其他套餐按后台登记席位，未登记按 1 席兜底",
+        "note": "旗舰版每平台最多同时登录 30 个账号；后台登记更高席位时以后台为准",
     }
 
 

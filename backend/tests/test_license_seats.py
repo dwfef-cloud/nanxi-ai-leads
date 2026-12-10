@@ -102,3 +102,50 @@ def test_missing_admin_store_falls_back_to_one_seat(license_state, monkeypatch):
     monkeypatch.setattr(admin_store, "AdminStore", BrokenStore)
     out = ipc_bridge._license_entitlement({})
     assert out["success"] and out["seats"] == 1
+
+
+def test_ultimate_license_floor_30_even_if_admin_misregisters(license_state, monkeypatch):
+    """旗舰版承诺「最多 30 个账号」：后台漏登/错登 seats=1 也要放行 30 席。"""
+    code = "ALS-UZZZ-WX74UU5J-PFJR"
+    _activate(license_state, code, plan="ultimate")
+
+    class MisregisteredStore:
+        def get_license(self, c):
+            return {"code": c, "seats": 1, "status": "active"} if c == code else None
+
+    import app.admin.store as admin_store
+    monkeypatch.setattr(admin_store, "AdminStore", MisregisteredStore)
+    out = ipc_bridge._license_entitlement({})
+    assert out["seats"] == 30
+    assert out["maxConcurrentAccounts"] == 30
+    assert out["licenseTier"] == "commercial"
+
+
+def test_ultimate_license_floor_30_when_admin_store_unavailable(license_state, monkeypatch):
+    """换机/后台库不可用时，旗舰码仍按套餐保底 30 席（码内可离线解析套餐）。"""
+    code = "ALS-UZZZ-WX74UU5J-PFJR"
+    _activate(license_state, code, plan="ultimate")
+
+    class BrokenStore:
+        def __init__(self, *a, **k):
+            raise RuntimeError("no admin db")
+
+    import app.admin.store as admin_store
+    monkeypatch.setattr(admin_store, "AdminStore", BrokenStore)
+    out = ipc_bridge._license_entitlement({})
+    assert out["success"] and out["seats"] == 30
+
+
+def test_ultimate_license_honours_higher_admin_seats(license_state, monkeypatch):
+    """后台显式登记更高席位（如 50）时遵从后台，不被保底 30 压制。"""
+    code = "ALS-UZZZ-WX74UU5J-PFJR"
+    _activate(license_state, code, plan="ultimate")
+
+    class HighSeatStore:
+        def get_license(self, c):
+            return {"code": c, "seats": 50, "status": "active"} if c == code else None
+
+    import app.admin.store as admin_store
+    monkeypatch.setattr(admin_store, "AdminStore", HighSeatStore)
+    out = ipc_bridge._license_entitlement({})
+    assert out["seats"] == 50

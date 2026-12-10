@@ -1878,14 +1878,19 @@ REPLY_ACTIONS_PER_PASS = 2
 def _reply_actions(cfg: dict) -> dict[str, int]:
     """「评论回复」链路要执行哪些动作。
 
-    watchReplies 在页面上默认是勾选态（`!== false` 才生效），但 actionReplyReply
-    必须显式开 —— 两者是 and 关系，所以不配动作时这里返回空，不会自己乱回。
+    watchReplies 在页面上默认是勾选态（`!== false` 才生效）；actionReplyReply
+    （楼中楼自动回复）同样默认开启 —— UI 默认值就是 `actionReplyReply: true`，
+    老任务配置快照缺这个字段时按开启处理，才不会出现「界面显示开着、后端却不回」。
+    两者仍是 and 关系：watchReplies 关掉就整条链路不生效。
+    其余三个动作（点赞/关注/私信）仍必须显式开，缺省不扩散写动作。
+    显式传 actionReplyReply:false 依然可以关闭（尊重用户自主权）。
     """
     if not _enabled(cfg, "enableAutoActions", default=True):
         return {}
     if not _enabled(cfg, "watchReplies", default=True):
         return {}
-    return {key: 1 for key, field in _REPLY_ACTION_FIELDS if _enabled(cfg, field)}
+    return {key: 1 for key, field in _REPLY_ACTION_FIELDS
+            if _enabled(cfg, field, default=(field == "actionReplyReply"))}
 
 
 def _notice_age_minutes(raw: str, now: float | None = None) -> int | None:

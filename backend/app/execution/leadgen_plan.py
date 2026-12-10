@@ -521,7 +521,7 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
         context_result = (comment_cache or {}).get(candidate["videoUrl"])
         if config.get("enableVideoComment"):
             context_cmd = {"type": "read-comments", "videoUrls": [candidate["videoUrl"]], "limit": 60}
-            if config.get("expandSubComments") is True:
+            if config.get("expandSubComments") is not False:
                 context_cmd["expandSubComments"] = True
             context_result = context_result or read(context_cmd)
             context_rows = [str(row.get("text") or "").strip() for row in context_result.get("comments", [])
@@ -574,7 +574,7 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
         # 从来没把它传下去 —— 开了也不生效。2026-11-18 补上，并给每行标 kind，
         # 好让「回复评论 / 点赞评论」知道目标是一条回复还是主评。
         command = {"type": "read-comments", "videoUrls": [candidate["videoUrl"]], "limit": 60}
-        if config.get("expandSubComments") is True:
+        if config.get("expandSubComments") is not False:
             command["expandSubComments"] = True
         result = context_result or read(command)
         context_already_counted = result is context_result
@@ -586,9 +586,14 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
             if not context_already_counted:
                 totals["commentsRead"] += 1
             source = {**source, "videoUrl": candidate["videoUrl"], "caption": candidate.get("title", "")}
+            # 逐条评论原文写入运行日志，便于用户回看评论真实措辞、据此处调意向词/话术/人设。
+            # 这里只做只读日志输出，不改变任何筛选/入库/动作逻辑（2026-12-10 用户要求）。
+            _cnick = str(source.get("nickname") or "未知").replace("\n", " ").replace("\r", " ")
+            _ctext = str(source.get("text") or "").replace("\n", " ").replace("\r", " ")
             reason = settings.comment_reason(config, source, self_names)
             # Keep excluded content as an ordinary lead, never as an action target.
             if reason and not reason.startswith("排除评论词"):
+                progress(f"评论 @{_cnick}：{_ctext[:100]} → 跳过（{reason}）")
                 record("filter-comment", candidate, "skipped", reason, str(source.get("text") or ""))
                 continue
             check()
@@ -604,6 +609,8 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                     matched = mode == "all" or not config["intentionKeywords"] or any(w in source["text"] for w in config["intentionKeywords"])
                     decision = {"matched": matched, "reason": "全部命中" if mode == "all" else "关键词匹配" if matched else "未命中意向词"}
             source["intentMatched"], source["intentReason"] = decision["matched"], decision["reason"]
+            progress(f"评论 @{_cnick}：{_ctext[:100]} → "
+                     f"{'命中' if decision['matched'] else '未命中'}（{decision['reason']}）")
             incoming.append(source)
             record("classify-comment", candidate, "candidate" if decision["matched"] else "skipped", decision["reason"], source["text"])
             if decision["matched"]:

@@ -1407,29 +1407,46 @@ async function createWindow(pane) {
   win.on("closed", () => { win = null; });
 }
 
+/* 2026-12-10：Electron 33 的 senderFrame.url 在主窗带 query / 导航 / iframe
+   时序下会指向子 frame 或为空，导致从评论获客页发起的真机启动被误判成「非法
+   来源」，UI 上反复弹「请从桌面客户端的评论获客页面启动」。改用更稳定的
+   webContents.getURL()（主 frame URL），senderFrame.url 仅作兜底。
+   核心安全边界 sender===win.webContents 不变：只有注入 preload.js 的主窗
+   才能调用本通道；其它窗口（线索来源 / 离线测试）都没有桌面桥。 */
+function uiSourceOk(_event, channel) {
+  if (!win || !_event || _event.sender !== win.webContents) return false;
+  let url = '';
+  try { url = String((_event.sender.getURL && _event.sender.getURL()) || ''); } catch (_) {}
+  if (!url.startsWith(UI_URL)) {
+    try { url = String((_event.senderFrame && _event.senderFrame.url) || ''); } catch (_) {}
+  }
+  if (!url.startsWith(UI_URL)) {
+    trace('view-invoke 来源拒绝', channel, 'url=' + url.slice(0, 160));
+    return false;
+  }
+  return true;
+}
+
 ipcMain.handle("desktop:view-invoke", (_event, channel, argsJson) => {
   if(channel==='open-profile-qr-directory') {
-    if(!win||_event.sender!==win.webContents||!String(_event.senderFrame?.url||'').startsWith(UI_URL))
+    if(!uiSourceOk(_event,'open-profile-qr-directory'))
       return {success:false,error:'请从桌面设置打开二维码目录'};
     const directory=require('./profile-qr').rootDirectory();
     fs.mkdirSync(directory,{recursive:true});
     return shell.openPath(directory).then(error=>{if(error)throw Error('二维码目录无法打开');return {success:true};});
   }
   if(channel === 'start-leadgen-real') {
-    if(!win || _event.sender !== win.webContents ||
-       !String(_event.senderFrame?.url || '').startsWith(UI_URL))
+    if(!uiSourceOk(_event,'start-leadgen-real'))
       return {success:false,error:'请从桌面客户端的评论获客页面启动'};
     return launchLeadgen(parseArgs(argsJson));
   }
   if(channel === 'start-comment-like-real') {
-    if(!win || _event.sender !== win.webContents ||
-       !String(_event.senderFrame?.url || '').startsWith(UI_URL))
+    if(!uiSourceOk(_event,'start-comment-like-real'))
       return {success:false,error:'请从桌面客户端的评论点赞页面启动'};
     return launchCommentLike(parseArgs(argsJson).taskId);
   }
   if(channel === 'sync-account-profiles') {
-    if(!win || _event.sender !== win.webContents ||
-       !String(_event.senderFrame?.url || '').startsWith(UI_URL))
+    if(!uiSourceOk(_event,'sync-account-profiles'))
       return {success:false,error:'请从桌面账号管理页面触发昵称同步'};
     const payload = parseArgs(argsJson) || {};
     const accountIds = Array.isArray(payload.accountIds) ? payload.accountIds.map(String) : [];

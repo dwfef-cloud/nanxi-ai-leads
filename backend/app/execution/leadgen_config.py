@@ -109,7 +109,8 @@ def normalize(payload, *, sample=True, account_id=""):
                  "enableWarmup", "commentOnProfileFirstWork", "enableProfileFirstComment",
                  "skipAdVideos",
                  "profileFirstFilterPinned", "profileFirstIgnorePinnedIfOnlyOne",
-                 "profileFirstAgeFilterEnabled", "profileFirstRandomBrowseBeforeComment"}:
+                 "profileFirstAgeFilterEnabled", "profileFirstRandomBrowseBeforeComment",
+                 "expandSubComments"}:
         if flag in config and type(config[flag]) is not bool:
             raise ValueError("开关设置格式无效：" + flag)
     sources = config.get("videoSources") or ["search"]
@@ -117,6 +118,9 @@ def normalize(payload, *, sample=True, account_id=""):
         raise ValueError("请选择一个有效的视频入口")
     config["videoSources"] = sources
     config["skipAdVideos"] = config.get("skipAdVideos", True)
+    # 「采集二级评论」默认开启：楼中楼里的意向评论（如追问价格/怎么联系）才是高价值线索。
+    # 显式传 False 仍可关闭（保留用户自主权）；缺省/None 一律按开启处理。
+    config["expandSubComments"] = config.get("expandSubComments") is not False
     keyword_value = config.get("keywords")
     config["keywords"] = words(keyword_value)
     # 账号专属关键词：设置页「专属关键词（留空则用全局）」以前只在校验兜底里出现，

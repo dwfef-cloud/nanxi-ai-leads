@@ -586,14 +586,26 @@ def test_shared_video_reservation_only_reopens_confirmed_results_when_explicitly
 
 
 def test_leadgen_forwards_expand_sub_comments(isolated):
-    """「采集二级评论」在评论获客页是个开关，但计划层以前从来不传给壳。"""
+    """「采集二级评论」默认开启：楼中楼的意向评论也要被读到并回复。
+
+    2026-12-10 起默认开启（缺省/None 都算开）；显式 False 仍可关闭。
+    计划层会把开关透传给壳的 read-comments 命令。
+    """
     db, payload, calls, _ = isolated
+    # 缺省即开启
+    flow.preview(db, {**payload, "enableLike": True})
+    reads = [c for c in calls if c["type"] == "read-comments"]
+    assert reads and reads[0]["expandSubComments"] is True
+
+    # 显式开启
+    calls.clear()
     flow.preview(db, {**payload, "enableLike": True, "expandSubComments": True})
     reads = [c for c in calls if c["type"] == "read-comments"]
     assert reads and reads[0]["expandSubComments"] is True
 
+    # 显式关闭仍然生效
     calls.clear()
-    flow.preview(db, {**payload, "enableLike": True})
+    flow.preview(db, {**payload, "enableLike": True, "expandSubComments": False})
     reads = [c for c in calls if c["type"] == "read-comments"]
     assert reads and "expandSubComments" not in reads[0]
 
