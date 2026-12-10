@@ -13,7 +13,9 @@
 from app.digital_human.service import (  # noqa: F401
     cancel,
     engines_status,
+    import_video,
     list_tasks,
+    render,
     settings_save,
     status,
     submit,
@@ -23,7 +25,9 @@ from app.digital_human.service import (  # noqa: F401
 __all__ = [
     "cancel",
     "engines_status",
+    "import_video",
     "list_tasks",
+    "render",
     "settings_save",
     "status",
     "submit",

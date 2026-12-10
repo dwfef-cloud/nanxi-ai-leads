@@ -4849,6 +4849,62 @@ def _dh_pick_media(payload: Any) -> dict:
     return {"success": True, "files": res.get("files") or []}
 
 
+def _dh_render(payload: Any) -> dict:
+    return digital_human.render(str(DB_PATH), _dh_args(payload))
+
+
+def _dh_import(payload: Any) -> dict:
+    return digital_human.import_video(str(DB_PATH), _dh_args(payload))
+
+
+def _dh_copy(payload: Any) -> dict:
+    """文案四件事：生成 / 改写 / 合规审查 / 标题关键词。"""
+    from app.digital_human import copy as dh_copy
+
+    args = _dh_args(payload)
+    action = str(args.get("action") or "script")
+    if action == "script":
+        return dh_copy.generate_script(str(DB_PATH), args)
+    if action == "polish":
+        return dh_copy.polish(str(DB_PATH), args)
+    if action == "compliance":
+        return dh_copy.compliance(str(DB_PATH), args)
+    if action == "meta":
+        return dh_copy.generate_meta(str(DB_PATH), args)
+    return {"success": False, "error": f"未知文案动作：{action}"}
+
+
+def _dh_tts(payload: Any) -> dict:
+    """只合成音频（给「生成语音 / 试听」用），不创建任务。"""
+    from app.digital_human import tts as dh_tts
+
+    args = _dh_args(payload)
+    text = str(args.get("script") or args.get("text") or "").strip()
+    voice = args.get("voice") if isinstance(args.get("voice"), Mapping) else {}
+    try:
+        out = Path(DATA_DIR) / "digital_human" / "audio" / f"preview_{int(time.time() * 1000)}.wav"
+        result = dh_tts.synthesize(
+            text, str(out),
+            voice=str(voice.get("key") or args.get("voiceKey") or "huihui"),
+            rate_percent=int(voice.get("rate") or args.get("rate") or 100),
+            volume_percent=int(voice.get("volume") or 100),
+        )
+    except dh_tts.TtsUnavailable as exc:
+        return {"success": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        return {"success": False, "error": f"配音失败：{type(exc).__name__}: {exc}"}
+    return {
+        "success": True, "path": result["path"], "duration": result["duration"],
+        "url": "/dh-output/audio/" + Path(result["path"]).name, "chars": result["chars"],
+    }
+
+
+def _dh_model(_payload: Any) -> dict:
+    from app.digital_human import copy as dh_copy
+
+    return {"success": True, **dh_copy.model_ready(str(DB_PATH))}
+
+
 EXPLICIT: dict[str, Callable[[dict], Any]] = {
     # 数字人口播：双引擎（本机 MuseTalk / 聚合 AI）。产物统一落 data/digital_human，
     # 送发布只写 draft 任务，账号与排期仍由用户在「作品发布」确认。
@@ -4858,6 +4914,11 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "dh-status": _dh_status,
     "dh-tasks": _dh_tasks,
     "dh-cancel": _dh_cancel,
+    "dh-render": _dh_render,
+    "dh-import": _dh_import,
+    "dh-copy": _dh_copy,
+    "dh-tts": _dh_tts,
+    "dh-model": _dh_model,
     "dh-to-publish": _dh_to_publish,
     "dh-pick-media": _dh_pick_media,
     # 授权 / 系统信息

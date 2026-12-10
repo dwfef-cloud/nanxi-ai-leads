@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS dh_tasks (
     title TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
     output_path TEXT NOT NULL DEFAULT '',
+    raw_path TEXT NOT NULL DEFAULT '',
+    spec TEXT NOT NULL DEFAULT '{}',
     publish_task_id TEXT NOT NULL DEFAULT '',
     remote_id TEXT NOT NULL DEFAULT '',
     cost TEXT NOT NULL DEFAULT '',
@@ -45,9 +47,17 @@ CREATE TABLE IF NOT EXISTS dh_tasks (
 
 _COLUMNS = (
     "engine", "status", "stage", "progress", "avatar_path", "audio_path",
-    "script", "title", "description", "output_path", "publish_task_id",
-    "remote_id", "cost", "error", "log_text", "created_ms", "started_ms", "finished_ms",
+    "script", "title", "description", "output_path", "raw_path", "spec",
+    "publish_task_id", "remote_id", "cost", "error", "log_text",
+    "created_ms", "started_ms", "finished_ms",
 )
+
+# 建表之后新增的列。老库里的 dh_tasks 不会有这些列，ensure() 会补齐，
+# 否则第一次升级后所有查询都会 no such column。
+_MIGRATIONS = {
+    "raw_path": "TEXT NOT NULL DEFAULT ''",
+    "spec": "TEXT NOT NULL DEFAULT '{}'",
+}
 
 
 def _connect(db_path: str) -> sqlite3.Connection:
@@ -58,6 +68,11 @@ def _connect(db_path: str) -> sqlite3.Connection:
 
 def ensure(con: sqlite3.Connection) -> None:
     con.execute(_SCHEMA)
+    # 老库补列：CREATE TABLE IF NOT EXISTS 不会给已存在的表加字段
+    have = {row[1] for row in con.execute("PRAGMA table_info(dh_tasks)").fetchall()}
+    for name, ddl in _MIGRATIONS.items():
+        if name not in have:
+            con.execute(f"ALTER TABLE dh_tasks ADD COLUMN {name} {ddl}")
     con.commit()
 
 
