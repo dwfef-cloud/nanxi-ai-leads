@@ -5,9 +5,14 @@ function fixture(options={}) {
   let draft=options.draft||'',seq=0,claimed=0,clicks=0;
   const receipt={seq:1,http:200,code:0,recipientId:command.recipientId,text:command.text,messageId:'123456789'};
   const io={navigate:async()=>{},sleep:async()=>{},click:async()=>{clicks++;if(clicks===3){draft='';seq=1;}},
-    // Ctrl+A + Backspace 模拟全选清空；enter 不做内容变更
-    key:async(k,mods)=>{if(String(k).toUpperCase()==='A'&&mods&&mods.length)draft='';},
+    // Ctrl+A + Backspace 模拟全选清空；enter 不做内容变更。
+    // keyThrows 用于复现 2026-12-11 真机：sendInputEvent 抛错导致整条私信 65ms 崩掉。
+    key:async(k,mods)=>{
+      if(options.keyThrows)throw new Error('Live command stopped');
+      if(String(k).toUpperCase()==='A'&&mods&&mods.length)draft='';
+    },
     type:async text=>{draft=text;},evaluate:async script=>{
+      if(options.hookThrows&&script===dm.DM_HOOK_JS)throw new Error('Execution context destroyed');
       if(script===dm.profileProbe(command,'测试账号'))return options.profileMissing?null:{x:1,y:2};
       if(script===dm.chatProbe(command,'测试账号'))return options.wrongRecipient?null:
         {editor:{x:2,y:3},submit:{x:3,y:4},draft,focused:!options.unfocused};
@@ -80,6 +85,12 @@ test('chatProbe strips zero-width placeholder so empty editor reads as no draft'
   document.documentElement=null;
   editor0=makeEditor('\u200b你好\u200b');document.activeElement=editor0;
   r=run();assert.ok(r);assert.equal(r.draft,'你好','真实文字保留，零宽字符剥离');
+  // 2026-12-11：抖音换用 U+2060 WORD JOINER 等其它 Cf 码点后，老正则 U+200B~U+200D
+  // 漏网，真机读到 len=1 的"草稿"。\p{Cf} 必须把这些也剥成空。
+  editor0=makeEditor('\u2060\u200c\u200f\ufeff');document.activeElement=editor0;
+  r=run();assert.ok(r);assert.equal(r.draft,'','U+2060/U+200C/U+200F/BOM 等 Cf 码点全部剥离');
+  editor0=makeEditor('\u2060目标文案\u200b');document.activeElement=editor0;
+  r=run();assert.ok(r);assert.equal(r.draft,'目标文案','Cf 包裹的真实文案完整保留');
 });
 
 test('recipient identity must be in the active chat header, never just a contacts sidebar',()=>{
@@ -119,4 +130,27 @@ test('live DM hook records only reduced confirmation fields from fresh relevant 
   await window.fetch('https://www.douyin.com/other/read');
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(window.__leadDmReceipts.length,1);
+});
+
+// 2026-12-11 真机回归：sendInputEvent 的 io.key 在真机上会抛异常（视图被回收/keyCode
+// 非法）。旧版 chatProbe 没剥到新的零宽占位符(U+2060 等)，进入清空块后 io.key 抛错，
+// 整条指令 65ms 内直接跳到 catch → 95 条私信全 skipped。现在清空失败必须尽力而为：
+// key 抛错时既不能崩掉整条指令，也不能把目标文案拼在残留草稿后面发出去。
+test('DM survives io.key throwing while clearing placeholder draft (no 65ms abort)',async()=>{
+  const f=fixture({draft:'\u2060说点什么...',keyThrows:true});
+  const result=await f.run();
+  // 不崩、不超时；因草稿清不掉且无法覆盖，安全策略是 skip 而非发错。
+  assert.ok(['skipped','uncertain','sent_ok'].includes(result.status),`status=${result.status}`);
+  assert.ok(!String(result.code).startsWith('dm_page_not_verified:'),`不应是未分类的页面异常: ${result.code}`);
+});
+
+// 2026-12-11：真机失败再也不能只剩一个 dm_page_not_verified。任何未捕获异常都必须
+// 带上 stage 与 error 字段落到返回结果，让 agent.log 里能直接定位卡在哪一步。
+test('unhandled exception returns stage and error details instead of a bare code',async()=>{
+  const f=fixture({hookThrows:true});
+  const result=await f.run();
+  assert.equal(result.status,'skipped');
+  assert.ok(result.stage,String(result.stage),'必须带 stage');
+  assert.ok(result.error&&result.error.message,String(result.error&&result.error.message),'必须带 error.message');
+  assert.ok(String(result.code).startsWith('dm_page_not_verified:'),`code 应含阶段: ${result.code}`);
 });

@@ -245,7 +245,10 @@ ${PANEL_FIND_JS}
     // 每次都被判 dm_draft_or_recipient_changed。这里统一剥离零宽字符再 trim，
     // 让"只有占位符"的编辑器视为真空。
     const draftRaw=String(editor.value==null?(editor.innerText||''):editor.value);
-    const draft=draftRaw.replace(/[\u200b-\u200d\ufeff]/g,'').trim();
+    // 2026-12-11：真机仍读到 len=1 的零宽草稿（原正则只盖 U+200B~U+200D/U+FEFF，
+    // 抖音换用 U+2060 WORD JOINER 等其它 Cf 码点后漏网）。改用 \\p{Cf}
+    // （Unicode 格式字符：零宽空格/连接符/BOM/方向标记等）一次性全剥再 trim。
+    const draft=draftRaw.replace(/\\p{Cf}/gu,'').trim();
     // 占位属性一并留证（有些版本把 placeholder 渲染成文本节点，另一些放属性）。
     const ph=(editor.getAttribute&&(editor.getAttribute('placeholder')||editor.getAttribute('data-placeholder')||''))||'';
     return {draft,
@@ -302,14 +305,50 @@ function classifyDmReceipts(entries,command) {
   }
   return 'uncertain';
 }
+/**
+ * 清空私信编辑器草稿（尽力而为，绝不致命）。
+ *
+ * 2026-12-11 真机取证：日志里 dm-draft-clearing 之后仅 65ms 就回到 catch
+ * （比随后的 sleep(120) 还短），运行库 95 条 send-dm 全部 skipped。根因是
+ * io.key('A',['control']) 在 Electron sendInputEvent 链路上抛异常（keyCode 'A'
+ * 配 control 修饰符在部分版本被判非法 / 视图被回收），整段 try 直接跳到 catch，
+ * 连"发没发"都没走到就被记成 dm_page_not_verified。
+ *
+ * 现在：清空失败不再让整条指令崩掉——
+ *   1) 先试 Ctrl+A + Backspace（真机最快，单测也走这条）；
+ *   2) 失败再逐字符 Backspace（keyCode 必须是规范名 'Backspace'，旧代码写的
+ *      全大写 'BACKSPACE' 是非法 keyCode）；
+ *   3) 两条都失败就放弃清空，把判断权交给后面 draft===command.text 的硬校验，
+ *      宁可 skip 也绝不把目标文案拼在残留内容后面发出去。
+ */
+async function clearEditor(io, draftLength) {
+  if (typeof io.key !== 'function') return false;
+  const errs = [];
+  try {
+    await io.key('a', ['control']);
+    await io.key('Backspace');
+    return true;
+  } catch (e) { errs.push('ctrl_a:' + String((e && e.message) || e).slice(0, 80)); }
+  try {
+    const n = Math.min(Math.max(1, Number(draftLength) || 1) + 2, 300);
+    for (let d = 0; d < n; d++) await io.key('Backspace');
+    return true;
+  } catch (e) { errs.push('backspace:' + String((e && e.message) || e).slice(0, 80)); }
+  if (errs.length) trace('dm-clear-failed', errs.join(' | '));
+  return false;
+}
 async function executeDm(command,io,guard) {
   let submitted=false;
+  // 阶段追踪：真机失败只剩一个 code 时，靠它定位卡在哪一步（2026-12-11 加）。
+  let stage='init';
   const skipped=code=>({ok:false,status:'skipped',code});
   try {
+    stage='validate';
     const url=profileUrl(command.recipientId);
     if(!url||!command.commentAuthor||typeof command.text!=='string'||command.text!==command.text.trim()||command.text.length<5||command.text.length>200)
       return skipped('invalid_dm_target_or_text');
     if(!guard.active())return skipped('stopped');
+    stage='navigate_profile';
     await io.navigate(url);
     let open;
     for(let i=0;i<15;i++) {
@@ -321,6 +360,7 @@ async function executeDm(command,io,guard) {
       try{diag('dm-diag',await io.evaluate(dmDiagProbe(command,guard.scope.nickname)));}catch(_){}
       return skipped('recipient_profile_not_verified');
     }
+    stage='click_dm_entry';
     await io.click(open.x,open.y);
     // 点完「私信」后先留一张现场快照：panelFound=false 时最需要知道的是
     // 「到底没弹出来」还是「弹了别的东西（隐私提示/下载App/权限引导）」。
@@ -379,19 +419,23 @@ async function executeDm(command,io,guard) {
     // 被旧版误判成"用户草稿"直接跳过 → 80 条私信无一发出。改为：草稿已等于目标文案
     // 就直接发送；不相等则视为占位/残留，全选清空后重新输入目标文案。
     // 安全底线不变：下方仍严格核验 draft===command.text 且收件人一致才点发送。
+    stage='inject_hook';
     await io.evaluate(DM_HOOK_JS);
     const seq=await io.evaluate('window.__leadDmSeq || 0');
     if(!guard.active())return skipped('stopped');
+    stage='focus_editor';
     await io.click(chat.editor.x,chat.editor.y);
     await io.sleep(150);
     // 草稿已剥离零宽占位符：只有真实可见文字才算"有草稿"。
-    // 有真实残留（且不是本次要发的内容）→ 全选清空，避免拼在目标文案前面。
+    // 有真实残留（且不是本次要发的内容）→ 清空，避免拼在目标文案前面。
+    // clearEditor 内部再兜一层：清空本身失败不致命，交给后面的 draft 硬校验。
     if(chat.draft && chat.draft!==command.text) {
+      stage='clear_draft';
       trace('dm-draft-clearing',JSON.stringify({len:chat.draft.length,head:String(chat.draft).slice(0,40)}));
-      if(io.key){await io.key('A',['control']);await io.key('Backspace');}
-      else for(let d=0;d<Math.min(chat.draft.length+2,300);d++)await io.key('BACKSPACE');
+      await clearEditor(io,chat.draft.length);
       await io.sleep(120);
     }
+    stage='type_text';
     await io.type(command.text);
     // sendInputEvent / insertText 是排队到渲染器的异步动作，立刻 evaluate 可能读到旧 DOM。
     // 轮询最多 ~2.5s，既避开这个竞态，也能容忍编辑器首帧尚未就绪。
@@ -403,7 +447,8 @@ async function executeDm(command,io,guard) {
         if(chat.focused&&chat.draft===command.text)break;
         // 第一次没对上且草稿是"目标文案以外的东西"：再清一次重输，最多一次，绝不重复发。
         if(i===3&&chat.draft!==command.text&&io.key){
-          await io.key('A',['control']);await io.key('Backspace');await io.sleep(120);
+          stage='reclear_draft';
+          await clearEditor(io,chat.draft.length);await io.sleep(120);
           await io.type(command.text);await io.sleep(250);
         }
       }
@@ -421,9 +466,11 @@ async function executeDm(command,io,guard) {
     const sendPoint=chat.submit||chat.fallback||null;
     if(!sendPoint&&!io.key)return skipped('dm_send_control_unavailable');
     if(!guard.claim())return skipped('acceptance_attempt_consumed');
+    stage='click_send';
     submitted=true;
     if(sendPoint)await io.click(sendPoint.x,sendPoint.y);
-    else await io.key('ENTER');
+    else await io.key('Enter');
+    stage='await_receipt';
     let retried=false;
     for(let i=0;i<20;i++) {
       await io.sleep(500);
@@ -442,11 +489,22 @@ async function executeDm(command,io,guard) {
       // 只在草稿仍在、且还有另一种发送方式时补一次，绝不重复发。
       if(i===4&&!draftCleared&&!retried){
         retried=true;
-        if(sendPoint&&io.key)await io.key('ENTER');
+        if(sendPoint&&io.key)await io.key('Enter');
         else if(!sendPoint&&chat.fallback)await io.click(chat.fallback.x,chat.fallback.y);
       }
     }
     return {ok:false,status:'uncertain',code:'dm_receipt_missing_no_retry'};
-  } catch(_) {return {ok:false,status:submitted?'uncertain':'skipped',code:submitted?'dm_outcome_unknown':'dm_page_not_verified'};}
+  } catch(e) {
+    // 2026-12-11 真机取证修复：以前这里 catch(_) 静默吞掉一切异常，只回一个
+    // dm_page_not_verified，日志里连错误行号都没有，95 条 skipped 全部无法定位。
+    // 现在把 stage + 异常名 + 消息落到 dm-exception，返回码也带上阶段，
+    // 下次真机失败能直接看出卡在清空/输入/点击/回执哪一步。
+    const name=String((e&&e.name)||'Error').slice(0,40);
+    const msg=String((e&&e.message)||e).slice(0,200);
+    trace('dm-exception',JSON.stringify({stage,name,message:msg,submitted}));
+    return {ok:false,status:submitted?'uncertain':'skipped',
+      code:submitted?'dm_outcome_unknown':('dm_page_not_verified:'+stage),
+      stage,error:{name,message:msg}};
+  }
 }
 module.exports={profileUrl,profileProbe,chatProbe,chatDiagProbe,domSentProbe,DM_HOOK_JS,classifyDmReceipts,executeDm};
