@@ -14,6 +14,11 @@ function fixture(options={}) {
     type:async text=>{draft=text;},evaluate:async script=>{
       if(options.hookThrows&&script===dm.DM_HOOK_JS)throw new Error('Execution context destroyed');
       if(script===dm.profileProbe(command,'测试账号'))return options.profileMissing?null:{x:1,y:2};
+      // 主页同行探针：默认给一个干净主页，peer 选项用来模拟同行。
+      if(script===dm.peerProbe(command)){
+        if(options.peerThrows)throw new Error('Execution context destroyed');
+        return options.peer||{title:'潜客',desc:'做女装六年，想解决流量问题',info:''};
+      }
       if(script===dm.chatProbe(command,'测试账号'))return options.wrongRecipient?null:
         {editor:{x:2,y:3},submit:{x:3,y:4},draft,focused:!options.unfocused};
       if(script.includes("Array.from(document.querySelectorAll(s)).filter(vis).length"))return 1;
@@ -153,4 +158,31 @@ test('unhandled exception returns stage and error details instead of a bare code
   assert.ok(result.stage,String(result.stage),'必须带 stage');
   assert.ok(result.error&&result.error.message,String(result.error&&result.error.message),'必须带 error.message');
   assert.ok(String(result.code).startsWith('dm_page_not_verified:'),`code 应含阶段: ${result.code}`);
+});
+
+// 2026-12-13 用户反馈：主页那位自己也在做 AI 获客智能体，是同行，系统却发了私信。
+// 主页简介/昵称把身份写明了就不发——连「私信」按钮都不点，更不输入任何文字。
+test('DM is blocked before clicking when the profile itself is a peer/competitor',async()=>{
+  for(const peer of [
+    {title:'大兵ddb',desc:'AI获客系统 | 全自动跑客户 | 可先用后付',info:''},
+    {title:'某代运营团队',desc:'专注私域代运营，欢迎同行交流',info:''},
+    {title:'曜垣科技',desc:'智能体开发 / 企业定制',info:''},
+  ]) {
+    const f=fixture({peer});
+    const result=await f.run();
+    assert.equal(result.status,'skipped',`${peer.title} 应被跳过`);
+    assert.equal(result.code,'dm_peer_blocked',`${peer.title} 应判同行: ${result.code}`);
+    assert.equal(f.state().clicks,0,'不能点开私信面板');
+  }
+});
+test('real merchant profile is still allowed to receive the DM',async()=>{
+  const f=fixture({peer:{title:'甜一点',desc:'女装店主，坚持直播6个月，流量还是差',info:''}});
+  const result=await f.run();
+  assert.equal(result.status,'sent_ok');
+});
+test('peer probe failure does not block a legitimate send',async()=>{
+  // 探针抛错时按「读不到简介」处理，继续发送，不能因为取证失败整条卡死。
+  const f=fixture({peerThrows:true});
+  const result=await f.run();
+  assert.equal(result.status,'sent_ok');
 });

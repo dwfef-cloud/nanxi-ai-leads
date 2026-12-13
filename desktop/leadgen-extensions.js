@@ -32,6 +32,7 @@ const RESULT_TEXT={
   dm_page_not_verified:'未能核对私信页面，未发送',
   dm_outcome_unknown:'私信已提交但结果不确定，已停止不重发',
   dm_receipt_missing_no_retry:'私信已提交但未取得平台回执，已停止不重发',
+  dm_peer_blocked:'对方主页显示其本身就是同类服务方（同行/竞品），已跳过不发私信',
 };
 function describeResult(result){return result&&RESULT_TEXT[result.code]?{...result,error:RESULT_TEXT[result.code]}:result;}
 module.exports={EXTRA_FIELDS,signatureFields,describeResult};

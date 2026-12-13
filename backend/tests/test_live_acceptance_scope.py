@@ -313,6 +313,99 @@ def test_intent_classification_reports_terminal_failure_after_fallback_chain(mon
     assert "百炼千问连续失败3次" in str(caught.value)
 
 
+def test_comment_intent_prompt_excludes_peers_and_carries_nickname(monkeypatch):
+    # 2026-12-13：用户反馈「同行也在评论区讨论获客，被当成潜客发了私信」。
+    # 评论意向判断的 prompt 必须显式要求排除同行/竞品，并把评论者昵称一起带上，
+    # 否则模型只看「有没有获客需求」会把卖同类服务的同行也判成客户。
+    captured = {}
+    monkeypatch.setattr(live_leadgen.ai_personas, "model_config_chain", lambda _: [{"label": "主模型"}])
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", lambda cfg, prompt, **kwargs:
+                    captured.update(prompt=prompt) or json.dumps({"matched": False, "reason": "疑似同行"}))
+
+    live_leadgen.classify_intent("unused", {"aiRole": "AI获客系统"},
+                                 {"text": "我也试过全自动获客，你们用下来怎么样", "nickname": "某某科技"})
+    prompt = captured["prompt"]
+    assert "同行" in prompt and "竞品" in prompt
+    assert "nickname" in prompt and "某某科技" in prompt
+
+    # 视频层判断（video_only）不做同行排除：搜「AI获客」出的视频本就大量是同行讲
+    # 获客的，但在这些视频下咨询的普通商家才是最好的潜客。同行只在评论者层排除。
+    captured.clear()
+    live_leadgen.classify_intent("unused", {"aiRole": "AI获客系统"},
+                                 {"title": "外贸获客教程", "description": "讲讲怎么开发客户"}, video_only=True)
+    assert "竞品" not in captured["prompt"]
+
+
+def test_peer_nickname_is_blocked_locally_without_calling_the_model(monkeypatch):
+    # 2026-12-13：真机库里跨视频重复评论的昵称 TOP 几乎全是同行
+    # （极客AI获客、见客AI获客软件【免费试用】、ai获客（可免费测试）、热火 AI）。
+    # 昵称自带业务词就是"我在卖这个"，不该再花一次模型调用去问。
+    calls = []
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat",
+                        lambda *a, **kw: calls.append(1) or json.dumps({"matched": True, "reason": "x"}))
+    for nick in ("极客AI获客", "见客AI获客软件【免费试用】", "ai获客（可免费测试）",
+                 "红鲤AI总监阿枫", "某代运营团队"):
+        result = live_leadgen.classify_intent("unused", {}, {"text": "怎么收费？", "nickname": nick})
+        assert result["matched"] is False, nick
+        assert "同行" in result["reason"], (nick, result["reason"])
+        assert result["modelLabel"] == "本地同行规则"
+    assert calls == [], "本地规则命中后不应再调用模型"
+
+
+def test_peer_self_declared_comment_is_blocked_locally(monkeypatch):
+    # 红鲤AI总监阿枫的原文：「思路很清晰！同行交流下？」「干货满满，想和您互通有无～」
+    calls = []
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat",
+                        lambda *a, **kw: calls.append(1) or json.dumps({"matched": True, "reason": "x"}))
+    for text in ("思路很清晰！同行交流下？", "干货满满，想和您互通有无～", "我也是做这行的，加个微信"):
+        result = live_leadgen.classify_intent("unused", {}, {"text": text, "nickname": "普通昵称"})
+        assert result["matched"] is False, text
+        assert "同行" in result["reason"], (text, result["reason"])
+    assert calls == []
+
+
+def test_real_merchant_is_not_blocked_by_local_peer_rules():
+    # 反例护栏：真商家的痛点常提到「同行竞争」，裸「同行」二字不能当同行判据，
+    # 否则会把最该拿下的客户误杀。
+    assert live_leadgen.peer_block_reason(
+        {"nickname": "甜一点", "text": "同行竞争太激烈了，播了6个月流量还是很差"}) is None
+    assert live_leadgen.peer_block_reason(
+        {"nickname": "凯拉莎服饰", "text": "可以分享下吗"}) is None
+
+
+def test_repeat_commenter_stats_feed_the_prompt(monkeypatch, tmp_path):
+    # 天涯过客真机证据：同一昵称在 5 个不同视频下都追问方法论（「你们用下来怎么样」
+    # 「从哪切入」「咋接的」）。单看一条评论像买家，看跨视频重复就是同行探子。
+    import sqlite3 as _sqlite3
+    db = tmp_path / "leads.db"
+    con = _sqlite3.connect(db)
+    con.execute("create table leads (nickname text, comment text, video_id text, source_url text, created_at text)")
+    for i in range(5):
+        con.execute("insert into leads values (?,?,?,?,?)",
+                    ("天涯过客", f"第{i}条：你们用下来怎么样", f"v{i}", f"https://x/{i}", f"2026-12-13T0{i}:00:00"))
+    con.commit()
+    con.close()
+
+    captured = {}
+    monkeypatch.setattr(live_leadgen.ai_personas, "model_config_chain", lambda _: [{"label": "主模型"}])
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat",
+                        lambda cfg, prompt, **kw: captured.update(prompt=prompt)
+                        or json.dumps({"matched": False, "reason": "疑似同行：跨多条视频追问方法论"}))
+    result = live_leadgen.classify_intent(str(db), {"aiRole": "AI获客系统"},
+                                          {"text": "你们用下来实际怎么样？", "nickname": "天涯过客"})
+    assert result["matched"] is False
+    assert "5" in captured["prompt"] and "commenterVideoCount" in captured["prompt"]
+    assert "同行探子" in captured["prompt"]
+    stats = live_leadgen.peer_repeat_stats(str(db), "天涯过客")
+    assert stats["videos"] == 5 and stats["comments"] == 5 and len(stats["samples"]) == 3
+
+
+def test_peer_repeat_stats_tolerates_missing_database():
+    # 单测里 db_path 常写成 "unused"，读不到库必须安静返回 0，别建出垃圾文件。
+    assert live_leadgen.peer_repeat_stats("unused", "某人") == {"videos": 0, "comments": 0, "samples": []}
+    assert live_leadgen.peer_repeat_stats("unused", "") == {"videos": 0, "comments": 0, "samples": []}
+
+
 @pytest.mark.parametrize("length", [5, 60])
 def test_generation_accepts_comment_length_boundaries(monkeypatch, length):
     monkeypatch.setattr(live_leadgen.ai_personas, "_llm_settings", lambda _: {})

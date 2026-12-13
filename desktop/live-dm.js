@@ -297,6 +297,33 @@ const DM_HOOK_JS=`(() => {
   XMLHttpRequest.prototype.send=function(...args){if(relevant(this.__leadDmUrl))this.addEventListener('loadend',()=>{
     try{add(this.__leadDmUrl,this.status,this.responseText);}catch(_){}},{once:true});return send.apply(this,args);};
 })()`;
+/**
+ * 主页同行/竞品识别（2026-12-13）。
+ *
+ * 用户反馈：截图里「大兵ddb」自己也在做 AI 获客智能体，跟我们是同行，系统却给
+ * 他发了私信模板文案。后端的意向判断已经加了一层同行排除，但模型判断有不确定性
+ * ——这里在打开主页、点「私信」之前，用主页上写得明明白白的证据再兜一次底：
+ * 昵称/简介自称在做同类服务（获客系统、代运营、无人直播、智能体开发…）就直接
+ * 不发。宁可少发一条，也不把模板文案发给卖同类服务的同行。
+ *
+ * 只读不写、不改页面；读不到简介就返回空串，不因为读不到而拦截。
+ */
+const PEER_RE=/获客系统|获客软件|AI获客|智能体开发|代运营|无人直播|矩阵获客|拓客软件|专业获客|获客服务|私域代运营|同行交流|互通有无/i;
+function peerProbe(command) {
+  return `(() => {
+    const title=Array.from(document.querySelectorAll('h1,[data-e2e="user-title"]'))
+      .map(e=>String(e.innerText||'').trim()).find(Boolean)||'';
+    // 简介在抖音主页是独立节点，类名换过几轮，按 data-e2e + class 双兜。
+    const desc=Array.from(document.querySelectorAll(
+      '[data-e2e="user-desc"],[data-e2e="user-bio"],[class*="user-desc" i],[class*="signature" i]'))
+      .map(e=>String(e.innerText||'').trim()).filter(Boolean).join(' ').slice(0,300);
+    const info=Array.from(document.querySelectorAll(
+      '[data-e2e="user-info"],[data-e2e="user-info-detail"]'))
+      .map(e=>String(e.innerText||'').trim()).join(' ').slice(0,300);
+    return {title,desc,info};
+  })()`;
+}
+
 function classifyDmReceipts(entries,command) {
   for(const e of Array.isArray(entries)?entries:[]) {
     if(e.recipientId!==command.recipientId || e.text!==command.text)continue;
@@ -360,6 +387,20 @@ async function executeDm(command,io,guard) {
       try{diag('dm-diag',await io.evaluate(dmDiagProbe(command,guard.scope.nickname)));}catch(_){}
       return skipped('recipient_profile_not_verified');
     }
+    // 最后一米同行拦截：主页已经把身份摆出来了就别发（2026-12-13）。
+    // 探针失败不影响发送——宁可少拦一次，也不能因为读不到简介就整条卡死。
+    stage='peer_guard';
+    try{
+      const who=await io.evaluate(peerProbe(command));
+      const hay=[who&&who.title,who&&who.desc,who&&who.info].filter(Boolean).join(' ');
+      const hit=who?PEER_RE.exec(hay):null;
+      if(hit){
+        trace('dm-peer-blocked',JSON.stringify({nickname:String(who.title||'').slice(0,40),
+          signature:String(who.desc||'').slice(0,100),hit:hit[0]}));
+        return skipped('dm_peer_blocked');
+      }
+    }catch(e){trace('dm-peer-probe-failed',String((e&&e.message)||e).slice(0,160));}
+    if(!guard.active())return skipped('stopped');
     stage='click_dm_entry';
     await io.click(open.x,open.y);
     // 点完「私信」后先留一张现场快照：panelFound=false 时最需要知道的是
@@ -507,4 +548,4 @@ async function executeDm(command,io,guard) {
       stage,error:{name,message:msg}};
   }
 }
-module.exports={profileUrl,profileProbe,chatProbe,chatDiagProbe,domSentProbe,DM_HOOK_JS,classifyDmReceipts,executeDm};
+module.exports={profileUrl,profileProbe,chatProbe,chatDiagProbe,domSentProbe,peerProbe,PEER_RE,DM_HOOK_JS,classifyDmReceipts,executeDm};
