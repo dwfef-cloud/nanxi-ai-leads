@@ -1130,8 +1130,15 @@ function handleViewChannel(channel, argsJson) {
         if(entry)setAutomationLayout(entry, layouts[key]);
       }
     }
+    const hasDashboardLayouts = visible && Array.isArray(keys) && layouts && typeof layouts === "object";
     for (const [k, entry] of autoViews) {
-      const want = visible && (!keys || keys.some(key => key === k || resolveAutoView(key).entry === entry));
+      const selected = !keys || keys.some(key => key === k || resolveAutoView(key).entry === entry);
+      const hasLayout = !hasDashboardLayouts || keys.some(key =>
+        (key === k || resolveAutoView(key).entry === entry) &&
+        Object.prototype.hasOwnProperty.call(layouts,key) &&
+        layouts[key]?.bounds && ['x','y','width','height'].every(field => Number.isFinite(layouts[key].bounds[field])) &&
+        layouts[key].bounds.width > 2 && layouts[key].bounds.height > 2);
+      const want = visible && selected && hasLayout;
       if (want) attachAuto(entry); else detachAuto(entry);
     }
     if (!keys || !visible) {

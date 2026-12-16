@@ -1800,11 +1800,11 @@ const ks = { class: "dashboard-view" },
       function Xt(e = []) {
         const t = [...new Set((e || []).map(String).filter(Boolean))];
         if (!t.length) return {};
-        let n = { x: 48, y: 140, width: 960, height: 640 };
+        let n = null;
         try {
-          const l = en(J.value, { minWidth: 80, minHeight: 80 });
-          l && (n = l);
+          n = en(J.value, { minWidth: 80, minHeight: 80 });
         } catch {}
+        if (!n) return {};
         const cells = dashboardGrid(n, t.length);
         return Object.fromEntries(t.map((key,index)=>[key,cells[index]]));
       }
