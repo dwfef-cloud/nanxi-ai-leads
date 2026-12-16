@@ -3178,8 +3178,8 @@ const ks = { class: "dashboard-view" },
                                                 "strong",
                                                 Ri,
                                                 f(
-                                                  h(m).batchProgress
-                                                    .lastLeadName || "准备中",
+                                                  h(m).batchProgress.lastLeadName ||
+                                                  (h(m).batchProgress.status === "executing" ? "执行中" : "准备中"),
                                                 ),
                                                 1,
                                               ),

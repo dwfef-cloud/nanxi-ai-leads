@@ -773,6 +773,16 @@ def runtime_state(db_path) -> dict:
     runs = []
     progress = {"total": 0, "current": 0, "success": 0, "failed": 0, "skipped": 0}
     keys: set[str] = set()
+    run_ids = [str(r["id"]) for r in rows]
+    latest_item = None
+    if run_ids:
+        placeholders = ",".join("?" for _ in run_ids)
+        with _connect(db_path) as con:
+            latest_item = con.execute(
+                f"SELECT nickname, action, lead_id FROM batch_follow_items "
+                f"WHERE run_id IN ({placeholders}) ORDER BY created_ms DESC, id DESC LIMIT 1",
+                run_ids).fetchone()
+
     for r in rows:
         account_ids = _json(r["account_ids"], []) or []
         for aid in account_ids:
@@ -787,6 +797,10 @@ def runtime_state(db_path) -> dict:
             "success": int(r["success"] or 0), "failed": int(r["failed"] or 0),
             "skipped": int(r["skipped"] or 0),
         })
+
+    if latest_item:
+        progress["lastLeadName"] = str(latest_item["nickname"] or latest_item["lead_id"] or "")
+        progress["lastAction"] = str(latest_item["action"] or "")
 
     return {
         "success": True,
