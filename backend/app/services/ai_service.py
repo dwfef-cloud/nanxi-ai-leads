@@ -1,4 +1,4 @@
-"""AI 大模型服务 · 支持 DashScope（通义千问）和豆包（Doubao/Volcengine Ark）
+"""AI 大模型服务 · 支持 DashScope、豆包和 OpenAI 兼容接口
 
 设计要点：
 - 双 Provider 通过环境变量 AI_PROVIDER 切换（dashscope | doubao）
@@ -58,12 +58,15 @@ class AIService:
     def __init__(self) -> None:
         # 环境变量作为默认值/兜底
         self._provider = os.getenv("AI_PROVIDER", "dashscope").lower().strip()
-        if self._provider not in ("dashscope", "doubao"):
+        if self._provider not in ("dashscope", "doubao", "openai"):
             self._provider = "dashscope"
         self._dashscope_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
         self._doubao_key = os.getenv("DOUBAO_API_KEY", "").strip()
+        self._openai_key = os.getenv("OPENAI_API_KEY", "").strip()
         self._model = os.getenv("DASHSCOPE_MODEL", "qwen-plus").strip() or "qwen-plus"
         self._doubao_model = os.getenv("DOUBAO_MODEL", "").strip()
+        self._openai_model = os.getenv("OPENAI_MODEL", "").strip()
+        self._openai_base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
         # 可配置参数（settings_service 热更新覆盖）
         self._temperature = 0.7
         self._timeout = DEFAULT_TIMEOUT
@@ -97,19 +100,25 @@ class AIService:
         except Exception:
             # 读取失败不影响现有运行
             return
-        if ai_cfg.provider and ai_cfg.provider in ("dashscope", "doubao"):
+        if ai_cfg.provider and ai_cfg.provider in ("dashscope", "doubao", "openai"):
             self._provider = ai_cfg.provider
         # API Key：仅在配置中心有值时覆盖（空值保留环境变量兜底）
         if ai_cfg.api_key:
             if self._provider == "doubao":
                 self._doubao_key = ai_cfg.api_key
+            elif self._provider == "openai":
+                self._openai_key = ai_cfg.api_key
             else:
                 self._dashscope_key = ai_cfg.api_key
         if ai_cfg.model:
             if self._provider == "doubao":
                 self._doubao_model = ai_cfg.model
+            elif self._provider == "openai":
+                self._openai_model = ai_cfg.model
             else:
                 self._model = ai_cfg.model
+        if ai_cfg.base_url and self._provider == "openai":
+            self._openai_base_url = ai_cfg.base_url.strip().rstrip("/")
         if ai_cfg.temperature is not None:
             self._temperature = ai_cfg.temperature
         if ai_cfg.timeout is not None:
@@ -129,33 +138,46 @@ class AIService:
         )
 
     def update_settings(self, payload: AISettingsUpdate) -> AISettingsRead:
-        if payload.provider in {"dashscope", "doubao"}:
+        if payload.provider in {"dashscope", "doubao", "openai"}:
             self._provider = payload.provider
         if payload.api_key.strip():
             if self._provider == "doubao":
                 self._doubao_key = payload.api_key.strip()
+            elif self._provider == "openai":
+                self._openai_key = payload.api_key.strip()
             else:
                 self._dashscope_key = payload.api_key.strip()
         if payload.model.strip():
             if self._provider == "doubao":
                 self._doubao_model = payload.model.strip()
+            elif self._provider == "openai":
+                self._openai_model = payload.model.strip()
             else:
                 self._model = payload.model.strip()
+        if getattr(payload, "base_url", None):
+            self._openai_base_url = payload.base_url.strip().rstrip("/")
         return self.get_settings()
 
     # ── 内部工具 ──────────────────────────────────────────────
     def _active_key(self) -> str:
-        return self._doubao_key if self._provider == "doubao" else self._dashscope_key
+        if self._provider == "doubao":
+            return self._doubao_key
+        if self._provider == "openai":
+            return self._openai_key
+        return self._dashscope_key
 
     def _active_model(self) -> str:
         if self._provider == "doubao":
             return self._doubao_model or "ep-20240101-default"
+        if self._provider == "openai":
+            return self._openai_model or "gpt-4o-mini"
         return self._model
 
     def _ensure_configured(self) -> None:
         """未配置 Key 时抛出 503，所有生成接口统一调用"""
         if not self._active_key():
-            key_name = "DOUBAO_API_KEY" if self._provider == "doubao" else "DASHSCOPE_API_KEY"
+            key_name = {"doubao": "DOUBAO_API_KEY", "openai": "OPENAI_API_KEY"}.get(
+                self._provider, "DASHSCOPE_API_KEY")
             raise HTTPException(
                 status_code=503,
                 detail=f"请配置 API Key（环境变量 {key_name} 或在设置页填写），当前 AI 服务不可用",
@@ -176,7 +198,7 @@ class AIService:
         api_key = self._active_key()
         effective_timeout = timeout if timeout is not None else self._timeout
 
-        if self._provider == "doubao":
+        if self._provider in ("doubao", "openai"):
             messages = []
             if system:
                 messages.append({"role": "system", "content": system})
@@ -186,7 +208,12 @@ class AIService:
                 "messages": messages,
                 "temperature": self._temperature,
             }
-            endpoint = DOUBAO_ENDPOINT
+            if self._provider == "doubao":
+                endpoint = DOUBAO_ENDPOINT
+            else:
+                base_url = self._openai_base_url or "https://api.openai.com/v1"
+                endpoint = (base_url if base_url.endswith("/chat/completions")
+                            else base_url + "/chat/completions")
         else:
             messages = []
             if system:
@@ -221,7 +248,7 @@ class AIService:
             raise HTTPException(status_code=502, detail="AI 服务返回内容不是合法 JSON") from exc
 
         try:
-            if self._provider == "doubao":
+            if self._provider in ("doubao", "openai"):
                 content = result["choices"][0]["message"]["content"]
             else:
                 content = result["output"]["choices"][0]["message"]["content"]
@@ -315,7 +342,7 @@ class AIService:
 只返回 JSON 对象，不要 Markdown 代码块，字段如下：
 {{"intent_level":"S|A|B|C","customer_need":"...","tags":["..."],"recommended_script_category":"...","follow_up_suggestion":"...","raw_reasoning":"..."}}"""
 
-        content = self._call_llm(prompt, system="你是专业的抖音获客线索分析专家，输出严格的 JSON。", timeout=DEFAULT_TIMEOUT)
+        content = self._call_llm(prompt, system="你是专业的抖音获客线索分析专家，输出严格的 JSON。")
         try:
             parsed = self._extract_json(content)
             # 字段兜底
