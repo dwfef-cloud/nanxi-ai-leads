@@ -1,6 +1,6 @@
 {
   "name": "nanxi-desktop-shell",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "private": true,
   "description": "红豆铺AI获客 桌面壳：Electron BrowserView 嵌抖音创作页/消息页，界面与数据来自本机桥接服务 (127.0.0.1:8899)",
   "author": "Nanxi AI",

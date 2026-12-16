@@ -14,6 +14,7 @@
 
   var style = document.createElement("style");
   style.textContent = `
+    body:not([data-nav-module="leads"]) .main-content .lead-pool-view { display: none !important; }
     .nav-menu[data-nav-grouped] { display: flex; flex-direction: column; }
     .nav-menu[data-nav-grouped] > * { flex: none; }
     .nav-menu[data-nav-grouped] .nav-item { transition-property: background-color, color; }
@@ -213,6 +214,12 @@
 
     var coze = document.body.classList.contains("coze-pane-open") && items.get("视频创作");
     var active = coze || Array.from(items.values()).find(function (item) { return item.classList.contains("active"); });
+    if (active) {
+      var activeLabel = menuItemLabel(active);
+      document.body.dataset.navModule = activeLabel === "线索库" ? "leads" : active.id === "industry-playbook-nav-entry" ? "industry-playbook" : activeLabel;
+    } else {
+      delete document.body.dataset.navModule;
+    }
     directItems.forEach(function (label, index) {
       var item = items.get(label);
       if (!item) return;
