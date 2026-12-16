@@ -182,7 +182,9 @@ def run(ctx, scope):
                         runner._action(ctx, "正在搜索关键词：" + keyword)
                         try:
                             result = browser.execute({"type": "search-videos", "keyword": keyword,
-                                "limit": pool, "runId": ctx.task_id}, db_path=ctx.db_path,
+                                "limit": pool, "runId": ctx.task_id,
+                                "searchPublishTime": config.get("searchPublishTime", "0"),
+                                "searchScope": config.get("searchScope", "0")}, db_path=ctx.db_path,
                                 account_id=ctx.account_id, engine="shell", stop_check=ctx.stop.is_set)
                         except Exception as exc:
                             result = {"ok": False, "error": str(exc)}
@@ -290,7 +292,9 @@ def run(ctx, scope):
                 if not _boundary(ctx):
                     raise FlowStop
                 result = browser_nav({"type": "search-videos", "keyword": keyword,
-                    "limit": pool, "runId": ctx.task_id})
+                    "limit": pool, "runId": ctx.task_id,
+                    "searchPublishTime": config.get("searchPublishTime", "0"),
+                    "searchScope": config.get("searchScope", "0")})
                 if ctx.stop.is_set():
                     raise FlowStop
                 found = [item for item in (result.get("items", []) if isinstance(result, dict) else [])

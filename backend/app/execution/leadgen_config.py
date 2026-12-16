@@ -317,9 +317,8 @@ def inspect(payload, *, account_id=""):
         warnings.append(f"养护与主页首作占用互动总上限，当前上限 {config['interactionLimit']}，"
                         f"建议调高，避免关注/私信被养护动作挤掉")
     if source == "search":
-        for field, label in {"searchSort": "官方搜索排序", "searchPublishTime": "官方发布时间",
-                             "searchDuration": "官方视频时长", "searchScope": "官方搜索范围",
-                             "searchFormat": "官方内容形式"}.items():
+        for field, label in {"searchSort": "官方搜索排序",
+                             "searchDuration": "官方视频时长", "searchFormat": "官方内容形式"}.items():
             if str(config.get(field, "0")) != "0":
                 errors.append("当前桌面执行端暂不支持" + label + "筛选，请恢复“不限/综合排序”；不会忽略此条件执行")
     for enabled, mode, field, label in (

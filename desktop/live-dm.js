@@ -221,16 +221,20 @@ ${PANEL_FIND_JS}
       return b.length>=2&&(a===b||a.includes(b)||b.includes(a));
     });
     if(!urlOk||(!targetLinks.length&&!headerCandidates.length))return null;
-    // 发送控件：文字「发送」/ aria-label / data-e2e / class 都算；找不到时，
-    // 在输入区里取最右侧、且不是表情/图片/文件的按钮（新版粉色圆形上箭头）。
-    const allBtns=Array.from(panel.querySelectorAll('button,[role="button"],[data-e2e]')).filter(visible);
+    // 发送控件必须从编辑器所属的输入区里找，不能从整个面板按最右侧猜，
+    // 否则私信面板右侧的其他工具也可能被误认为发送按钮。
+    let zone=editor;
+    try{for(let i=0;i<4&&zone.parentElement;i++)zone=zone.parentElement;}catch(_){}
+    const allBtns=zone&&typeof zone.querySelectorAll==='function'
+      ?Array.from(zone.querySelectorAll('button,[role="button"],[data-e2e]')).filter(visible):[];
     let submit=null,fallback=null;
-    const named=allBtns.filter(e=>/发送|send|submit/.test(label(e)))
+    const named=allBtns.filter(e=>/发送|send|submit/.test(String((e.innerText||'')+' '
+        +(e.getAttribute&&e.getAttribute('aria-label')||'')+' '
+        +(e.getAttribute&&e.getAttribute('data-e2e')||'')+' '
+        +(e.getAttribute&&e.getAttribute('title')||'')).toLowerCase()))
       .sort((a,b)=>b.getBoundingClientRect().left-a.getBoundingClientRect().left);
     if(named.length)submit=point(named[0]);
     if(!submit){
-      let zone=editor;
-      try{for(let i=0;i<4&&zone.parentElement;i++)zone=zone.parentElement;}catch(_){}
       if(zone&&typeof zone.querySelectorAll==='function'){
         const cands=Array.from(zone.querySelectorAll('button,[role="button"]')).filter(visible)
           .filter(e=>!/表情|图片|文件|emoji|image|file|sticker|folder/i.test(label(e)))
@@ -512,7 +516,7 @@ async function executeDm(command,io,guard) {
     if(sendPoint)await io.click(sendPoint.x,sendPoint.y);
     else await io.key('Enter');
     stage='await_receipt';
-    let retried=false;
+    let lastWaitEvidence=null;
     for(let i=0;i<20;i++) {
       await io.sleep(500);
       const receipts=await io.evaluate('(window.__leadDmReceipts||[]).filter(e=>e.seq>'+Number(seq)+')');
@@ -520,20 +524,31 @@ async function executeDm(command,io,guard) {
       const after=await io.evaluate(probe).catch(()=>null);
       const draftCleared=!!after&&typeof after.draft==='string'&&after.draft==='';
       const bubble=await io.evaluate(domSentProbe(command)).catch(()=>null);
+      const seenReceipts=Array.isArray(receipts)?receipts:[];
+      lastWaitEvidence={
+        attempt:i+1,
+        receiptCount:seenReceipts.length,
+        receiptStatus:status,
+        receiptCandidates:seenReceipts.slice(-5).map(e=>({
+          http:Number.isInteger(e.http)?e.http:null,
+          code:Number.isInteger(e.code)?e.code:null,
+          recipientMatches:e.recipientId===command.recipientId,
+          textMatches:e.text===command.text,
+          hasServerId:/^[0-9]{6,}$/.test(String(e.messageId||''))
+        })),
+        editorFound:!!after,
+        draftCleared,
+        bubble:bubble?{mine:!!bubble.mine,visible:!!bubble.bubble,count:Number(bubble.count)||0}:null,
+      };
       if(status==='sent_fail')return {ok:false,status,code:'dm_send_rejected',recipientId:command.recipientId};
       if(status==='sent_ok'&&draftCleared)
         return {ok:true,status,code:'dm_server_receipt_and_recipient_verified',recipientId:command.recipientId};
       // 接口换路径/WebSocket 时网络回执抓不到，但草稿已清空且出现自己发的气泡 → 判成功。
       if(draftCleared&&bubble&&(bubble.mine||bubble.bubble))
         return {ok:true,status:'sent_ok',code:'dm_dom_receipt_verified',recipientId:command.recipientId};
-      // 新版把「发送」做成圆形图标按钮：按钮没点中/回车无效时，草稿会一直留在框里。
-      // 只在草稿仍在、且还有另一种发送方式时补一次，绝不重复发。
-      if(i===4&&!draftCleared&&!retried){
-        retried=true;
-        if(sendPoint&&io.key)await io.key('Enter');
-        else if(!sendPoint&&chat.fallback)await io.click(chat.fallback.x,chat.fallback.y);
-      }
+      // 点击后不再换一种方式提交：页面状态可能滞后，二次提交会造成重复私信。
     }
+    trace('dm-await-timeout',JSON.stringify(lastWaitEvidence));
     return {ok:false,status:'uncertain',code:'dm_receipt_missing_no_retry'};
   } catch(e) {
     // 2026-12-11 真机取证修复：以前这里 catch(_) 静默吞掉一切异常，只回一个

@@ -3273,6 +3273,94 @@ async function suggestKeywords(cmd) {
   }, cmd.accountId);
 }
 
+const SEARCH_FILTERS = {
+  searchPublishTime: {heading: ["发布时间"], values: {"0": "不限", "1": "一天内", "2": "一周内", "3": "半年内"}},
+  searchScope: {heading: ["搜索范围", "范围"], values: {"0": "不限", "1": "关注的人", "2": "最近看过", "3": "还未看过"}},
+};
+
+const SEARCH_FILTER_OPTION_JS = `(headingLabels, optionLabel) => {
+  const visible = el => {
+    const r=el.getBoundingClientRect(), s=getComputedStyle(el);
+    return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight&&
+      s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>.05;
+  };
+  const exactText = el => String(el.innerText||el.textContent||'').trim();
+  const headings = Array.from(document.querySelectorAll('button,[role="button"],li,label,div,span'))
+    .filter(el=>visible(el)&&headingLabels.includes(exactText(el)))
+    .map(el=>{const r=el.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};});
+  const options = Array.from(document.querySelectorAll('button,[role="button"],li,label,div,span'))
+    .filter(el=>visible(el)&&exactText(el)===optionLabel)
+    .map(el=>{
+      const r=el.getBoundingClientRect(), style=getComputedStyle(el);
+      const cls=String(el.className&&(el.className.baseVal||el.className)||'');
+      let active=el.getAttribute('aria-selected')==='true'||el.getAttribute('aria-pressed')==='true'||
+        el.getAttribute('aria-checked')==='true'||/(^|[-_ ])(active|selected|checked|current)([-_ ]|$)/i.test(cls);
+      const bg=style.backgroundColor.match(/[\\d.]+/g)||[];
+      const fg=style.color.match(/[\\d.]+/g)||[];
+      active=active||(bg.length>=3&&Number(bg[0])>150&&Number(bg[1])<140&&Number(bg[2])<180&&Number(bg[3]??1)>.2)||
+        (fg.length>=3&&Number(fg[0])>150&&Number(fg[1])<110&&Number(fg[2])<160);
+      let node=el;
+      for(let i=0;i<3&&node&&!active;i++,node=node.parentElement){
+        const parentClass=String(node.className&&(node.className.baseVal||node.className)||'');
+        active=/(^|[-_ ])(active|selected|checked|current)([-_ ]|$)/i.test(parentClass);
+      }
+      return {x:r.left+r.width/2,y:r.top+r.height/2,area:r.width*r.height,active,
+        clickable:el.matches('button,[role="button"],li,label,a')||el.hasAttribute('onclick')||el.getAttribute('tabindex')==='0',
+        color:style.color,background:style.backgroundColor};
+    });
+  if(!headings.length)return {found:false};
+  options.sort((a,b)=>{
+    const dy=p=>Math.min(...headings.map(h=>Math.abs(p.y-h.y)));
+    return dy(a)-dy(b)||Number(b.clickable)-Number(a.clickable)||a.area-b.area;
+  });
+  const option=options[0];
+  if(!option||Math.min(...headings.map(h=>Math.abs(option.y-h.y)))>48)return {found:false};
+  return {found:true,...option};
+}`;
+
+const SEARCH_FILTER_BUTTON_JS = `() => {
+  const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>.05;};
+  const els=Array.from(document.querySelectorAll('button,[role="button"],a,div,span'))
+    .filter(el=>visible(el)&&String(el.innerText||el.textContent||'').trim()==='筛选')
+    .map(el=>{const r=el.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2,area:r.width*r.height,clickable:el.matches('button,[role="button"],a')||el.hasAttribute('onclick')};})
+    .sort((a,b)=>Number(b.clickable)-Number(a.clickable)||a.area-b.area);
+  return els[0]||null;
+}`;
+
+async function applyLeadgenSearchFilters(view, cmd, wait) {
+  const applied=[];
+  for(const field of Object.keys(SEARCH_FILTERS)){
+    const setting=SEARCH_FILTERS[field], value=String(cmd[field]??"0"), label=setting.values[value];
+    if(!label)return {ok:false,error:"搜索筛选值无效，请重新保存任务配置"};
+    const find=()=>evaluate(view,`(${SEARCH_FILTER_OPTION_JS})(${JSON.stringify(setting.heading)},${JSON.stringify(label)})`,8000).catch(()=>null);
+    let option=await find();
+    if(!option?.found){
+      const button=await evaluate(view,`(${SEARCH_FILTER_BUTTON_JS})()`,8000).catch(()=>null);
+      if(!button)return {ok:false,error:"抖音搜索筛选菜单未显示；已停止本轮，未忽略筛选"};
+      await clickPoint(view,button.x,button.y,{wait:400});
+      option=await find();
+    }
+    if(!option?.found)return {ok:false,error:`抖音搜索筛选项“${label}”未找到；已停止本轮，未忽略筛选`};
+    if(!option.active){
+      await clickPoint(view,option.x,option.y,{wait:900});
+      let check=await find();
+      if(!check?.found){
+        const button=await evaluate(view,`(${SEARCH_FILTER_BUTTON_JS})()`,8000).catch(()=>null);
+        if(button){await clickPoint(view,button.x,button.y,{wait:350});check=await find();}
+      }
+      if(!check?.found||!check.active)
+        return {ok:false,error:`未能确认抖音已应用“${label}”筛选；已停止本轮，未忽略筛选`};
+    }
+    applied.push(`${setting.heading[0]}：${label}`);
+  }
+  if(applied.length){
+    view.webContents.sendInputEvent({type:"keyDown",keyCode:"ESC"});
+    view.webContents.sendInputEvent({type:"keyUp",keyCode:"ESC"});
+    await wait(new Promise(resolve=>setTimeout(resolve,250)));
+  }
+  return {ok:true,applied};
+}
+
 /** 搜索关键词，拿回视频 + 作者（线索采集） */
 async function searchVideos(cmd) {
   const keyword = String(cmd.keyword || "").trim();
@@ -3344,6 +3432,9 @@ async function searchVideos(cmd) {
       throw error;
     }
     await wait(loadPage(view, url, 3200));
+
+    const filters=await applyLeadgenSearchFilters(view,cmd,wait);
+    if(!filters.ok)return filters;
 
     // 先用一个极轻的脚本判断当前是什么页面。
     // 为什么要先探一次：验证码中间页会让页面内的定时器停走，SEARCH_ITEMS_JS

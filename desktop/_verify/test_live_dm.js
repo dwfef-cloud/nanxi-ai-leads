@@ -2,12 +2,13 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const dm=require('../live-dm');
 const command={type:'send-dm',recipientId:'MS4wLjAB_target',commentAuthor:'潜客',text:'你好，关于工作流的问题可以交流。'};
 function fixture(options={}) {
-  let draft=options.draft||'',seq=0,claimed=0,clicks=0;
+  let draft=options.draft||'',seq=0,claimed=0,clicks=0;const keys=[];
   const receipt={seq:1,http:200,code:0,recipientId:command.recipientId,text:command.text,messageId:'123456789'};
   const io={navigate:async()=>{},sleep:async()=>{},click:async()=>{clicks++;if(clicks===3){draft='';seq=1;}},
     // Ctrl+A + Backspace 模拟全选清空；enter 不做内容变更。
     // keyThrows 用于复现 2026-12-11 真机：sendInputEvent 抛错导致整条私信 65ms 崩掉。
     key:async(k,mods)=>{
+      keys.push(String(k));
       if(options.keyThrows)throw new Error('Live command stopped');
       if(String(k).toUpperCase()==='A'&&mods&&mods.length)draft='';
     },
@@ -26,7 +27,7 @@ function fixture(options={}) {
       if(script.startsWith('(window.__leadDmReceipts'))return options.receipts||[receipt];
     }};
   const guard={scope:{nickname:'测试账号'},active:()=>!options.stopped,claim:()=>{claimed++;return !options.consumed;}};
-  return {run:()=>dm.executeDm(command,io,guard),state:()=>({claimed,clicks,seq})};
+  return {run:()=>dm.executeDm(command,io,guard),state:()=>({claimed,clicks,seq,keys})};
 }
 test('DM requires exact fresh server acknowledgement and cleared draft in same recipient panel',async()=>{
   const f=fixture();const result=await f.run();assert.equal(result.status,'sent_ok');assert.equal(f.state().claimed,1);
@@ -38,6 +39,12 @@ test('unknown protocol or different recipient, text or missing server id stays u
     const f=fixture({receipts});assert.equal((await f.run()).status,'uncertain');assert.equal(f.state().clicks,3);
     assert.equal(f.state().claimed,1);
   }
+});
+test('uncertain DM result never submits a second time with Enter',async()=>{
+  const f=fixture({receipts:[]});
+  const result=await f.run();
+  assert.equal(result.status,'uncertain');
+  assert.ok(!f.state().keys.includes('Enter'));
 });
 test('DM rejects missing identity, wrong recipient, stop and consumed attempts',async()=>{
   for(const options of [{profileMissing:true},{wrongRecipient:true},

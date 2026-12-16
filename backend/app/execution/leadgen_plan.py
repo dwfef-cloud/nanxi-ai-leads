@@ -171,7 +171,9 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
     if config["videoSources"] == ["search"]:
         for keyword in config["keywords"]:
             progress("正在搜索关键词：" + keyword + "，尚未发送")
-            result = read({"type": "search-videos", "keyword": keyword, "limit": config["videoMax"]})
+            result = read({"type": "search-videos", "keyword": keyword, "limit": config["videoMax"],
+                           "searchPublishTime": config.get("searchPublishTime", "0"),
+                           "searchScope": config.get("searchScope", "0")})
             usable = [item for item in result.get("items", [])[:config["videoMax"]]
                       if isinstance(item, dict) and valid_video(item.get("url"))]
             searched.append({"keyword": keyword, "items": len(usable),
