@@ -4343,20 +4343,40 @@ async function readAuthorWorks(cmd) {
   const limit = Math.max(1, Math.min(parseInt(cmd.limit, 10) || 12, 24));
   if (!urls.length) return { ok: false, error: "指令缺少作者主页地址" };
   return withView(3200, async (view) => {
+    const { createCommandControl } = require("./command-control");
+    const control = createCommandControl({
+      check: () => request("GET", "/desktop/command-status/" + encodeURIComponent(cmd.id || "")),
+      interrupt: async () => {
+        liveViews.delete(view);
+        try { view.webContents.stop(); } catch (_) { /* stop may race with page completion */ }
+      },
+    });
+    const wait = pending => control.wait(pending);
     const out = [];
     let author = "";
-    for (const url of urls.slice(0, 6)) {
-      if (!liveViews.has(view)) break;
-      await loadPage(view, url, 2800);
-      const page = await evaluate(view, authorWorksScript(cmd), 45000);
-      if (page.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
-      author = author || page.author || "";
-      for (const it of page.items || []) {
-        out.push({ ...it, author, authorUrl: url });
-        if (out.length >= limit) return { ok: true, items: out, author };
+    try {
+      for (const url of urls.slice(0, 6)) {
+        control.check();
+        if (!liveViews.has(view)) break;
+        await wait(loadPage(view, url, 2800));
+        control.check();
+        const page = await wait(evaluate(view, authorWorksScript(cmd), 45000));
+        control.check();
+        if (page.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
+        author = author || page.author || "";
+        for (const it of page.items || []) {
+          control.check();
+          out.push({ ...it, author, authorUrl: url });
+          if (out.length >= limit) return { ok: true, items: out, author };
+        }
       }
+      return { ok: true, items: out, author, note: out.length ? "" : "主页未解析到作品" };
+    } catch (error) {
+      if (error?.code === "COMMAND_STOPPED") return { ok: false, stopped: true, error: error.message };
+      throw error;
+    } finally {
+      control.close();
     }
-    return { ok: true, items: out, author, note: out.length ? "" : "主页未解析到作品" };
   }, cmd.accountId);
 }
 

@@ -741,6 +741,14 @@ def stop_batch(db_path, payload: Any) -> dict:
         elif batch_runner.mark_stale_stopped(db_path, run_id):
             reconciled.append(run_id)
     stopped = len(requested_stop) + len(reconciled)
+    if requested_stop:
+        placeholders = ",".join("?" for _ in requested_stop)
+        with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
+            con.execute(
+                f"UPDATE batch_follow_runs SET status='stopping' WHERE id IN ({placeholders}) "
+                "AND status IN ('running','paused','pending','preparing','queued')",
+                requested_stop,
+            )
     return {"ok": stopped > 0, "stopped": stopped, "requested": requested_stop,
             "reconciled": reconciled, "runIds": run_ids}
 
@@ -763,7 +771,7 @@ def runtime_state(db_path) -> dict:
     try:
         rows = con.execute(
             "SELECT id, task_id, task_name, status, total, current, success, failed, skipped, "
-            "account_ids FROM batch_follow_runs WHERE status IN ('running','paused','pending') "
+            "account_ids FROM batch_follow_runs WHERE status IN ('running','paused','pending','stopping') "
             "ORDER BY started_ms DESC").fetchall()
     except sqlite3.Error:
         rows = []

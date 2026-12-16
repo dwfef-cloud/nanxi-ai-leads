@@ -103,7 +103,7 @@ def mark_stale_stopped(db_path, run_id: str) -> bool:
     with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
         cur = con.execute(
             "UPDATE batch_follow_runs SET status='stopped', ended_ms=? "
-            "WHERE id=? AND status IN ('running','paused','pending','preparing','queued')",
+            "WHERE id=? AND status IN ('running','paused','pending','preparing','queued','stopping')",
             (_now_ms(), run_id),
         )
         return cur.rowcount > 0
@@ -116,14 +116,14 @@ def reconcile_stale_runs(db_path, *, grace_ms: int = 30_000) -> int:
     with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
         rows = con.execute(
             "SELECT id FROM batch_follow_runs WHERE status IN "
-            "('running','paused','pending','preparing','queued') AND started_ms<?",
+            "('running','paused','pending','preparing','queued','stopping') AND started_ms<?",
             (cutoff,),
         ).fetchall()
         stale_ids = [str(row[0]) for row in rows if str(row[0]) not in live_ids]
         if stale_ids:
             con.executemany(
                 "UPDATE batch_follow_runs SET status='stopped', ended_ms=? "
-                "WHERE id=? AND status IN ('running','paused','pending','preparing','queued')",
+                "WHERE id=? AND status IN ('running','paused','pending','preparing','queued','stopping')",
                 [(_now_ms(), run_id) for run_id in stale_ids],
             )
         return len(stale_ids)

@@ -877,7 +877,7 @@ const ks = { class: "dashboard-view" },
                 te.warning(result?.reason || "没有可停止的批量任务");
                 return;
               }
-              te.info("已请求停止批量任务");
+              te.info("停止请求已收到，正在中断当前页面动作…");
               await xn();
             },
           });
@@ -3151,8 +3151,17 @@ const ks = { class: "dashboard-view" },
                                           }),
                                           i("div", Mi, [
                                             h(m).batchRuntimeRuns.some(
-                                              (s) => s.paused,
+                                              (s) => s.status === "stopping",
                                             )
+                                              ? (d(),
+                                                v(
+                                                  "span",
+                                                  Li,
+                                                  "正在停止批量跟进…",
+                                                ))
+                                              : h(m).batchRuntimeRuns.some(
+                                                  (s) => s.paused,
+                                                )
                                               ? (d(),
                                                 v(
                                                   "span",
@@ -3260,6 +3269,7 @@ const ks = { class: "dashboard-view" },
                                   type: "primary",
                                   danger: "",
                                   size: "small",
+                                  disabled: h(m).batchRuntimeRuns.some((s) => s.status === "stopping"),
                                   onClick: E(Mn, ["stop"]),
                                   class: "stop-btn",
                                 },
