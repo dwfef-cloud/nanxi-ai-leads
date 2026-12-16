@@ -89,6 +89,16 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
             if not _has_column("leads", column):
                 conn.execute(f"ALTER TABLE leads ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
+    if _has_table("live_action_results"):
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_live_action_results_action_created "
+            "ON live_action_results(action, created_ms DESC, id DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_live_action_results_action_url_created "
+            "ON live_action_results(action, url, created_ms DESC)"
+        )
+
     # ── 多账号调度模块迁移 ──
     if not _has_column("accounts", "weight"):
         conn.execute("ALTER TABLE accounts ADD COLUMN weight INTEGER NOT NULL DEFAULT 1")

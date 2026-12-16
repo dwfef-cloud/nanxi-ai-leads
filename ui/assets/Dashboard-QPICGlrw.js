@@ -386,8 +386,39 @@ const ks = { class: "dashboard-view" },
         Se = 0,
         Oe = null,
         qe = null;
-      const Ie = G(!1),
-        wn = [
+      const Ie = G(!1);
+      async function loadBatchExecutionDetails() {
+        try {
+          const page = await ye("get-batch-follow-runs-page", { page: 1, pageSize: 20 });
+          const runs = Array.isArray(page?.items) ? page.items : [];
+          const runId = m.batchProgress.runId || m.batchRuntimeRuns?.find(item => Number(item.total) === Number(m.batchProgress.total))?.runId;
+          const run = (runId && runs.find(item => String(item.id || item.runId) === String(runId))) || runs[0];
+          if (!run) return;
+          const detail = await ye("get-batch-follow-run-details-page", {
+            id: run.id, kind: "results", page: 1, pageSize: 500,
+          });
+          const accounts = new Map(m.accounts.map(item => [String(item.id), item]));
+          m.batchProgress.results = (Array.isArray(detail?.items) ? detail.items : []).map(item => {
+            const account = accounts.get(String(item.accountId));
+            return {
+              id: item.id,
+              accountName: account?.nickname || account?.name || item.accountId || "未知账号",
+              leadName: item.nickname || item.leadId || "未知线索",
+              type: item.action,
+              success: item.status === "success",
+              status: item.status,
+              error: item.reason || "",
+              time: item.time || "",
+            };
+          });
+          Object.assign(m.batchProgress, {
+            total: run.total, current: run.current, success: run.success, failed: run.failed, skipped: run.skipped || 0,
+          });
+        } catch (error) {
+          console.warn("[Dashboard] 读取批量执行明细失败:", error?.message || error);
+        }
+      }
+      const wn = [
           { title: "执行账号", dataIndex: "accountName", key: "accountName" },
           { title: "线索对象", dataIndex: "leadName", key: "leadName" },
           { title: "执行动作", dataIndex: "type", key: "type" },
@@ -565,12 +596,13 @@ const ks = { class: "dashboard-view" },
           z.push(
             k("batch-task-progress", (l) => {
               ((m.batchProgress.lastLeadName = l.lastLeadName || ""),
-                (m.batchProgress.lastAction = l.lastAction || ""));
+                (m.batchProgress.lastAction = l.lastAction || ""),
+                Ie.value && loadBatchExecutionDetails());
             }),
           ),
           z.push(
             k("batch-task-complete", () => {
-              (te.success("一项批量跟进已完成"), S(() => mt()));
+              (te.success("一项批量跟进已完成"), xn(), S(() => mt()));
             }),
           ),
           z.push(
@@ -3096,7 +3128,10 @@ const ks = { class: "dashboard-view" },
                           {
                             key: 0,
                             class: "batch-progress-panel clickable",
-                            onClick: t[4] || (t[4] = (s) => (Ie.value = !0)),
+                            onClick: t[4] || (t[4] = (s) => {
+                                Ie.value = !Ie.value;
+                                if (Ie.value) loadBatchExecutionDetails();
+                              }),
                           },
                           [
                             t[49] ||
@@ -3234,6 +3269,9 @@ const ks = { class: "dashboard-view" },
                                     ),
                                   ]),
                                   i("div", $i, [
+                                    x("跳过: " + f(h(m).batchProgress.skipped || 0), 1),
+                                  ]),
+                                  i("div", $i, [
                                     t[47] || (t[47] = x("进度: ", -1)),
                                     i(
                                       "strong",
@@ -3334,6 +3372,16 @@ const ks = { class: "dashboard-view" },
                             _: 1,
                           },
                         ),
+                        g(
+                          a,
+                          { color: "warning" },
+                          {
+                            default: _(() => [
+                              x("跳过: " + f(h(m).batchProgress.skipped || 0), 1),
+                            ]),
+                            _: 1,
+                          },
+                        ),
                       ]),
                       g(
                         n,
@@ -3370,29 +3418,17 @@ const ks = { class: "dashboard-view" },
                                 D,
                                 { key: 0 },
                                 [
-                                  w.success
+                                  w.status === "skipped"
                                     ? (d(),
-                                      $(u, {
-                                        key: 0,
-                                        status: "success",
-                                        text: "成功",
-                                      }))
-                                    : (d(),
-                                      $(
-                                        c,
-                                        { key: 1, title: w.error },
-                                        {
-                                          default: _(() => [
-                                            g(u, {
-                                              status: "error",
-                                              text: "失败",
-                                            }),
-                                          ]),
+                                      $(u, { key: 0, status: "warning", text: "跳过" }))
+                                    : w.success
+                                      ? (d(),
+                                        $(u, { key: 1, status: "success", text: "成功" }))
+                                      : (d(),
+                                        $(c, { key: 2, title: w.error }, {
+                                          default: _(() => [g(u, { status: "error", text: "失败" })]),
                                           _: 1,
-                                        },
-                                        8,
-                                        ["title"],
-                                      )),
+                                        }, 8, ["title"])),
                                 ],
                                 64,
                               ))

@@ -118,6 +118,14 @@ def evidence(db_path, task_id: str, *, action: str, keyword: str = "", title: st
         for name in ("author_name", "recipient_id", "published_at", "published_text"):
             if name not in columns:
                 con.execute(f"ALTER TABLE live_action_results ADD COLUMN {name} TEXT")
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_live_action_results_action_created "
+            "ON live_action_results(action, created_ms DESC, id DESC)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_live_action_results_action_url_created "
+            "ON live_action_results(action, url, created_ms DESC)"
+        )
         result = con.execute(
             "INSERT INTO live_action_results(task_id,action,keyword,title,url,text,status,code,"
             "created_ms,account_id,run_id,author_name,recipient_id,published_at,published_text) "

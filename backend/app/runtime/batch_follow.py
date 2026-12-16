@@ -643,13 +643,14 @@ def claim(
         if lead_id in recent_failed:
             skipped["recent_failed"] += 1
             continue
-        if not (str(row["external_id"] or "").strip() or str(row["comment_user_id"] or "").strip()
-                or str(row["source_url"] or "").strip()):
+        if not str(row["comment_user_id"] or "").strip():
             skipped["missing_identity"] += 1
             continue
+        user_id = str(row["comment_user_id"] or "").strip()
         picked.append({
             "leadId": lead_id, "nickname": row["nickname"] or "",
-            "userUrl": row["source_url"] or "", "comment": row["comment"] or "",
+            "userUrl": f"https://www.douyin.com/user/{user_id}" if user_id else "",
+            "sourceUrl": row["source_url"] or "", "comment": row["comment"] or "",
             "intentLevel": row["intent_level"] or "",
         })
     return {

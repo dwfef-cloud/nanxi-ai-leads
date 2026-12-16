@@ -95,6 +95,7 @@ def test_leads_page_shape_and_no_platform_uid(client):
     assert not leaked, f"平台 uid 字段泄漏: {leaked}"
     # 页面渲染必需的关键字段不能因为脱敏而丢失
     assert {"leadId", "nickname", "comment", "capturedAt", "intention"} <= set(sample)
+    assert sample["recordId"] == sample["leadId"]  # selection key remains the database row id
     assert "douyinId" not in sample  # demo 里的虚构抖音号不应被带出
 
 

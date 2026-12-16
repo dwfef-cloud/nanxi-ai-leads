@@ -240,7 +240,7 @@ def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None) -> dict:
     touches = dict(counts) if counts else blank_counts()
     touch_total = sum(touches.get(kind, 0) for kind in TOUCH_KINDS)
     item = {
-        "leadId": row.get("id"), "key": row.get("id"),
+        "recordId": row.get("id"), "leadId": row.get("id"), "key": row.get("id"),
         "nickname": row.get("nickname") or "", "avatar": "",
         "location": row.get("region") or "",
         "intention": _INTENT_LABEL.get(str(row.get("intent_level") or ""), "未评级"),
@@ -248,7 +248,8 @@ def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None) -> dict:
         "comment": comment, "commentContent": comment,
         "accountId": "", "accountName": row.get("account") or "", "account": row.get("account") or "",
         "entrySource": row.get("source") or "",
-        "userUrl": row.get("source_url") or "",
+        "userUrl": ("https://www.douyin.com/user/" + str(row.get("comment_user_id"))
+                    if row.get("comment_user_id") else ""),
         "capturedAt": _iso(row.get("created_at")),
         "timestamp": _epoch_ms(row.get("created_at")),
         "time": _fmt(row.get("created_at")),
