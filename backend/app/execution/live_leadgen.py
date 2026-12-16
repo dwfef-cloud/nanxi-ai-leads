@@ -99,13 +99,13 @@ def generation_error(exc: Exception) -> str:
 def evidence(db_path, task_id: str, *, action: str, keyword: str = "", title: str = "",
              url: str = "", text: str = "", status: str, code: str = "",
              account_id: str = "", run_id: str = "", author: str = "",
-             published_at: str = "", published_text: str = "",
+             recipient_id: str = "", published_at: str = "", published_text: str = "",
              details: dict | None = None) -> None:
     values = event_bus.sanitize_unicode({
         "task_id": task_id, "action": action, "keyword": keyword, "title": title,
         "url": url, "text": text, "status": status, "code": code,
         "account_id": account_id, "run_id": run_id, "author": author,
-        "published_at": published_at, "published_text": published_text,
+        "recipient_id": recipient_id, "published_at": published_at, "published_text": published_text,
         "details": details,
     })
     with sqlite3.connect(str(db_path), timeout=15) as con:
@@ -115,17 +115,17 @@ def evidence(db_path, task_id: str, *, action: str, keyword: str = "", title: st
             account_id TEXT, run_id TEXT, author_name TEXT, published_at TEXT,
             published_text TEXT)""")
         columns = {row[1] for row in con.execute("PRAGMA table_info(live_action_results)")}
-        for name in ("author_name", "published_at", "published_text"):
+        for name in ("author_name", "recipient_id", "published_at", "published_text"):
             if name not in columns:
                 con.execute(f"ALTER TABLE live_action_results ADD COLUMN {name} TEXT")
         result = con.execute(
             "INSERT INTO live_action_results(task_id,action,keyword,title,url,text,status,code,"
-            "created_ms,account_id,run_id,author_name,published_at,published_text) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "created_ms,account_id,run_id,author_name,recipient_id,published_at,published_text) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (values["task_id"], values["action"], values["keyword"], values["title"],
              values["url"], values["text"], values["status"], values["code"],
              int(time.time() * 1000), values["account_id"], values["run_id"],
-             values["author"], values["published_at"], values["published_text"]))
+             values["author"], values["recipient_id"], values["published_at"], values["published_text"]))
         if values["details"] is not None:
             con.execute("CREATE TABLE IF NOT EXISTS live_action_details (result_id INTEGER PRIMARY KEY,body TEXT NOT NULL)")
             con.execute("INSERT INTO live_action_details VALUES (?,?)",
@@ -201,7 +201,9 @@ def perform(db_path, action: str, *, account_id: str, task_id: str, video_url: s
     evidence(db_path, task_id, action=action, url=video_url, text=text,
              keyword=approved.get("keyword", ""), title=approved.get("title", ""), details=details,
              status=normalized.value if status not in {"skipped", "blocked"} else status,
-             code=str(result.get("code") or ""), account_id=account_id, run_id=run_id)
+             code=str(result.get("code") or ""), account_id=account_id, run_id=run_id,
+             author=comment_author or str(approved.get("commentAuthor") or ""),
+             recipient_id=recipient_id or str(approved.get("recipientId") or ""))
     return result
 
 

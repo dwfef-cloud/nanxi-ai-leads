@@ -584,21 +584,22 @@ async function executeLive(command, io) {
       }
       if(prepared?.draft)return skipped("existing_draft_preserved");
       if(!prepared?.found){
-        // 评论入口找不到时取证：是「页面类型不对（图文/直播）」还是「评论输入区选择器变名」。
+        // 将页面探测结果转换成任务日志能直接解释的原因。
+        let error='评论区入口暂不可用：页面未提供可识别的评论区域或输入框';
         try{
-          const why=await io.evaluate(`(() => {
-            const eds=Array.from(document.querySelectorAll('[contenteditable="true"]')).map(e=>{
-              const r=e.getBoundingClientRect();
-              return {cls:String(e.className||'').slice(0,60),w:Math.round(r.width),h:Math.round(r.height),txt:String(e.innerText||'').replace(/\\s+/g,' ').slice(0,20)};});
-            return {url:location.href.slice(0,110), ready:document.readyState,
-              editors:eds.slice(0,6),
-              commentContainers:document.querySelectorAll('.comment-input-inner-container').length,
-              commentItems:document.querySelectorAll('[data-e2e="comment-item"]').length,
-              texts:[...new Set(Array.from(document.querySelectorAll('[class*="comment"]')).map(e=>String(e.className||'').slice(0,60)))].slice(0,8)};
-          })()`);
+          const why=await io.evaluate(`(() => ({url:location.href.slice(0,160),ready:document.readyState,
+            editors:document.querySelectorAll('[contenteditable="true"],textarea').length,
+            commentContainers:document.querySelectorAll('.comment-input-inner-container').length,
+            commentItems:document.querySelectorAll('[data-e2e="comment-item"]').length}))()`);
+          const url=String(why?.url||'');
+          const isVideoPage=/\/video\/|modal_id=/.test(url);
+          if(!isVideoPage)error='当前页面不是可确认的视频详情页，评论动作已跳过';
+          else if(!Number(why.commentContainers)&&!Number(why.commentItems))error='视频页已打开，但评论区尚未加载或平台未显示评论区';
+          else if(Number(why.commentContainers)&&!Number(why.editors))error='评论区已加载，但没有找到可用的评论输入框';
+          else error='已检测到评论区内容，但输入框无法唯一确认，已跳过以避免误操作';
           diagTrace('comment-diag',JSON.stringify(why));
         }catch(e){diagTrace('comment-diag-failed',String((e&&e.message)||e).slice(0,160));}
-        return skipped("comment_entry_missing");
+        return skipped("comment_entry_missing",{error});
       }
       await io.click(prepared.x,prepared.y);
       await io.sleep(500);

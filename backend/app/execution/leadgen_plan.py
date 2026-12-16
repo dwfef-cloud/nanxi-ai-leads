@@ -248,8 +248,8 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                     # 用户在实况里只看到视频一条条刷过去、任何互动都没有，
                     # 完全看不出是 AI 在拒绝。这里把拒绝原因打进任务日志。
                     label = {"post-comment": "评论", "reply-comment": "回复", "send-dm": "私信"}.get(kind, kind)
-                    progress("AI 判断本视频不适合" + label + "：" + str(generated.get("reason") or "未给出原因")
-                             + "；该视频的评论/回复/私信类动作已跳过")
+                    title = str(candidate.get("title") or "未读取到标题")
+                    progress(f"视频《{title}》不适合执行{label}：{generated.get('reason') or 'AI未给出判断理由'}；已跳过本视频的相关动作")
                     return None
                 if generated.get("code") == "invalid_length":
                     label = {"post-comment": "主评", "reply-comment": "回复"}.get(kind, "评论")

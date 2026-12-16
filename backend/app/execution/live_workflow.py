@@ -487,6 +487,8 @@ def run_reviewed(ctx, scope):
             if not wait_for_interaction():
                 break
             runner._action(ctx, f"正在执行第{index + 1}/{len(actions)}项：" + action["type"])
+            if action["type"] == "send-dm":
+                runner._log(ctx, f"准备发送私信给{action.get('commentAuthor') or action.get('nickname') or action.get('recipientId') or '目标作者'}：{action.get('text') or ''}")
             checkpoint(ctx.db_path, scope["scopeId"], ctx.account_id, ctx.leadgen_id, actions, completed, "executing")
             attempted += 1
             ctx.stats["attempted"] = attempted

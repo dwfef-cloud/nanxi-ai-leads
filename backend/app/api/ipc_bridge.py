@@ -5145,6 +5145,7 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     # 执行器诊断：壳是不是真的在轮询、队列里有没有积压、结果有没有回来。
     # 排查「点了没反应」时先看这个，别靠猜。
     "get-desktop-agent": lambda _: {"success": True, **desktop_commands.stats()},
+    "get-outreach-attribution": lambda _: __import__("app.api.outreach_attribution", fromlist=["report"]).report(DB_PATH),
     "get-execution-history": _execution_history,
     "get-work-publish-templates": lambda _: _load_publish_templates(),
     "save-work-publish-template": _save_work_publish_template,
@@ -5301,6 +5302,12 @@ def dispatch(channel: str, args: list) -> Any:
 # --------------------------------------------------------------------------
 # 路由（GET 必须在 /ipc/{channel} 之前注册，避免被当作 channel 捕获）
 # --------------------------------------------------------------------------
+@router.get("/outreach-attribution", response_class=HTMLResponse)
+def outreach_attribution_page() -> str:
+    from app.api.outreach_attribution_page import PAGE
+    return PAGE
+
+
 @router.get("/history", response_class=HTMLResponse)
 def execution_history_page() -> str:
     """执行历史页：跨任务的统一时间线（详见 app/api/history_page.py）。"""
