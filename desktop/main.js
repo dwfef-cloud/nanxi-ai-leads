@@ -387,6 +387,7 @@ let watchdogTimer = null;
 
 /** 账号登录等自动化视图：viewKey → { view, attached, bounds }（坐标由页面主动推送） */
 const autoViews = new Map();
+let dashboardPageActive = false;
 
 /* ------------------------------------ 实况视图 key 归一 + 自愈（大屏黑屏根因） */
 /**
@@ -943,6 +944,10 @@ function installBackgroundPreviewGuard() {
   });
   win.on("focus", () => {
     if (previewIdleTimer) { clearTimeout(previewIdleTimer); previewIdleTimer = null; }
+    if (!dashboardPageActive) {
+      for (const entry of autoViews.values()) entry.__autoClosed = false;
+      return;
+    }
     for (const entry of autoViews.values()) {
       if (!entry.__autoClosed) continue;
       entry.__autoClosed = false;
@@ -1073,6 +1078,15 @@ function handleViewChannel(channel, argsJson) {
   }
   if (channel === "update-automation-bounds") {
     const payload = parseArgs(argsJson);
+    if (!dashboardPageActive) {
+      return {
+        success: true,
+        mode: "browser-view",
+        viewKey: String(payload.viewKey || ""),
+        hidden: true,
+        note: "dashboard inactive",
+      };
+    }
     const viewKey = String(payload.viewKey || "");
     // 大屏发的是任务级 key（entity_/monitor_/publish_），视图是账号级的 → 归一后再找。
     // 未登记时取该账号现有执行页面，禁止为大屏另开平台页。
@@ -1102,6 +1116,9 @@ function handleViewChannel(channel, argsJson) {
   }
   if (channel === "focus-automation-view") {
     // 大屏把某个窗口提到最前：BrowserView 是原生图层，页面里的层级由壳决定。
+    if (!dashboardPageActive) {
+      return { success: true, mode: "browser-view", note: "dashboard inactive" };
+    }
     const payload = parseArgs(argsJson);
     const viewKey = String(payload.viewKey || "");
     const entry = resolveAutoView(viewKey).entry || ensureAutoViewFor(viewKey);
@@ -1116,11 +1133,24 @@ function handleViewChannel(channel, argsJson) {
   if (channel === "set-account-detail-mode") {
     return { success: true, mode: "browser-view" };
   }
+  if (channel === "set-dashboard-active") {
+    let rawArgs = [];
+    try { rawArgs = JSON.parse(argsJson || "[]"); } catch (e) { /* 保持空 */ }
+    if (!Array.isArray(rawArgs)) rawArgs = [rawArgs];
+    dashboardPageActive = rawArgs[0] === true;
+    if (!dashboardPageActive) {
+      for (const entry of autoViews.values()) {
+        detachAuto(entry);
+        entry.__autoClosed = false;
+      }
+    }
+    return { success: true, mode: "browser-view", dashboardActive: dashboardPageActive };
+  }
   if (channel === "set-views-visible") {
     let rawArgs = [];
     try { rawArgs = JSON.parse(argsJson || "[]"); } catch (e) { /* 保持空 */ }
     if (!Array.isArray(rawArgs)) rawArgs = [rawArgs];
-    const visible = rawArgs[0] !== false;
+    const visible = rawArgs[0] !== false && dashboardPageActive;
     const keys = Array.isArray(rawArgs[1]) ? rawArgs[1].map(String) : null;
     const layouts = rawArgs[2]?.boundsByViewKey;
     if (visible && keys && layouts) {
