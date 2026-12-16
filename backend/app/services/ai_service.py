@@ -304,7 +304,7 @@ class AIService:
 - 来源关键词：{payload.source_keyword or '（无）'}
 
 【分析要求】
-1. 意向等级 intent_level：A=高意向（明确询价/求推荐/主动私信），B=中意向（表达兴趣/提问相关），C=低意向（泛泛评论/无明确需求）
+1. 意向等级 intent_level：S=极高意向（明确强购买信号、主动询价并说明需求/预算/时间），A=高意向（明确询价/求推荐/主动私信），B=中意向（表达兴趣/提问相关），C=低意向（泛泛评论/无明确需求）。不得仅凭昵称、地区或视频标题判高意向；信息不足时选 C。
 2. customer_need：一句话总结客户核心需求（不超过30字）
 3. tags：3-6个需求标签（简短中文，如"老房翻新""预算敏感""求报价"）
 4. recommended_script_category：推荐话术类别，只能是 comment / private_message / wechat_guide / objection / nurture 之一
@@ -313,14 +313,14 @@ class AIService:
 
 【输出格式】
 只返回 JSON 对象，不要 Markdown 代码块，字段如下：
-{{"intent_level":"A|B|C","customer_need":"...","tags":["..."],"recommended_script_category":"...","follow_up_suggestion":"...","raw_reasoning":"..."}}"""
+{{"intent_level":"S|A|B|C","customer_need":"...","tags":["..."],"recommended_script_category":"...","follow_up_suggestion":"...","raw_reasoning":"..."}}"""
 
         content = self._call_llm(prompt, system="你是专业的抖音获客线索分析专家，输出严格的 JSON。", timeout=DEFAULT_TIMEOUT)
         try:
             parsed = self._extract_json(content)
             # 字段兜底
             intent = str(parsed.get("intent_level", "C")).upper()
-            if intent not in ("A", "B", "C"):
+            if intent not in ("S", "A", "B", "C"):
                 intent = "C"
             cat = parsed.get("recommended_script_category", "private_message")
             if cat not in ("comment", "private_message", "wechat_guide", "objection", "nurture"):
@@ -345,17 +345,21 @@ class AIService:
 
     def _maybe_update_lead(self, payload: AnalyzeRequest, resp: AnalyzeResponse) -> None:
         """尝试根据 nickname 匹配线索并回写画像字段。失败静默忽略，不影响主流程。"""
-        if self._lead_service is None or not payload.nickname:
+        if self._lead_service is None or not (payload.lead_id or payload.nickname):
             return
         try:
             from app.schemas.lead import LeadUpdate
 
-            leads = self._lead_service.list_leads()
-            matched = None
-            for lead in leads:
-                if lead.nickname == payload.nickname:
-                    matched = lead
-                    break
+            if payload.lead_id:
+                try:
+                    matched = self._lead_service.get_lead(payload.lead_id)
+                except (KeyError, ValueError):
+                    matched = None
+            else:
+                # 旧版调用兼容：仅在昵称唯一时回写，避免同名客户写错线索。
+                matches = [lead for lead in self._lead_service.list_leads()
+                           if lead.nickname == payload.nickname]
+                matched = matches[0] if len(matches) == 1 else None
             if matched is None:
                 return
             update = LeadUpdate(

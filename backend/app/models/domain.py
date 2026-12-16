@@ -55,8 +55,8 @@ LeadStatus = Literal[
 # v0.1 旧状态（保留兼容，新代码请用 LeadStatus）
 LegacyLeadStatus = Literal["new", "qualified", "contacted", "replied", "follow_up", "won", "lost"]
 
-# 意向等级（两套并存：A/B/C/D 用于评分，high/mid/low 用于前端展示）
-IntentLevel = Literal["A", "B", "C", "D"]
+# 意向等级（S/A/B/C/D 用于评分，high/mid/low 用于前端展示）
+IntentLevel = Literal["S", "A", "B", "C", "D"]
 IntentTag = Literal["high", "mid", "low"]
 
 # 商机阶段（7 阶段，前端 STAGE_META）

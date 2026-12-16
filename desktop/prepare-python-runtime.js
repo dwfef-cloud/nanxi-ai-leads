@@ -12,7 +12,7 @@ if (!fs.existsSync(configPath)) {
 }
 
 const config = fs.readFileSync(configPath, "utf8");
-const home = config.match(/^home\s*=\s*(.+)$/im)?.[1]?.trim();
+const home = fs.realpathSync(config.match(/^home\s*=\s*(.+)$/im)?.[1]?.trim() || "");
 const sourcePackages = path.join(venvDir, "Lib", "site-packages");
 if (!home || !fs.existsSync(path.join(home, "python.exe")) || !fs.existsSync(sourcePackages)) {
   throw new Error("无法从 backend/.venv 定位基础 Python 或已安装依赖");

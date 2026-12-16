@@ -15,8 +15,8 @@ def overview(repo=Depends(get_repository)) -> dict[str, int]:
     summary.update(
         {
             "new_leads": sum(lead.status == "new" for lead in leads),
-            "high_intent": sum(lead.intent_level == "A" for lead in leads),
-            "qualified": sum(lead.intent_level in {"A", "B"} for lead in leads),
+            "high_intent": sum(lead.intent_level in {"S", "A"} for lead in leads),
+            "qualified": sum(lead.intent_level in {"S", "A", "B"} for lead in leads),
             "contacted": sum(lead.status in {"contacted", "replied", "follow_up", "won"} for lead in leads),
             "pending_followups": sum(
                 lead.next_followup_at is not None and lead.next_followup_at <= now

@@ -36,12 +36,12 @@ def report(days: int = Query(30, ge=7, le=90), repo: MemoryRepository = Depends(
         pain_points[lead.customer_need or lead.note or "未记录需求"] += 1
         item = source[lead.source_keyword or "未标记"]
         item["leads"] += 1
-        item["high_intent"] += lead.intent_level == "A"
+        item["high_intent"] += lead.intent_level in {"S", "A"}
         item["won"] += lead.status == "won"
         item["amount"] += lead.conversion_amount if lead.status == "won" else 0
         area = region[lead.region or "未填写"]
         area["leads"] += 1
-        area["high_intent"] += lead.intent_level == "A"
+        area["high_intent"] += lead.intent_level in {"S", "A"}
         area["won"] += lead.status == "won"
     stages = {
         "leads": len(leads),
@@ -58,8 +58,8 @@ def report(days: int = Query(30, ge=7, le=90), repo: MemoryRepository = Depends(
         "nickname": lead.nickname,
         "recency": 3 if any(event.event_type in {"reply", "follow_up", "won"} for event in events_by_lead[lead.id]) else 1,
         "frequency": 3 if len(events_by_lead[lead.id]) >= 3 else 2 if len(events_by_lead[lead.id]) >= 2 else 1,
-        "monetary": 3 if sum(event.value for event in events_by_lead[lead.id]) > 0 or lead.conversion_amount else 2 if lead.intent_level == "A" else 1,
-        "segment": "高价值客户" if lead.status == "won" else "高潜待推进" if lead.intent_level == "A" else "持续培育" if lead.intent_level == "B" else "待激活",
+        "monetary": 3 if sum(event.value for event in events_by_lead[lead.id]) > 0 or lead.conversion_amount else 2 if lead.intent_level in {"S", "A"} else 1,
+        "segment": "高价值客户" if lead.status == "won" else "高潜待推进" if lead.intent_level in {"S", "A"} else "持续培育" if lead.intent_level == "B" else "待激活",
     } for lead in sorted(leads, key=lambda item: (item.intent_level, item.conversion_amount), reverse=True)]
     def emotion_for(lead) -> str:
         text = f"{lead.note} {lead.customer_need}".lower()
@@ -67,7 +67,7 @@ def report(days: int = Query(30, ge=7, le=90), repo: MemoryRepository = Depends(
             return "积极明确"
         if any(token in text for token in ["比较", "了解", "看看", "考虑"]):
             return "观望比较"
-        return "低意向" if lead.intent_level not in {"A", "B"} else "积极明确"
+        return "低意向" if lead.intent_level not in {"S", "A", "B"} else "积极明确"
 
     emotions = {key: sum(emotion_for(item) == key for item in leads) for key in ("积极明确", "观望比较", "低意向")}
     cohorts = []
@@ -91,7 +91,7 @@ def report(days: int = Query(30, ge=7, le=90), repo: MemoryRepository = Depends(
     top_pain = max(pain_points.items(), key=lambda item: item[1], default=("未记录需求", 0))[0]
     return {
         "generated_at": datetime.now(timezone.utc),
-        "summary": {"leads": len(leads), "high_intent": sum(x.intent_level == "A" for x in leads), "won_amount": sum(x.conversion_amount for x in leads if x.status == "won")},
+        "summary": {"leads": len(leads), "high_intent": sum(x.intent_level in {"S", "A"} for x in leads), "won_amount": sum(x.conversion_amount for x in leads if x.status == "won")},
         "period_days": days,
         "daily": daily_rows,
         "funnel": stages,
@@ -103,7 +103,7 @@ def report(days: int = Query(30, ge=7, le=90), repo: MemoryRepository = Depends(
         "pain_points": _pareto(pain_points),
         "cohorts": cohort_rows,
         "insights": [
-            f"当前有 {sum(item.intent_level == 'A' for item in leads)} 位 A 级客户需要优先跟进。",
+            f"当前有 {sum(item.intent_level in {'S', 'A'} for item in leads)} 位 S/A 级客户需要优先跟进。",
             f"成交表现最好的来源是“{top_source}”，建议继续观察其转化质量。",
             f"用户反馈中出现最多的需求是“{top_pain}”，可用于下一轮内容和话术优化。",
         ],

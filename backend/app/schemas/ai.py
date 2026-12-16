@@ -52,6 +52,7 @@ class AISettingsRead(BaseModel):
 # ═══════════════════════════════════════════════════════════
 
 class AnalyzeRequest(BaseModel):
+    lead_id: str | None = None
     nickname: str = ""
     comment: str = ""
     video_title: str = ""
@@ -59,7 +60,7 @@ class AnalyzeRequest(BaseModel):
 
 
 class AnalyzeResponse(BaseModel):
-    intent_level: Literal["A", "B", "C"] = "C"
+    intent_level: Literal["S", "A", "B", "C"] = "C"
     customer_need: str = ""
     tags: list[str] = Field(default_factory=list)
     recommended_script_category: Literal[

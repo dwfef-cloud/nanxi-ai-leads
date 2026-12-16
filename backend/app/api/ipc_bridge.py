@@ -224,7 +224,7 @@ def _arg(args: list, index: int = 0) -> dict:
 
 
 _INTENT_LABEL = {
-    "A": "高意向", "B": "中意向", "C": "低意向",
+    "S": "极高意向", "A": "高意向", "B": "中意向", "C": "低意向",
     "high": "高意向", "medium": "中意向", "low": "低意向", "hot": "高意向",
 }
 
@@ -244,7 +244,7 @@ def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None) -> dict:
         "nickname": row.get("nickname") or "", "avatar": "",
         "location": row.get("region") or "",
         "intention": _INTENT_LABEL.get(str(row.get("intent_level") or ""), "未评级"),
-        "commentLevel": "强意向评论" if level in {"a", "high", "hot"} else "普通评论",
+        "commentLevel": "强意向评论" if level in {"s", "a", "high", "hot"} else "普通评论",
         "comment": comment, "commentContent": comment,
         "accountId": "", "accountName": row.get("account") or "", "account": row.get("account") or "",
         "entrySource": row.get("source") or "",
@@ -263,6 +263,13 @@ def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None) -> dict:
         "note": row.get("note") or "",
         "timeText": str(row.get("note") or "").removeprefix("平台显示时间："),
     }
+    try:
+        insight = json.loads(row.get("insight_json") or "{}")
+        analysis = insight.get("aiIntentAnalysis") if isinstance(insight, dict) else None
+        if isinstance(analysis, dict):
+            item["aiIntentAnalysis"] = analysis
+    except (TypeError, ValueError):
+        pass
     # 吞评检测结论列：只有行里真的带这些列（已懒迁移）才透出，避免旧库炸键。
     if all(column in row for column in _VIS_STATUS_COLUMNS):
         item.update({
@@ -439,9 +446,10 @@ _KW_FIELDS = ("nickname", "comment", "source_keyword", "note", "customer_need")
 
 # 意向筛选取值归一：中文标签 / 大写等级 / 英文别名 都映射到库中 intent_level 的实际取值
 _INTENT_GROUPS: dict[str, tuple[str, ...]] = {
-    "高意向": ("a", "high", "hot"), "中意向": ("b", "medium"), "低意向": ("c", "low"),
-    "high": ("a", "high", "hot"), "medium": ("b", "medium"), "low": ("c", "low"),
-    "a": ("a", "high", "hot"), "b": ("b", "medium"), "c": ("c", "low"),
+    "极高意向": ("s",), "高意向": ("s", "a", "high", "hot"),
+    "中意向": ("b", "medium"), "低意向": ("c", "low"),
+    "high": ("s", "a", "high", "hot"), "medium": ("b", "medium"), "low": ("c", "low"),
+    "s": ("s",), "a": ("a", "high", "hot"), "b": ("b", "medium"), "c": ("c", "low"),
 }
 
 # 触达型筛选的 id 集合上限：超过则放弃该维度并说明，避免拼出巨型 IN 列表
@@ -491,9 +499,9 @@ def _leads_where(filters: Mapping) -> tuple[list[str], list, list[str]]:
 
     comment_level = str(filters.get("commentLevel") or "").strip()
     if comment_level == "强意向评论":
-        where.append("lower(intent_level) IN ('a','high','hot')")
+        where.append("lower(intent_level) IN ('s','a','high','hot')")
     elif comment_level == "普通评论":
-        where.append("lower(intent_level) NOT IN ('a','high','hot')")
+        where.append("lower(intent_level) NOT IN ('s','a','high','hot')")
 
     sources = _as_list(filters.get("entrySource"))
     if sources:
@@ -1996,6 +2004,70 @@ def _delete_entity_leadgen_tasks(payload: Any) -> dict:
     return {"success": True, "deleted": total, "running": running, "skipped": skipped}
 
 
+def _analyze_lead_intent(payload: Any) -> dict:
+    """使用 AI 分析线索并持久化意向等级、理由和需求画像。"""
+    data = payload if isinstance(payload, Mapping) else {}
+    lead_id = str(data.get("leadId") or data.get("lead_id") or "").strip()
+    if not lead_id:
+        return {"success": False, "error": "缺少线索 ID"}
+    row = _one(
+        "SELECT id, nickname, comment, video, source_keyword, insight_json FROM leads WHERE id=?",
+        (lead_id,),
+    )
+    if row is None:
+        return {"success": False, "error": "线索不存在"}
+    try:
+        from app.core.dependencies import get_ai_service
+        from app.schemas.ai import AnalyzeRequest
+
+        result = get_ai_service().analyze_lead(AnalyzeRequest(
+            lead_id=lead_id,
+            nickname=row.get("nickname") or "",
+            comment=row.get("comment") or "",
+            video_title=row.get("video") or "",
+            source_keyword=row.get("source_keyword") or "",
+        ))
+        analysis = {
+            "status": "completed", "intentLevel": result.intent_level,
+            "reason": result.raw_reasoning, "customerNeed": result.customer_need,
+            "tags": result.tags, "updatedAt": _now_text(),
+        }
+        try:
+            insight = json.loads(row.get("insight_json") or "{}")
+        except (TypeError, ValueError):
+            insight = {}
+        if not isinstance(insight, dict):
+            insight = {}
+        insight["aiIntentAnalysis"] = analysis
+        updated = _exec_write(
+            "UPDATE leads SET intent_level=?, tags=?, customer_need=?, insight_json=?, updated_at=? WHERE id=?",
+            (result.intent_level, json.dumps(result.tags, ensure_ascii=False), result.customer_need,
+             json.dumps(task_store.clean(insight), ensure_ascii=False), _now_text(), lead_id),
+        )
+        if not updated:
+            return {"success": False, "leadId": lead_id, "error": "AI 分析完成，但保存线索结果失败"}
+        return {"success": True, "leadId": lead_id, "analysis": analysis}
+    except Exception as exc:
+        from fastapi import HTTPException
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        if isinstance(detail, str) and any(mark in detail.lower() for mark in ("api key", "authorization", "bearer", "token")):
+            detail = "AI 服务调用失败，请检查 AI 配置"
+        error = str(detail)[:180]
+        analysis = {"status": "failed", "error": error, "updatedAt": _now_text()}
+        try:
+            insight = json.loads(row.get("insight_json") or "{}")
+        except (TypeError, ValueError):
+            insight = {}
+        if not isinstance(insight, dict):
+            insight = {}
+        insight["aiIntentAnalysis"] = analysis
+        _exec_write(
+            "UPDATE leads SET insight_json=?, updated_at=? WHERE id=?",
+            (json.dumps(task_store.clean(insight), ensure_ascii=False), _now_text(), lead_id),
+        )
+        return {"success": False, "leadId": lead_id, "analysis": analysis, "error": error}
+
+
 def _update_leads_intention(payload: Any) -> dict:
     """线索池批量标记高/普通意向：直接改 leads.intent_level。"""
     data = payload if isinstance(payload, Mapping) else {}
@@ -2353,7 +2425,7 @@ def _account_labels(account_ids: list[Any]) -> dict[str, str]:
 
 # 命中口径：与 _monitor_seen_stats / leads 库里的评级一致（a/b/high/medium/hot 算命中，
 # 其余算未命中）。研判明细的「清空未命中」按这个口径删。
-HIT_INTENTS = ("a", "b", "high", "medium", "hot")
+HIT_INTENTS = ("s", "a", "b", "high", "medium", "hot")
 
 
 def _monitor_seen_stats(_: dict) -> dict:
@@ -2362,7 +2434,7 @@ def _monitor_seen_stats(_: dict) -> dict:
     # 「已扫 N 条」一直是别的模块的计数。
     seen = _scalar("SELECT COUNT(*) FROM monitor_seen") if _table_exists("monitor_seen") else 0
     matched = _scalar(
-        "SELECT COUNT(*) FROM leads WHERE lower(intent_level) IN ('a','b','high','medium','hot')"
+        "SELECT COUNT(*) FROM leads WHERE lower(intent_level) IN ('s','a','b','high','medium','hot')"
     )
     replied = _scalar(
         "SELECT COUNT(*) FROM comment_tasks WHERE status IN ('replied','user_replied')"
@@ -3272,9 +3344,9 @@ def _delete_leads_from_history(payload: Any) -> dict:
 
 
 def _delete_low_intention_leads(_: dict) -> dict:
-    # 与前端「删除低意向」同口径：高意向 = a/high/hot（页面 isHighIntention），
+    # 与前端「删除低意向」同口径：高意向 = s/a/high/hot（页面 isHighIntention），
     # 其余（中意向 / 低意向 / 未评级）都在删除范围。
-    where = ("lower(COALESCE(intent_level,'')) NOT IN ('a','high','hot') "
+    where = ("lower(COALESCE(intent_level,'')) NOT IN ('s','a','high','hot') "
              "AND lower(COALESCE(intent,'')) NOT IN ('high','hot')")
     deleted = _scalar(f"SELECT COUNT(*) FROM leads WHERE {where}")
     _exec_write(f"DELETE FROM leads WHERE {where}")
@@ -5040,6 +5112,7 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "save-account-data-schedule": _save_account_data_schedule,
     # 线索意向与详情写回（真实列：intent_level / note / comment / region …）
     "update-leads-intention": _update_leads_intention,
+    "analyze-lead-intent": _analyze_lead_intent,
     "update-lead-in-history": _update_lead_in_history,
     # 线索库
     "get-leads-page": _leads_page,

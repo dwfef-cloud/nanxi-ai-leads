@@ -37,7 +37,7 @@ class LeadUpdate(BaseModel):
     tags: list[str] | None = None
     # ── 意向与评分 ──
     score: int | None = None
-    intent_level: Literal["A", "B", "C", "D"] | None = None
+    intent_level: Literal["S", "A", "B", "C", "D"] | None = None
     intent: Literal["high", "mid", "low"] | None = None
     # ── 状态机 ──
     # 前 9 项是主状态机；后 8 项是历史数据中已实际存在、且业务仍在使用的状态
