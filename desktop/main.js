@@ -526,7 +526,10 @@ function startLiveFollow() {
 }
 
 /* ------------------------------------------------ 实况视图诊断日志（可取证） */
-const DIAG_DIR = path.join(__dirname, "_verify");
+// 打包后 __dirname 在只读的 app.asar 内，写不进去会静默丢失证据；
+// 统一落到 %APPDATA%/nanxi-desktop-shell/_verify（与 diag-log.js 同目录）。
+const DIAG_DIR = path.join(process.env.APPDATA || path.join(require("os").homedir(), "AppData", "Roaming"),
+  "nanxi-desktop-shell", "_verify");
 
 function diagLive(...parts) {
   const line = new Date().toISOString() + "  " + parts.map((p) => String(p)).join(" ");

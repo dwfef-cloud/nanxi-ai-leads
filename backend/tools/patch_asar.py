@@ -104,6 +104,8 @@ repl = {f.name: f.read_bytes() for f in DEV.glob("*.js") if f.is_file()}
 targets = [
     ROOT / "desktop/dist/win-unpacked/resources/app.asar",
     Path.home() / "AppData/Local/Programs/nanxi-desktop-shell/resources/app.asar",
+    # 现场实际在跑的绿色副本（快速启动器指向这里，不在默认打包输出目录）
+    Path("D:/软件下载/nanxi-desktop-shell/resources/app.asar"),
 ]
 for t in targets:
     if t.exists():
