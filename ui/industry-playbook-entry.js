@@ -29,7 +29,7 @@
     "#" + PANE_ID + " iframe{flex:1;width:100%;height:100%;border:0;background:transparent}",
     /* 面板打开时压掉底层其他导航项高亮，避免同时亮两项 */
     "body.playbook-pane-open .nav-item.active:not(#" + NAV_ID + "){background:transparent!important;",
-    "color:var(--text-dim)!important;font-weight:400!important}",
+    "color:var(--text-dim)!important;font-weight:400!important;box-shadow:none!important;border-color:transparent!important}",
   ].join("");
   document.documentElement.appendChild(style);
 

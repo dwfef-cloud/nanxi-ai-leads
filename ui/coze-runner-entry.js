@@ -25,7 +25,7 @@
     "#" + PANE_ID + " iframe{flex:1;width:100%;height:100%;border:0;background:#0b0e14}",
     /* 面板打开时，压掉底层其他导航项的高亮，避免同时亮两项 */
     "body.coze-pane-open .nav-item.active:not(#" + NAV_ID + "){background:transparent!important;",
-    "color:var(--text-dim)!important;font-weight:400!important}",
+    "color:var(--text-dim)!important;font-weight:400!important;box-shadow:none!important;border-color:transparent!important}",
   ].join("");
   document.documentElement.appendChild(style);
 
