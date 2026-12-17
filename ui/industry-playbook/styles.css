@@ -515,7 +515,8 @@ html[data-theme="light"] .result-kind { color: #171717; }
 .form-stack fieldset { border: 1px solid var(--line); border-radius: var(--r-sm); padding: 14px; }
 .form-stack legend { padding: 0 8px; color: var(--accent-cyan); font-family: var(--font-mono); font-size: 11px; }
 html[data-theme="light"] .form-stack legend { color: #171717; }
-.check { display: flex; align-items: center; gap: 10px; min-height: 34px; color: var(--text); }
+.check { display: flex; align-items: center; justify-content: flex-start; width: 100%; gap: 10px; min-height: 34px; color: var(--text); text-align: left; }
+.check span { flex: 1; min-width: 0; }
 .check input {
   width: 16px; height: 16px; min-height: 16px; flex: 0 0 16px;
   margin: 0; padding: 0; border: 0; background: transparent;
