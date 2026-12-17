@@ -113,6 +113,19 @@
       button.title = group.label;
       button.innerHTML = '<span class="nav-group-full"></span><span class="nav-group-unread" hidden></span>';
       button.querySelector(".nav-group-full").textContent = group.label;
+      button.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (button.__navGroupActive) return;
+
+        var entries = button.__navGroupEntries || [];
+        var previous = entries.find(function (item) {
+          return !item.classList.contains("disabled") && menuItemLabel(item) === lastTab.get(group.label);
+        });
+        var available = entries.find(function (item) { return !item.classList.contains("disabled"); });
+        var target = previous || available || entries[0];
+        if (target) target.click();
+      }, true);
       menu.appendChild(button);
     }
 
@@ -130,16 +143,9 @@
     var unread = entries.some(function (item) { return item.querySelector(".nav-message-badge"); });
     button.querySelector(".nav-group-unread").hidden = !unread;
     button.setAttribute("aria-label", group.label + (unread ? "，有未读私信" : ""));
+    button.__navGroupEntries = entries;
+    button.__navGroupActive = active;
     setCurrent(button, active, "true");
-    button.onclick = function () {
-      if (!active) {
-        var previous = entries.find(function (item) {
-          return !item.classList.contains("disabled") && menuItemLabel(item) === lastTab.get(group.label);
-        });
-        var available = entries.find(function (item) { return !item.classList.contains("disabled"); });
-        (previous || available || entries[0]).click();
-      }
-    };
     return button;
   }
 
