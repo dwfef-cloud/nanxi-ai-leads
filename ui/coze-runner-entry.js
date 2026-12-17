@@ -70,7 +70,7 @@
     var runnerUrl = new URL("./coze-runner.html", window.location.href);
     runnerUrl.searchParams.set("embedded", "1");
     frame.src = runnerUrl.href;
-    frame.setAttribute("title", "视频创作 · 扣子工作流运行台");
+    frame.setAttribute("title", "视频创作 · 爆款复刻工作台");
 
     pane.appendChild(frame);
     main.appendChild(pane);
@@ -99,7 +99,7 @@
     var item = anchor.cloneNode(true);
     item.id = NAV_ID;
     item.removeAttribute("title");
-    item.setAttribute("title", "视频创作 · 扣子工作流运行台（7 个 Coze 工作流，单页统一输入）");
+    item.setAttribute("title", "视频创作 · 爆款复刻工作台 + 数字人口播");
     item.classList.remove("active");
     var lab = item.querySelector(".nav-item-label");
     if (lab) lab.textContent = "视频创作";
