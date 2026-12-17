@@ -29,8 +29,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
   transition:background .15s,color .15s}
 .seg button:hover{color:var(--ink);background:rgba(46,125,255,.12)}
 .seg button.on{background:var(--primary-soft);color:#83b5ff;font-weight:600;box-shadow:inset 0 0 0 1px rgba(46,125,255,.42)}
-.bar .tip{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-3);font-size:11.5px}
-.enter{flex:none;display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:0 13px;border-radius:7px;
+.enter{margin-left:auto;flex:none;display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:0 13px;border-radius:7px;
   border:1px solid rgba(46,125,255,.55);background:rgba(46,125,255,.16);color:#d6e7fa;font:inherit;font-size:12px;
   font-weight:600;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s}
 .enter:hover{background:var(--primary);border-color:var(--primary);color:#fff;box-shadow:0 4px 16px rgba(46,125,255,.34)}
@@ -53,7 +52,6 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
       <button data-tab="store" type="button" role="tab">探店视频</button>
       <button data-tab="dh" type="button" role="tab">数字人</button>
     </div>
-    <div class="tip" id="tip"></div>
     <button class="enter" id="reenter" type="button" hidden>重新进入本页</button>
   </div>
   <div class="frame-wrap" id="wrap"></div>
@@ -68,32 +66,27 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
   var TABS = {
     bokuan: {
       title: '爆款复刻',
-      tip: '爆款复刻工作台 · 换人换背景 / 换产品 / 换文案换音色 / 批量复刻 / 多人物短剧 / 自定义文案',
       src: './bokuan-workbench.html',
       remote: false
     },
     creator: {
       title: '视频创作',
-      tip: '熊猫AI · 视频创作（对话短剧 / 口播带货 / 场景种草等模板成片）',
       src: 'https://ggai.quantv.com/ai-video',
       remote: true
     },
     store: {
       title: '探店视频',
-      tip: '熊猫AI · 探店视频（上传门店与商品素材，生成探店带货视频）',
       src: 'https://ggai.quantv.com/store-visit-video',
       remote: true
     },
     dh: {
       title: '数字人口播',
-      tip: '熊猫AI · 数字人（IP深度学习 / 音视频生成 / 视频编辑 / 标题标签关键词 / 字幕和音乐 / 自动化控制台）',
       src: 'https://ggai.quantv.com/digital-human',
       remote: true
     }
   };
   var ORDER = ['bokuan', 'creator', 'store', 'dh'];
   var wrap = document.getElementById('wrap');
-  var tip = document.getElementById('tip');
   var reenter = document.getElementById('reenter');
   var btns = Array.prototype.slice.call(document.querySelectorAll('#seg button'));
   var frames = {};
@@ -158,7 +151,6 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
       b.classList.toggle('on', on);
       b.setAttribute('aria-selected', on ? 'true' : 'false');
     });
-    tip.textContent = cfg.tip;
     reenter.hidden = !cfg.remote;
     try { history.replaceState(null, '', location.pathname + location.search + '#tab=' + key); } catch(e){}
   }
