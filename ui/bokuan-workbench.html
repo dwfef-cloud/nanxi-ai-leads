@@ -354,13 +354,21 @@ textarea.line-in{min-height:30px;font-size:12px;resize:none;flex:1;overflow:hidd
 [hidden]{display:none!important}
 </style>
 <style id="nb-dark-theme">
-/* 内置副本：跟随主系统深色主题。整页反色 + 色相回正，媒体元素二次反色还原真实颜色 */
+/* 内置副本：跟随主系统深海军蓝主题（对齐 theme-global.css）。
+   原页是浅色，先整页反色 + 色相回正得到暗色；再叠一层与主系统同款的深海军蓝渐变
+   （滤色混合：黑底被抬成 #0d2f56→#0a2542→#04101f，白字保持纯白，面板带蓝调）。 */
 html{filter:invert(1) hue-rotate(180deg) contrast(.96)}
 img,video,canvas,picture,svg image{filter:invert(1) hue-rotate(180deg) contrast(1.0417)}
 /* 原页是深色半透明遮罩，反色后会变成灰白蒙层把页面洗白；改成浅色半透明，反色后即深色蒙层 */
 #authOverlay{background:rgba(226,234,245,.32) !important}
+/* 海军蓝染色层：与主系统页面底色同一条渐变（#0d2f56→#0a2542→#04101f）。
+   叠加发生在反色滤镜之前，所以这里写的是"反推色"：滤色相乘后再经 invert+hue-rotate，
+   白底正好落成主系统的海军蓝，白字/面板/边框自然带蓝调。 */
+html::after{content:"";position:fixed;inset:0;z-index:2147483000;pointer-events:none;
+  background:linear-gradient(180deg,rgb(185,221,255) 0%,rgb(201,229,255) 42%,rgb(234,247,255) 100%);
+  mix-blend-mode:multiply}
 ::-webkit-scrollbar{width:8px;height:8px}
-::-webkit-scrollbar-thumb{background:rgba(120,150,200,.35);border-radius:8px}
+::-webkit-scrollbar-thumb{background:rgba(120,180,255,.28);border-radius:8px}
 ::-webkit-scrollbar-track{background:transparent}
 </style>
 </head>
