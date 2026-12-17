@@ -16,13 +16,13 @@
     <script src="./demo-bridge.js?v=20261114"></script>
     <!-- M0 真桥接：仅新增这一行，bundle 与样式零改动；?demo=1 可回退演示数据 -->
     <script src="./live-bridge.js?v=20261129-countdown-poll-order-v1"></script>
-    <script src="./chat-view-zoom.js?v=20261130-chat-view-zoom-v1"></script>
+    <script defer src="./chat-view-zoom.js?v=20261216-dom-ready-v2"></script>
     <script src="./leadgen-ad-skip-option.js?v=20261121-ad-skip-v1"></script>
     <!-- 浏览器环境无 Electron BrowserView：创作聚合 / 消息聚合改由离线数据视图承载 -->
     <script src="./bridge-views.js?v=20261114"></script>
     <!-- 执行历史入口：只追加一个浮层按钮，点开加载 /history（真实执行记录） -->
     <script src="./history-entry.js?v=20261121-hidden-entry"></script>
-    <script src="./outreach-attribution-entry.js?v=20261216-v1"></script>
+    <script defer src="./outreach-attribution-entry.js?v=20261216-dom-ready-v2"></script>
     <!-- 扣子工作流运行台入口：注入式浮层按钮，加载同源 /coze-runner.html（不改 bundle） -->
     <script src="./coze-runner-entry.js?v=20261126-coze-embed-v8"></script>
     <script src="./navigation-groups.js?v=20261216-lead-pane-isolation-v1"></script>
@@ -34,7 +34,7 @@
     <script src="./live-acceptance-entry.js?v=20261115"></script>
     <script src="./leadgen-runtime-controls.js?v=20261115-v2"></script>
     <script type="module" src="./task-countdown.js?v=20261129-countdown-event-time-v1"></script>
-    <script type="module" src="./assets/index-1pPBwPwk.js?v=20261216-ai-intent-v2"></script>
+    <script type="module" src="./assets/index-1pPBwPwk.js?v=20261217-batch-follow-transition-v1"></script>
     <script type="module" src="./assets/LiveDashboardRuntime.js?v=20261124-run-identity-v1"></script>
     <link rel="stylesheet" href="./assets/index-P3z6CmKq.css">
     <!-- 全局配色：对齐「行业获客方案库」深海军蓝科技风。必须排在打包样式之后，

@@ -89,7 +89,9 @@ import { M as St } from "./monitor-6144Sa4v.js";
   ],
 ]);
 function Is(Tt = {}) {
-  return Object.entries(Tt).map(([k, F]) => [k, F.length, F[F.length - 1]]);
+  return Object.entries(Tt || {}).flatMap(([k, F]) =>
+    Array.isArray(F) && F.length ? [[k, F.length, F[F.length - 1]]] : [],
+  );
 }
 const ks = { class: "dashboard-view" },
   zs = { class: "progress-monitor-section" },
