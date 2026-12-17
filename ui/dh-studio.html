@@ -2,70 +2,11 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta content="width=device-width, initial-scale=1.0" name="viewport">
-<title>数字人 · 创作流程</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a2542'/%3E%3Ctext x='16' y='23' font-size='16' font-weight='900' text-anchor='middle' fill='%232e7dff' font-family='sans-serif'%3E人%3C/text%3E%3C/svg%3E">
-<style>
-:root{
-  color-scheme:dark;
-  /* 与主系统 theme-global.css / coze-runner.html 同一套深海军蓝令牌 */
-  --bg:#04101f; --ink:#ffffff; --ink-2:#d6e7fa; --ink-3:#9fc0e8;
-  --line:rgba(120,180,255,.14); --line-2:rgba(120,180,255,.28);
-  --primary:#2e7dff; --primary-2:#4b93ff; --primary-soft:rgba(46,125,255,.18);
-  --cyan:#3fd8ff;
-  --grad:linear-gradient(180deg,#0d2f56 0%,#0a2542 42%,#04101f 100%);
-}
-*{margin:0;padding:0;box-sizing:border-box}
-html,body{height:100%}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
-  background:var(--grad);background-attachment:fixed;color:var(--ink);display:flex;flex-direction:column;font-size:13px;overflow:hidden}
-/* 顶栏：视频创作下的两个子页（爆款复刻 / 数字人口播），与 coze-runner.html 保持一致 */
-.bar{flex:0 0 auto;display:flex;align-items:center;gap:12px;padding:10px 20px;
-  background:rgba(10,37,66,.86);backdrop-filter:blur(14px);border-bottom:1px solid rgba(120,180,255,.18)}
-.seg{display:flex;gap:4px;padding:3px;width:max-content;
-  background:rgba(120,180,255,.05);border:1px solid var(--line);border-radius:8px;flex:none}
-.seg a,.seg span{display:inline-flex;align-items:center;min-height:28px;padding:0 12px;border-radius:6px;
-  color:var(--ink-3);font-size:12px;text-decoration:none}
-.seg a:hover{color:var(--ink);background:rgba(46,125,255,.12)}
-.seg .on{background:var(--primary-soft);color:#83b5ff;font-weight:600;box-shadow:inset 0 0 0 1px rgba(46,125,255,.42)}
-.bar .tip{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-3);font-size:11.5px}
-.enter{flex:none;display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:0 13px;border-radius:7px;
-  border:1px solid rgba(46,125,255,.55);background:rgba(46,125,255,.16);color:#d6e7fa;font:inherit;font-size:12px;
-  font-weight:600;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s}
-.enter:hover{background:var(--primary);border-color:var(--primary);color:#fff;box-shadow:0 4px 16px rgba(46,125,255,.34)}
-.frame-wrap{flex:1 1 auto;position:relative;background:#04101f;min-height:0}
-.frame-wrap iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#04101f}
-</style>
+<title>数字人 · 视频创作</title>
+<meta http-equiv="refresh" content="0; url=./coze-runner.html?tab=dh">
+<script>try{location.replace('./coze-runner.html?tab=dh');}catch(e){}</script>
 </head>
-<body>
-  <div class="bar">
-    <div class="seg">
-      <a href="./coze-runner.html">爆款复刻</a>
-      <span class="on">数字人口播</span>
-    </div>
-    <div class="tip">数字人工作台 · IP深度学习 / 音视频生成 / 视频编辑 / 标题标签关键词 / 字幕和音乐 / 自动化控制台（熊猫AI 官方页，首次需登录）</div>
-    <button class="enter" id="enterDh" type="button" title="重新打开数字人工作台；若停留在熊猫AI首页，请先登录再点这里">进入数字人工作台</button>
-  </div>
-  <div class="frame-wrap">
-    <iframe id="dhFrame"
-      src="https://ggai.quantv.com/digital-human"
-      title="数字人工作台"
-      allow="clipboard-read; clipboard-write; fullscreen; autoplay; microphone; camera; downloads"
-      referrerpolicy="no-referrer-when-downgrade"></iframe>
-  </div>
-<script>
-/* 熊猫AI 未登录时会把 /digital-human 重定向到官网首页；跨源 iframe 读不到它当前地址，
-   所以给一个显眼的「进入数字人工作台」按钮：登录完（或误点去了首页）一键回到数字人页。 */
-(function(){
-  var f = document.getElementById('dhFrame');
-  var b = document.getElementById('enterDh');
-  var URL_DH = 'https://ggai.quantv.com/digital-human';
-  if(b) b.addEventListener('click', function(){
-    b.disabled = true;
-    try{ f.src = URL_DH + '?t=' + Date.now(); }catch(e){}
-    setTimeout(function(){ b.disabled = false; }, 1200);
-  });
-})();
-</script>
+<body style="background:#04101f;color:#9fc0e8;font:13px/1.6 -apple-system,'Microsoft YaHei',sans-serif;padding:24px">
+数字人已并入「视频创作」的标签页，正在跳转…　<a href="./coze-runner.html?tab=dh" style="color:#83b5ff">点这里进入</a>
 </body>
 </html>

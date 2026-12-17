@@ -4,49 +4,151 @@
 <meta charset="UTF-8">
 <meta content="width=device-width, initial-scale=1.0" name="viewport">
 <title>视频创作</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='23' font-size='16' font-weight='900' text-anchor='middle' fill='%233b82f6' font-family='sans-serif'%3E爆%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a2542'/%3E%3Ctext x='16' y='23' font-size='16' font-weight='900' text-anchor='middle' fill='%232e7dff' font-family='sans-serif'%3E爆%3C/text%3E%3C/svg%3E">
 <style>
 :root{
   color-scheme:dark;
-  /* 与主系统 theme-global.css / dh-studio.html 同一套深海军蓝令牌 */
+  /* 与主系统 theme-global.css 同一套深海军蓝令牌 */
   --bg:#04101f; --card:#0a2542; --ink:#ffffff; --ink-2:#d6e7fa; --ink-3:#9fc0e8;
   --line:rgba(120,180,255,.14); --line-2:rgba(120,180,255,.28);
-  --primary-soft:rgba(46,125,255,.18);
+  --primary:#2e7dff; --primary-2:#4b93ff; --primary-soft:rgba(46,125,255,.18);
   --grad:linear-gradient(180deg,#0d2f56 0%,#0a2542 42%,#04101f 100%);
 }
 *{margin:0;padding:0;box-sizing:border-box}
 html,body{height:100%}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
   background:var(--grad);background-attachment:fixed;color:var(--ink);display:flex;flex-direction:column;font-size:13px;overflow:hidden}
-/* 顶栏：视频创作下的两个子页（爆款复刻 / 数字人口播）。
-   嵌进面板时页头被隐藏，这条切换条要留在外面，否则用户进得去数字人、回不来。 */
+/* 顶栏：视频创作下的四个子页，分别直接嵌入各自的页面（不再嵌整个 ggai 网站）。
+   嵌进面板时宿主页头会被隐藏，这条切换条要留在外面，否则进去了回不来。 */
 .bar{flex:0 0 auto;display:flex;align-items:center;gap:12px;padding:10px 20px;
   background:rgba(10,37,66,.86);backdrop-filter:blur(14px);border-bottom:1px solid rgba(120,180,255,.18)}
-.seg{display:flex;gap:4px;padding:3px;width:max-content;
+.seg{display:flex;gap:4px;padding:3px;width:max-content;flex:none;
   background:rgba(120,180,255,.05);border:1px solid var(--line);border-radius:8px}
-.seg a,.seg span{display:inline-flex;align-items:center;min-height:28px;padding:0 12px;border-radius:6px;
-  color:var(--ink-3);font-size:12px;text-decoration:none}
-.seg a:hover{color:var(--ink);background:rgba(46,125,255,.12)}
-.seg .on{background:var(--primary-soft);color:#83b5ff;font-weight:600;box-shadow:inset 0 0 0 1px rgba(46,125,255,.42)}
-.bar .tip{color:var(--ink-3);font-size:11.5px}
+.seg button{display:inline-flex;align-items:center;min-height:28px;padding:0 12px;border-radius:6px;border:0;
+  background:transparent;color:var(--ink-3);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap;
+  transition:background .15s,color .15s}
+.seg button:hover{color:var(--ink);background:rgba(46,125,255,.12)}
+.seg button.on{background:var(--primary-soft);color:#83b5ff;font-weight:600;box-shadow:inset 0 0 0 1px rgba(46,125,255,.42)}
+.bar .tip{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-3);font-size:11.5px}
+.enter{flex:none;display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:0 13px;border-radius:7px;
+  border:1px solid rgba(46,125,255,.55);background:rgba(46,125,255,.16);color:#d6e7fa;font:inherit;font-size:12px;
+  font-weight:600;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s}
+.enter:hover{background:var(--primary);border-color:var(--primary);color:#fff;box-shadow:0 4px 16px rgba(46,125,255,.34)}
+.enter:disabled{opacity:.55;cursor:default}
 .frame-wrap{flex:1 1 auto;position:relative;background:#04101f;min-height:0}
 .frame-wrap iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#04101f}
-</style></style>
+.frame-wrap iframe[hidden]{display:none}
+</style>
 </head>
 <body>
   <div class="bar">
-    <div class="seg">
-      <span class="on">爆款复刻</span>
-      <a href="./dh-studio.html">数字人口播</a>
+    <div class="seg" id="seg" role="tablist">
+      <button data-tab="bokuan" type="button" role="tab">爆款复刻</button>
+      <button data-tab="creator" type="button" role="tab">视频创作</button>
+      <button data-tab="store" type="button" role="tab">探店视频</button>
+      <button data-tab="dh" type="button" role="tab">数字人</button>
     </div>
-    <div class="tip">爆款复刻工作台 · 换人换背景 / 换产品 / 换文案换音色 / 批量复刻 / 多人物短剧 / 自定义文案</div>
+    <div class="tip" id="tip"></div>
+    <button class="enter" id="reenter" type="button" hidden>重新进入本页</button>
   </div>
-  <div class="frame-wrap">
-    <iframe id="bokuanFrame"
-      src="./bokuan-workbench.html"
-      title="爆款复刻工作台"
-      allow="clipboard-read; clipboard-write; fullscreen; autoplay; downloads"
-      referrerpolicy="no-referrer-when-downgrade"></iframe>
-  </div>
+  <div class="frame-wrap" id="wrap"></div>
+<script>
+/* 四个标签各嵌一个独立页面：
+   · 爆款复刻 = 内置的爆款复刻工作台（本地页面）
+   · 视频创作 / 探店视频 / 数字人 = 熊猫AI 官方对应功能页的直达路由（不是首页）
+   熊猫AI 未登录时会把功能路由重定向到它官网首页；跨源 iframe 读不到当前地址，
+   所以给一个「重新进入本页」按钮：在里面登录完（或误点去了首页）点一下即回到本页路由。
+   每个标签第一次点开才创建 iframe，之后保留在后台，切回来不丢已填内容。 */
+(function(){
+  var TABS = {
+    bokuan: {
+      title: '爆款复刻',
+      tip: '爆款复刻工作台 · 换人换背景 / 换产品 / 换文案换音色 / 批量复刻 / 多人物短剧 / 自定义文案',
+      src: './bokuan-workbench.html',
+      remote: false
+    },
+    creator: {
+      title: '视频创作',
+      tip: '熊猫AI · 视频创作（对话短剧 / 口播带货 / 场景种草等模板成片）',
+      src: 'https://ggai.quantv.com/ai-video',
+      remote: true
+    },
+    store: {
+      title: '探店视频',
+      tip: '熊猫AI · 探店视频（上传门店与商品素材，生成探店带货视频）',
+      src: 'https://ggai.quantv.com/store-visit-video',
+      remote: true
+    },
+    dh: {
+      title: '数字人口播',
+      tip: '熊猫AI · 数字人（IP深度学习 / 音视频生成 / 视频编辑 / 标题标签关键词 / 字幕和音乐 / 自动化控制台）',
+      src: 'https://ggai.quantv.com/digital-human',
+      remote: true
+    }
+  };
+  var ORDER = ['bokuan', 'creator', 'store', 'dh'];
+  var wrap = document.getElementById('wrap');
+  var tip = document.getElementById('tip');
+  var reenter = document.getElementById('reenter');
+  var btns = Array.prototype.slice.call(document.querySelectorAll('#seg button'));
+  var frames = {};
+  var current = null;
+
+  function frameFor(key){
+    if (frames[key]) return frames[key];
+    var cfg = TABS[key];
+    var f = document.createElement('iframe');
+    f.setAttribute('title', cfg.title + (cfg.remote ? '（熊猫AI）' : ''));
+    f.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen; autoplay; microphone; camera; downloads');
+    f.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
+    f.src = cfg.src;
+    f.hidden = true;
+    wrap.appendChild(f);
+    frames[key] = f;
+    return f;
+  }
+
+  function show(key){
+    if (!TABS[key]) key = 'bokuan';
+    current = key;
+    var cfg = TABS[key];
+    ORDER.forEach(function(k){
+      if (frames[k]) frames[k].hidden = (k !== key);
+    });
+    frameFor(key).hidden = false;
+    btns.forEach(function(b){
+      var on = b.getAttribute('data-tab') === key;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    tip.textContent = cfg.tip;
+    reenter.hidden = !cfg.remote;
+    try { history.replaceState(null, '', location.pathname + location.search + '#tab=' + key); } catch(e){}
+  }
+
+  btns.forEach(function(b){
+    b.addEventListener('click', function(){ show(b.getAttribute('data-tab')); });
+  });
+
+  /* 重新按直达路由打开当前页（登录完 / 停在熊猫AI首页时用） */
+  reenter.addEventListener('click', function(){
+    var cfg = TABS[current];
+    if (!cfg || !cfg.remote) return;
+    var f = frameFor(current);
+    reenter.disabled = true;
+    try { f.src = cfg.src + (cfg.src.indexOf('?') > -1 ? '&' : '?') + '_r=' + Date.now(); } catch(e){}
+    setTimeout(function(){ reenter.disabled = false; }, 1200);
+  });
+
+  /* 初始标签：?tab=xxx 优先，其次地址 #tab=xxx，否则爆款复刻 */
+  var init = null;
+  try { init = new URLSearchParams(location.search).get('tab'); } catch(e){}
+  if (!init) {
+    var m = /[#&?]tab=([a-z]+)/.exec(location.hash || '');
+    if (m) init = m[1];
+  }
+  show(TABS[init] ? init : 'bokuan');
+})();
+</script>
 </body>
 </html>
