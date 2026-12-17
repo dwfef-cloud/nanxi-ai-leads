@@ -613,6 +613,7 @@ html[data-embedded="1"] .shell {
 html[data-embedded="1"] .sidebar {
   position: sticky;
   top: 0;
+  z-index: 30;
   height: auto;
   width: 100%;
   padding: 10px 18px;
@@ -691,7 +692,7 @@ html[data-embedded="1"] .global-box input {
   background: rgba(4, 16, 31, .6);
 }
 html[data-embedded="1"] .sidebar {
-  background: rgba(10, 37, 66, .72);
+  background: var(--bg-elevated, #0a2542);
 }
 
 /* 浅色主题：嵌入区走纯白，避免与主系统浅色壳冲突 */

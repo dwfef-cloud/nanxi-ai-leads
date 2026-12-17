@@ -27,7 +27,9 @@
     }
     .nav-group-button:hover { background: var(--overlay-05); color: var(--text-main); }
     .nav-group-button[aria-current] {
-      background: var(--primary-soft, #3b82f61a); color: var(--primary-color); font-weight: 600;
+      background: var(--bg-nav-active, var(--primary-soft, #3b82f61a));
+      color: var(--accent-cyan, var(--primary-color)); font-weight: 600;
+      box-shadow: inset 2px 0 0 var(--accent-cyan, var(--primary-color)), 0 0 18px rgba(63, 216, 255, .22);
     }
     .nav-group-icon { width: 20px; height: 20px; flex: none; }
     .sidebar.collapsed .nav-group-button {
