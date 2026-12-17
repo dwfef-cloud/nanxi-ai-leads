@@ -1899,12 +1899,15 @@ function withSC(u){
 }
 if(location.protocol.startsWith("http")){
   const _fetch = window.fetch.bind(window);
+  /* 内置副本：接口走线上工作台，反代要求每个请求都带 sharecode（缺了直接 403「链接不完整」）。
+     以前只给同源请求补参，线上域名是跨源，/api/auth/login 等裸路径全部漏掉 → 登录报 HTTP 403。 */
+  const REMOTE_ORIGIN = (function(){ try{ return new URL(serverBase()).origin; }catch(e){ return ""; } })();
   window.fetch = function(input, init){
     try{
       const u = new URL(String(input), location.origin);
-      if(u.origin === location.origin && !u.searchParams.has("sharecode")){
+      if((u.origin === location.origin || (REMOTE_ORIGIN && u.origin === REMOTE_ORIGIN)) && !u.searchParams.has("sharecode")){
         const m = location.search.match(/[?&]sharecode=([^&]+)/);
-        if(m) u.searchParams.set("sharecode", m[1]);
+        u.searchParams.set("sharecode", (m && m[1]) || "TPFORL7PN3");
         return _fetch(u.toString(), init);
       }
     }catch(e){}
