@@ -588,12 +588,19 @@ function protectRemoteView(webContents) {
 }
 
 function attachAuto(entry) {
-  if (win && !win.isDestroyed() && !entry.attached) {
-    // 没坐标就先给 1×1：BrowserView 默认铺满整个窗口，会盖住页面变「黑屏 + 点不动」。
-    if (!entry.bounds) entry.view.setBounds({ x: 0, y: 0, width: 1, height: 1 });
-    entry.surface.attachTo(win);
-    entry.__appliedBounds = null; // parking reset the origin; apply the host rectangle again
-    entry.attached = true;
+  if (win && !win.isDestroyed()) {
+    // 执行器可能为了人机验证把同一个 surface 临时挪回 parking（或原宿主已换）；
+    // 只看 entry.attached 会误判「已挂载」，大屏于是只剩黑底。以原生层实际宿主为准。
+    if (entry.attached && entry.surface?.isAttachedTo && !entry.surface.isAttachedTo(win)) {
+      entry.attached = false;
+    }
+    if (!entry.attached) {
+      // 没坐标就先给 1×1：BrowserView 默认铺满整个窗口，会盖住页面变「黑屏 + 点不动」。
+      if (!entry.bounds) entry.view.setBounds({ x: 0, y: 0, width: 1, height: 1 });
+      entry.surface.attachTo(win);
+      entry.__appliedBounds = null; // parking reset the origin; apply the host rectangle again
+      entry.attached = true;
+    }
   }
   applyViewBounds(entry, win && !win.isDestroyed() ? win.webContents.getZoomFactor() : 1);
 }
@@ -1144,6 +1151,7 @@ function handleViewChannel(channel, argsJson) {
     try { rawArgs = JSON.parse(argsJson || "[]"); } catch (e) { /* 保持空 */ }
     if (!Array.isArray(rawArgs)) rawArgs = [rawArgs];
     dashboardPageActive = rawArgs[0] === true;
+    diagLive("大屏激活状态", dashboardPageActive, "views=", autoViews.size);
     if (!dashboardPageActive) {
       for (const entry of autoViews.values()) {
         detachAuto(entry);

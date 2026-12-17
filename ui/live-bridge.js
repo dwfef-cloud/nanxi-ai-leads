@@ -30,7 +30,7 @@
   /* 桌面壳（Electron）模式：窗口类通道由原生 BrowserView 承载，不走 HTTP。
      预加载脚本已注入 window.__DESKTOP_SHELL__ / window.__desktopShell。 */
   var DESKTOP = window.__DESKTOP_SHELL__ && window.__desktopShell;
-  var NATIVE_VIEW_RE = /^(open|reload|destroy)-(creator|chat)-view$|^set-(creator|chat)-view-attached$|^(get|set)-chat-view-zoom$|^set-views-visible$|^init-automation-view$|^update-automation-bounds$|^set-account-detail-mode$|^open-url$|^lead-comment-interact$|^start-comment-like-real$|^open-profile-qr-directory$/;
+  var NATIVE_VIEW_RE = /^(open|reload|destroy)-(creator|chat)-view$|^set-(creator|chat)-view-attached$|^(get|set)-chat-view-zoom$|^set-views-visible$|^init-automation-view$|^update-automation-bounds$|^focus-automation-view$|^set-dashboard-active$|^get-live-dashboard-frames$|^get-view-layout$|^set-account-detail-mode$|^open-url$|^lead-comment-interact$|^start-comment-like-real$|^open-profile-qr-directory$/;
 
   // MessageCenter sends temporary hide/restore and unmount without a viewKey.
   // Carry the selected account across those calls, including on older shells.
