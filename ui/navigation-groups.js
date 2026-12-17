@@ -65,6 +65,7 @@
     .nav-group-button:focus-visible, .nav-group-tab:focus-visible {
       outline: 2px solid var(--primary-color); outline-offset: -2px;
     }
+    .nav-group-button[aria-current]:focus-visible { outline: none; }
     .nav-group-tab-badge {
       padding: 0 5px; border-radius: 5px; background: var(--overlay-08);
       color: var(--text-secondary); font-size: 11px;

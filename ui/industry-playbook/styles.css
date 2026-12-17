@@ -516,7 +516,11 @@ html[data-theme="light"] .result-kind { color: #171717; }
 .form-stack legend { padding: 0 8px; color: var(--accent-cyan); font-family: var(--font-mono); font-size: 11px; }
 html[data-theme="light"] .form-stack legend { color: #171717; }
 .check { display: flex; align-items: center; gap: 10px; min-height: 34px; color: var(--text); }
-.check input { accent-color: var(--primary); }
+.check input {
+  width: 16px; height: 16px; min-height: 16px; flex: 0 0 16px;
+  margin: 0; padding: 0; border: 0; background: transparent;
+  accent-color: var(--primary);
+}
 .export-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .export-preview {
   margin: 0; min-height: 360px; max-height: 62vh; overflow: auto;
