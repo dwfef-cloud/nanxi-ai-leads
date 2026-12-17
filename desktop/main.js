@@ -433,7 +433,7 @@ function resolveAutoView(key) {
 function createAutoView(viewKey, accountId) {
   const surface = require('./douyin_agent').getWorkerSurface(accountId);
   const view = surface.view;
-  const entry = { view, surface, attached: false, bounds: null, accountId: String(accountId || "") };
+  const entry = { view, surface, attached: false, bounds: null, accountId: String(accountId || ""), manualAccountView: false };
   autoViews.set(viewKey, entry);
   return entry;
 }
@@ -1068,6 +1068,7 @@ function handleViewChannel(channel, argsJson) {
       diagLive("init 新建视图", viewKey, "account=", accountId || "default",
         "url=", payload.url || "https://www.douyin.com");
     }
+    entry.manualAccountView = payload.manualAccountView === true;
     return initializeAutoView(entry, payload.url, payload.forceReload === true).then(result => ({
       success: result.success,
       mode: "browser-view",
@@ -1078,24 +1079,26 @@ function handleViewChannel(channel, argsJson) {
   }
   if (channel === "update-automation-bounds") {
     const payload = parseArgs(argsJson);
-    if (!dashboardPageActive) {
+    const viewKey = String(payload.viewKey || "");
+    const entry = resolveAutoView(viewKey).entry;
+    if (!dashboardPageActive && !entry?.manualAccountView) {
       return {
         success: true,
         mode: "browser-view",
-        viewKey: String(payload.viewKey || ""),
+        viewKey,
         hidden: true,
         note: "dashboard inactive",
       };
     }
-    const viewKey = String(payload.viewKey || "");
     // 大屏发的是任务级 key（entity_/monitor_/publish_），视图是账号级的 → 归一后再找。
     // 未登记时取该账号现有执行页面，禁止为大屏另开平台页。
     const resolved = resolveAutoView(viewKey);
-    const entry = resolved.entry || ensureAutoViewFor(viewKey);
-    if (!entry) return { success: true, mode: "browser-view", viewKey, note: "view not inited" };
+    const target = entry || ensureAutoViewFor(viewKey);
+    if (!target) return { success: true, mode: "browser-view", viewKey, note: "view not inited" };
     const b = payload.bounds || {};
     if (!b.width || !b.height || b.width <= 2 || b.height <= 2) {
-      detachAuto(entry); // 弹窗关闭时页面会推 1×1
+      if (entry) entry.manualAccountView = false;
+      detachAuto(target); // 弹窗关闭时页面会推 1×1
       return { success: true, mode: "browser-view", viewKey, hidden: true };
     }
     // Keep the original CSS rectangle so zoom changes never compound rounding.
@@ -1103,16 +1106,16 @@ function handleViewChannel(channel, argsJson) {
       return { success: false, message: "无效的视频窗口坐标" };
     }
     const attach = () => {
-      setAutomationLayout(entry, payload);
-      attachAuto(entry);
-      if (!entry.__logged) { // 每个视图只记一次，避免 400ms 频率刷日志
-        entry.__logged = true;
-        diagLive("视图已挂载", viewKey, "→", resolved.key, JSON.stringify(entry.bounds),
-          "url=", entry.view.webContents.getURL().slice(0, 80), "partition=", resolvePartition(entry.accountId) || "默认");
+      setAutomationLayout(target, payload);
+      attachAuto(target);
+      if (!target.__logged) { // 每个视图只记一次，避免 400ms 频率刷日志
+        target.__logged = true;
+        diagLive("视图已挂载", viewKey, "→", resolved.key, JSON.stringify(target.bounds),
+          "url=", target.view.webContents.getURL().slice(0, 80), "partition=", resolvePartition(target.accountId) || "默认");
       }
       return { success: true, mode: "browser-view", viewKey, key: resolved.key, attached: true };
     };
-    return entry.__initPending ? entry.__initPending.then(attach) : attach();
+    return target.__initPending ? target.__initPending.then(attach) : attach();
   }
   if (channel === "focus-automation-view") {
     // 大屏把某个窗口提到最前：BrowserView 是原生图层，页面里的层级由壳决定。
