@@ -18,6 +18,16 @@ contextBridge.exposeInMainWorld("__desktopShell", {
   leadgenPlanVersion: 4,
   viewInvoke: (channel, argsJson) =>
     ipcRenderer.invoke("desktop:view-invoke", channel, argsJson),
+  /* 主进程通知：某个熊猫AI 内嵌帧的深海军蓝主题已就绪（video 创作/探店/数字人），宿主据此再显示 iframe，
+     避免先闪出熊猫AI 原始页面。payload: { url, path } */
+  onGgaiThemed: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_event, payload) => {
+      try { cb(payload); } catch (e) { /* 页面回调异常不进主进程 */ }
+    };
+    ipcRenderer.on("ggai-themed", handler);
+    return () => ipcRenderer.removeListener("ggai-themed", handler);
+  },
   onStatus: (cb) => {
     if (typeof cb !== "function") return () => {};
     const handler = (_event, payload) => {

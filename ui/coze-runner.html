@@ -35,8 +35,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
   font-weight:600;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s}
 .enter:hover{background:var(--primary);border-color:var(--primary);color:#fff;box-shadow:0 4px 16px rgba(46,125,255,.34)}
 .enter:disabled{opacity:.55;cursor:default}
-.frame-wrap{flex:1 1 auto;position:relative;background:#04101f;min-height:0}
-.frame-wrap iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#04101f}
+/* 熊猫AI 的三个内嵌页在主题注入完成前先不显示（.pending 透明），否则会先闪一下它的原始页面
+   （炭黑配色 + 左侧图标栏 + 顶部返回条 + 小猫图标那版）再变成深海军蓝。等待期间露出与主系统同款的深海军蓝渐变。 */
+.frame-wrap{flex:1 1 auto;position:relative;min-height:0;
+  background:linear-gradient(180deg,#0d2f56 0%,#0a2542 42%,#04101f 100%)}
+.frame-wrap iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#04101f;
+  opacity:1;transition:opacity .18s ease}
+.frame-wrap iframe.pending{opacity:0}
 .frame-wrap iframe[hidden]{display:none}
 </style>
 </head>
@@ -94,6 +99,34 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
   var frames = {};
   var current = null;
 
+  /* 远程页（熊猫AI）主题就绪后才显示：先加 .pending 透明，主进程注入完主题会推 ggai-themed。
+     浏览器里直接打开本页（没有桌面壳桥）时，兜底 6 秒后照常显示，不至于一直空白。 */
+  function revealFrame(key){
+    var f = frames[key];
+    if (f) f.classList.remove('pending');
+  }
+  function revealByPath(path){
+    var mapped = null;
+    ORDER.forEach(function(k){
+      if (!TABS[k].remote) return;
+      var want = '';
+      try { want = new URL(TABS[k].src, location.href).pathname; } catch(e){}
+      if (path && want && (path === want || path.indexOf(want) === 0)) mapped = k;
+    });
+    if (mapped) { revealFrame(mapped); return; }
+    /* 被重定向到熊猫AI 其它页面（如未登录跳首页 / login）时，至少把当前标签的帧露出来 */
+    if (current && frames[current] && TABS[current] && TABS[current].remote) revealFrame(current);
+  }
+  try {
+    if (window.__desktopShell && typeof window.__desktopShell.onGgaiThemed === 'function') {
+      window.__desktopShell.onGgaiThemed(function(payload){
+        var path = (payload && payload.path) || '';
+        try { path = decodeURIComponent(path); } catch(e){}
+        revealByPath(path);
+      });
+    }
+  } catch(e){}
+
   function frameFor(key){
     if (frames[key]) return frames[key];
     var cfg = TABS[key];
@@ -103,6 +136,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
     f.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
     f.src = cfg.src;
     f.hidden = true;
+    if (cfg.remote) {
+      f.classList.add('pending');
+      setTimeout(function(){ revealFrame(key); }, 6000);
+    }
     wrap.appendChild(f);
     frames[key] = f;
     return f;
@@ -136,6 +173,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
     if (!cfg || !cfg.remote) return;
     var f = frameFor(current);
     reenter.disabled = true;
+    /* 重新加载同样先藏起来，等新文档的主题就绪再露出 */
+    f.classList.add('pending');
+    setTimeout(function(){ revealFrame(current); }, 6000);
     try { f.src = cfg.src + (cfg.src.indexOf('?') > -1 ? '&' : '?') + '_r=' + Date.now(); } catch(e){}
     setTimeout(function(){ reenter.disabled = false; }, 1200);
   });
