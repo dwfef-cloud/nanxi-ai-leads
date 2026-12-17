@@ -176,7 +176,9 @@
       anchor.parentElement.parentElement.classList.contains("nav-menu"))
       ? anchor.parentElement : anchor;
     var order = parseFloat(host.style.order);
-    if (!isNaN(order)) item.style.order = String(order - 0.5);
+    /* CSS order 只认整数：取「评论获客」(-6) 前方第二个槽位 -8，给「内容获客」分组留出 -7
+       （宿主给直连项按 3 留间隔） */
+    if (!isNaN(order)) item.style.order = String(Math.floor(order) - 2);
     // 插到锚点前面（同一父容器、同一 flex 层，order 才能正确参与排序）
     if (item.nextSibling !== anchor) {
       anchor.parentNode.insertBefore(item, anchor);

@@ -6,7 +6,8 @@
   var groups = [
     { label: "线索管理", iconFrom: "线索库", items: ["线索采集", "线索库"] },
     { label: "账号运营", iconFrom: "账号池", items: ["账号池", "账号数据"] },
-    { label: "内容运营", iconFrom: "创作聚合", items: ["视频创作", "作品发布", "创作聚合"] },
+    /* order -7：整数槽位（CSS order 只认整数）。落在「养号」(-9)、「行业获客方案库」(-8) 、「评论获客」(-6) 之间 */
+    { label: "内容获客", iconFrom: "创作聚合", items: ["视频创作", "作品发布", "创作聚合"], order: -7 },
     { label: "互动与口碑", iconFrom: "消息聚合", items: ["消息聚合", "自动回复", "评论点赞", "舆评检测"] },
     { label: "任务监控", iconFrom: "监控任务", items: ["监控任务"] },
   ];
@@ -233,7 +234,8 @@
     directItems.forEach(function (label, index) {
       var item = items.get(label);
       if (!item) return;
-      menuEntry(item, menu).style.order = String(index - directItems.length);
+      /* 步长 3：给「行业获客方案库」(-8)与「内容获客」分组(-7)两个插入项留整数槽位 */
+      menuEntry(item, menu).style.order = String((index - directItems.length) * 3);
       setCurrent(item, item === active, "page");
     });
 
@@ -250,7 +252,8 @@
       });
 
       var selected = entries.includes(active);
-      groupButton(menu, group, entries, selected).style.order = String(index + 1);
+      var order = typeof group.order === "number" ? group.order : index + 1;
+      groupButton(menu, group, entries, selected).style.order = String(order);
       if (selected) {
         activeGroup = group;
         activeEntries = entries;
