@@ -1536,6 +1536,21 @@ async function createWindow(pane) {
   win.webContents.on("render-process-gone", (_e, details) => {
     trace("主窗渲染进程退出:", details.reason, details.exitCode);
   });
+  /* 主窗整页重载（刷新 / 崩溃恢复 / 白屏重载）后前端路由归零：之前挂在窗口上的
+     自动视图（实况大屏 / 账号登录弹窗）没人负责摘，会一直漂在所有页面上面盖住
+     内容（2026-12-19 真机：预加载脚本没成功加载时，离开大屏的 detach 调用根本
+     到不了壳，4 个实况小窗就一直浮在 IP 定位 / 方案库上）。重载一开始就统一摘回
+     parking，由新页面按需重新挂载；同时把大屏激活态归零。 */
+  win.webContents.on("did-start-navigation", (_e, _url, isInPlace, isMainFrame) => {
+    if (isInPlace === true || isMainFrame === false) return;
+    dashboardPageActive = false;
+    let detached = 0;
+    for (const entry of autoViews.values()) {
+      if (!entry.attached) continue;
+      try { detachAuto(entry); entry.__autoClosed = false; detached += 1; } catch (err) { /* ignore */ }
+    }
+    if (detached) diagLive("主窗重载，收起自动视图", detached);
+  });
 
   await win.loadURL(pane ? UI_URL + "?pane=" + encodeURIComponent(pane) : UI_URL);
   win.show();
