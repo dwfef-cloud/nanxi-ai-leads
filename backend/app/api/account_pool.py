@@ -247,22 +247,28 @@ def sync_pool(db_path: Path | str, items: Any) -> dict:
 
     删除只发生在**报文里出现过的平台**内，且必须显式 missing：
     这样即使某个平台页面没加载全，也不会把其它平台的账号一起清掉。
+
+    例外：壳里把账号全部删光时，发来的是空数组（或全是无效项）——
+    此时报文里没有任何平台，按平台圈定的删除范围恒为空，最后一个账号
+    永远删不掉，刷新后 get-account-pool 又把它读回来（删了又「复活」）。
+    壳的账号池是全平台整表（store.accounts 来自 get-account-pool 全量），
+    所以空报文按「清空整表」处理。
     """
     if not isinstance(items, list):
         return {"success": False, "reason": "账号池数据格式不正确"}
 
+    valid = [it for it in items
+             if isinstance(it, dict) and str(it.get("id") or "").strip()]
+    clear_all = len(valid) == 0
+
     con = _connect(db_path)
     try:
         existing = {str(r["id"]): dict(r) for r in con.execute(
-            "SELECT id, platform, nickname FROM accounts").fetchall()}
+            "SELECT id, platform, nickname, profile_dir FROM accounts").fetchall()}
         platforms = set()
         added = updated = 0
-        for it in items:
-            if not isinstance(it, dict):
-                continue
+        for it in valid:
             pid = str(it.get("id") or "").strip()
-            if not pid:
-                continue
             platform = str(it.get("platform") or "douyin")
             platforms.add(platform)
             status = _STATUS_TO_DB.get(str(it.get("status") or ""), "idle")
@@ -286,9 +292,12 @@ def sync_pool(db_path: Path | str, items: Any) -> dict:
                     (pid, name, nickname, platform, status, notes))
                 added += 1
 
-        keep = {str(it.get("id")) for it in items if isinstance(it, dict) and it.get("id")}
-        doomed = [pid for pid in existing
-                  if pid not in keep and existing[pid].get("platform") in platforms]
+        if clear_all:
+            doomed = list(existing.keys())
+        else:
+            keep = {str(it.get("id")).strip() for it in valid}
+            doomed = [pid for pid in existing
+                      if pid not in keep and existing[pid].get("platform") in platforms]
         if doomed:
             marks = ",".join("?" * len(doomed))
             for table in ("account_events", "account_stats_daily", "dm_send_results"):
@@ -301,5 +310,10 @@ def sync_pool(db_path: Path | str, items: Any) -> dict:
         return {"success": False, "reason": f"账号池写入失败：{exc}"}
     finally:
         con.close()
+    # 删掉的账号若在 data/ 下有本地登录态目录，一并清掉（与 delete_accounts 同口径）
+    for pid in doomed:
+        _remove_profile_dir(Path(db_path).parent,
+                            str(existing.get(pid, {}).get("profile_dir") or ""))
     return {"success": True, "added": added, "updated": updated,
-            "removed": len(doomed), "platforms": sorted(platforms)}
+            "removed": len(doomed), "platforms": sorted(platforms),
+            "clearedAll": clear_all}

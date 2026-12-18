@@ -121,6 +121,27 @@ def test_sync_pool_preserves_existing_nickname_when_source_is_empty(db):
     assert nickname == "南溪"
 
 
+def test_sync_pool_empty_payload_clears_all_accounts(db):
+    """壳里删掉最后一个账号时 save-account-pool 发来 []，必须真删，刷新不能复活。"""
+    res = account_pool.sync_pool(db, [])
+    assert res["success"] is True and res["removed"] == 4 and res["clearedAll"] is True
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
+    assert con.execute("SELECT COUNT(*) FROM account_events").fetchone()[0] == 0
+    assert con.execute("SELECT COUNT(*) FROM leads").fetchone()[0] == 2  # 线索不随删号丢
+    con.close()
+
+
+def test_sync_pool_empty_then_readd_works(db):
+    account_pool.sync_pool(db, [])
+    res = account_pool.sync_pool(db, [{"id": "n1", "name": "新号", "nickname": "新号",
+                                       "platform": "douyin", "status": "online"}])
+    assert res["success"] is True and res["added"] == 1 and res["removed"] == 0
+    con = sqlite3.connect(db)
+    assert [r[0] for r in con.execute("SELECT id FROM accounts")] == ["n1"]
+    con.close()
+
+
 def test_sync_pool_refuses_bad_payload(db):
     assert account_pool.sync_pool(db, {"accounts": []})["success"] is False
 
