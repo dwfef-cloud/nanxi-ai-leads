@@ -1,0 +1,1014 @@
+/**
+ * account-nurture-entry.js —— 「养号」改版工作台（运行面板 / 账号与方向 / 养号节奏 / 记录）
+ *
+ * 注入式覆盖层：原生 .account-nurture 出现时铺在主内容区，原生视图仅隐藏不销毁。
+ * 数据与动作全部走真实 store / 通道：
+ *   Pinia task store（nurtureConfig / accounts / nurtureRunningTasks / accountStats / nurtureHistory）
+ *   get-nurture-config / save-nurture-config / get-playbook-library / get-task-config /
+ *   get-account-pool / get-self-warmup-tasks / delete-self-warmup-tasks /
+ *   start-task / stop-task / resume-nurture-safety
+ * 标题关键词仍写回 nurtureConfig.accountKeywords，启动任务结构与原生完全一致。
+ */
+(function () {
+  "use strict";
+  if (window.__ACCOUNT_NURTURE_ENTRY__) return;
+  var params = new URLSearchParams(window.location.search);
+  if (params.get("demo") === "1") return;
+
+  var CSS = "#ipnu-nu .main{flex:1;min-width:0;display:flex;flex-direction:column;position:relative}\n#ipnu-nu .content{flex:1;min-height:0;display:flex;flex-direction:column;padding:6px 20px 18px;overflow:hidden;position:relative}\n#ipnu-nu .content::before{content:\"\";position:absolute;right:-80px;top:-140px;width:520px;height:360px;background:radial-gradient(closest-side,rgba(46,125,255,.16),transparent);pointer-events:none}\n#ipnu-nu .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:34px;padding:0 14px;border-radius:9px;font-size:12.5px;color:var(--text-sec);background:rgba(120,180,255,.07);border:1px solid var(--line-2);white-space:nowrap;transition:.15s}\n#ipnu-nu .btn:hover{background:rgba(120,180,255,.13);color:#fff}\n#ipnu-nu .btn.primary{color:#fff;font-weight:600;border-color:transparent;background:linear-gradient(135deg,#3f8dff,#2e7dff);box-shadow:0 6px 18px rgba(46,125,255,.35)}\n#ipnu-nu .btn.primary:hover{background:linear-gradient(135deg,#59a1ff,#3a86ff)}\n#ipnu-nu .btn.sm{height:28px;padding:0 10px;font-size:11.5px;border-radius:7px}\n#ipnu-nu .btn.text{background:none;border-color:transparent;color:var(--text-muted)}\n#ipnu-nu .btn.text:hover{background:var(--ov-07);color:#fff}\n#ipnu-nu .card{background:linear-gradient(180deg,rgba(17,50,88,.66),rgba(8,28,52,.74));border:1px solid var(--line-2);border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.22),inset 0 1px 0 rgba(160,210,255,.06);display:flex;flex-direction:column;min-height:0;position:relative}\n#ipnu-nu .chip{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:999px;font-size:11px;background:var(--ov-07);border:1px solid var(--line-2);color:var(--text-dim);white-space:nowrap}\n#ipnu-nu .chip.cyan{color:#8fe6ff;border-color:rgba(63,216,255,.32);background:rgba(63,216,255,.08)}\n#ipnu-nu .chip.green{color:#7be8b6;border-color:rgba(73,224,160,.32);background:rgba(73,224,160,.08)}\n#ipnu-nu .chip.amber{color:#ffd28a;border-color:rgba(255,181,71,.32);background:rgba(255,181,71,.08)}\n#ipnu-nu .chip.violet{color:#cbb8ff;border-color:rgba(167,139,250,.36);background:rgba(167,139,250,.10)}\n#ipnu-nu .chip.red{color:#ffb3b3;border-color:rgba(255,107,107,.34);background:rgba(255,107,107,.08)}\n#ipnu-nu .chip i{width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block}\n#ipnu-nu .av{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;font-weight:800;color:#04101f;flex:none;font-size:11px;width:22px;height:22px}\n#ipnu-nu .page-head{display:flex;align-items:flex-end;gap:18px;flex:none;margin-bottom:14px}\n#ipnu-nu .page-head h2{margin:0;font-size:21px;font-weight:700;color:#fff;letter-spacing:.01em;line-height:1.25}\n#ipnu-nu .page-head p{margin:6px 0 0;font-size:12.5px;color:var(--text-muted);line-height:1.55}\n#ipnu-nu .ph-stats{display:flex;align-items:center;gap:16px;margin-left:auto;padding:6px 16px;border-radius:12px;background:var(--ov-04);border:1px solid var(--line-1)}\n#ipnu-nu .ph-stats .stat{display:flex;align-items:baseline;gap:5px;white-space:nowrap}\n#ipnu-nu .ph-stats .stat b{font-size:19px;font-weight:700;color:#fff;font-variant-numeric:tabular-nums}\n#ipnu-nu .ph-stats .stat span{font-size:11.5px;color:var(--text-muted)}\n#ipnu-nu .ph-stats .stat.warn b{color:var(--accent-amber)}\n#ipnu-nu .ph-stats .sep{width:1px;height:22px;background:var(--line-2)}\n#ipnu-nu .ip-grid{flex:1;min-height:0;display:grid;grid-template-columns:232px minmax(0,1fr) 340px;gap:14px}\n#ipnu-nu .lib{padding:12px 10px 10px}\n#ipnu-nu .lib-head{display:flex;align-items:center;gap:8px;padding:2px 6px 10px}\n#ipnu-nu .lib-head .t{font-size:13.5px;font-weight:700;color:#fff}\n#ipnu-nu .lib-head .cnt{font-size:11px;color:var(--text-muted);background:var(--ov-07);border-radius:999px;padding:1px 7px}\n#ipnu-nu .lib-search{display:flex;align-items:center;gap:7px;height:32px;border-radius:9px;background:rgba(4,16,31,.42);border:1px solid var(--line-2);padding:0 10px;color:var(--text-muted);font-size:12px;margin:0 4px 8px}\n#ipnu-nu .lib-search svg{width:14px;height:14px;opacity:.7;flex:none}\n#ipnu-nu .plist{flex:1;min-height:0;display:flex;flex-direction:column;gap:3px;overflow:hidden}\n#ipnu-nu .pitem{position:relative;display:flex;align-items:center;gap:10px;padding:8px 9px;border-radius:11px;border:1px solid transparent;cursor:pointer;transition:.15s}\n#ipnu-nu .pitem:hover{background:var(--ov-07)}\n#ipnu-nu .pitem.on{background:linear-gradient(90deg,rgba(46,125,255,.24),rgba(46,125,255,.05));border-color:var(--primary-border);box-shadow:inset 3px 0 0 var(--primary)}\n#ipnu-nu .pitem .pav{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:14px;color:#04101f;flex:none}\n#ipnu-nu .pitem .pinfo{flex:1;min-width:0}\n#ipnu-nu .pitem .pn{font-size:12.5px;font-weight:600;color:#eaf3ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n#ipnu-nu .pitem.on .pn{color:#fff}\n#ipnu-nu .pitem .pr{font-size:11px;color:var(--text-muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:54px}\n#ipnu-nu .pitem .pm{position:absolute;right:9px;bottom:10px;font-size:10.5px;color:var(--text-muted);display:inline-flex;align-items:center;gap:4px}\n#ipnu-nu .pitem .pm i{width:6px;height:6px;border-radius:50%;background:var(--accent-green)}\n#ipnu-nu .pitem .pm.off{color:#5f7ea6}\n#ipnu-nu .pitem .pm.off i{background:#47617f}\n#ipnu-nu .add-dash{margin:8px 4px 2px;height:34px;border-radius:10px;border:1px dashed var(--line-3);color:var(--text-dim);font-size:12px;display:flex;align-items:center;justify-content:center;gap:6px;flex:none}\n#ipnu-nu .add-dash:hover{border-color:var(--primary-border);color:#fff;background:rgba(46,125,255,.08)}\n#ipnu-nu .edit{overflow:hidden}\n#ipnu-nu .ed-head{display:flex;align-items:center;gap:12px;padding:14px 16px 12px;border-bottom:1px solid var(--line-1);flex:none}\n#ipnu-nu .ed-av{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:800;color:#04101f;flex:none;box-shadow:0 6px 16px rgba(0,0,0,.25)}\n#ipnu-nu .ed-title{flex:1;min-width:0}\n#ipnu-nu .ed-name-row{display:flex;align-items:center;gap:6px}\n#ipnu-nu .ed-name{font-size:16px;font-weight:700;color:#fff;background:transparent;border:1px solid transparent;border-radius:7px;padding:1px 6px;margin-left:-6px;width:min(360px,100%);outline:none;transition:.15s}\n#ipnu-nu .ed-name:hover{border-color:var(--line-2)}\n#ipnu-nu .ed-name:focus{border-color:var(--primary-border);background:rgba(4,16,31,.42)}\n#ipnu-nu .ed-sub{font-size:11.5px;color:var(--text-muted);margin-top:4px;display:flex;align-items:center;gap:6px}\n#ipnu-nu .ed-sub .sep{opacity:.5}\n#ipnu-nu .ed-state{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:#7be8b6;padding:4px 10px;border-radius:999px;background:rgba(73,224,160,.08);border:1px solid rgba(73,224,160,.26)}\n#ipnu-nu .ed-state i{width:6px;height:6px;border-radius:50%;background:currentColor}\n#ipnu-nu .ed-state.dirty{color:#ffd28a;background:rgba(255,181,71,.09);border-color:rgba(255,181,71,.32)}\n#ipnu-nu .ed-body{flex:1;min-height:0;padding:6px 16px 0;display:flex;flex-direction:column}\n#ipnu-nu .fblock{padding:13px 0 14px;border-bottom:1px dashed var(--line-1)}\n#ipnu-nu .fblock:last-child{border-bottom:0}\n#ipnu-nu .flabel{display:flex;align-items:center;gap:8px;margin-bottom:9px}\n#ipnu-nu .flabel .step{width:20px;height:20px;border-radius:50%;background:var(--primary-soft);border:1px solid var(--primary-border);color:#8ec0ff;font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;flex:none}\n#ipnu-nu .flabel .q{font-size:13px;font-weight:600;color:#eaf3ff}\n#ipnu-nu .flabel .ai-tag{margin-left:auto;font-size:11px;color:#a78bfa;background:rgba(167,139,250,.10);border:1px solid rgba(167,139,250,.28);border-radius:999px;padding:2px 9px}\n#ipnu-nu .flabel .counter{margin-left:auto;font-size:11px;color:var(--text-muted);font-variant-numeric:tabular-nums}\n#ipnu-nu .flabel .counter b{color:var(--text-dim);font-weight:600}\n#ipnu-nu .inp{width:100%;height:36px;border-radius:9px;background:rgba(4,16,31,.42);border:1px solid var(--line-2);color:#eaf3ff;font-size:13px;padding:0 12px;outline:none;transition:.15s}\n#ipnu-nu .inp:hover{border-color:var(--line-3)}\n#ipnu-nu .inp:focus{border-color:var(--primary-border);box-shadow:0 0 0 3px rgba(46,125,255,.14)}\n#ipnu-nu textarea.inp{height:auto;padding:10px 12px;line-height:1.7;resize:none;display:block}\n#ipnu-nu .fhint{font-size:11.5px;color:var(--text-muted);line-height:1.55;margin-top:7px}\n#ipnu-nu .try-chips{display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:wrap}\n#ipnu-nu .try-chips span{font-size:11px;color:var(--text-muted)}\n#ipnu-nu .try-chips button{height:22px;padding:0 9px;border-radius:999px;border:1px dashed var(--line-3);font-size:11px;color:var(--text-dim)}\n#ipnu-nu .try-chips button:hover{border-color:var(--primary-border);color:#bfe0ff;background:rgba(46,125,255,.08)}\n#ipnu-nu .bound{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:30px}\n#ipnu-nu .bound .bacc{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px 0 5px;border-radius:999px;background:var(--ov-07);border:1px solid var(--line-2);font-size:12px;color:#eaf3ff}\n#ipnu-nu .bound .bacc .av{width:20px;height:20px;font-size:10px}\n#ipnu-nu .bound .blink{margin-left:auto;font-size:11.5px;color:#7db3ff;white-space:nowrap}\n#ipnu-nu .bound .blink:hover{color:#fff}\n#ipnu-nu .bound .bnone{font-size:12px;color:var(--text-muted);padding:6px 10px;border-radius:9px;border:1px dashed var(--line-2);width:100%;display:flex;justify-content:space-between;align-items:center}\n#ipnu-nu .ed-foot{flex:none;display:flex;align-items:center;gap:8px;padding:11px 16px;border-top:1px solid var(--line-1);background:rgba(4,16,31,.22);border-radius:0 0 14px 14px}\n#ipnu-nu .ed-foot .spacer{flex:1}\n#ipnu-nu .ed-foot .tip{font-size:11.5px;color:var(--text-muted)}\n#ipnu-nu #btnSaveIp.dim{opacity:.45;box-shadow:none}\n#ipnu-nu .test{padding:12px 12px 12px}\n#ipnu-nu .test-head{display:flex;align-items:center;gap:8px;padding:1px 2px 0}\n#ipnu-nu .test-head .ti{width:26px;height:26px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:linear-gradient(135deg,rgba(167,139,250,.34),rgba(63,216,255,.2));border:1px solid rgba(167,139,250,.36);color:#e6dcff;font-size:12px;flex:none}\n#ipnu-nu .test-head .tt{font-size:13.5px;font-weight:700;color:#fff}\n#ipnu-nu .test-head .quota{margin-left:auto;font-size:11px;color:#8fe6ff;background:rgba(63,216,255,.08);border:1px solid rgba(63,216,255,.26);border-radius:999px;padding:3px 9px;white-space:nowrap}\n#ipnu-nu .test-head .quota b{font-weight:700}\n#ipnu-nu .test-sub{font-size:11px;color:var(--text-muted);line-height:1.55;padding:6px 2px 8px}\n#ipnu-nu .test-sub code{color:#9fc0e8;background:rgba(120,180,255,.10);border-radius:4px;padding:0 4px;font-family:Consolas,Menlo,monospace;font-size:10.5px}\n#ipnu-nu .tf{margin-bottom:8px;padding:0 2px}\n#ipnu-nu .tf label{display:block;font-size:11px;color:var(--text-muted);margin-bottom:4px}\n#ipnu-nu .tf .inp{height:32px;font-size:12px;border-radius:8px;padding:0 10px}\n#ipnu-nu .tf textarea.inp{height:62px;padding:7px 10px;line-height:1.55}\n#ipnu-nu .tf .sel{display:flex;align-items:center;justify-content:space-between;height:32px;border-radius:8px;background:rgba(4,16,31,.42);border:1px solid var(--line-2);padding:0 10px;font-size:12px;color:#eaf3ff;cursor:pointer}\n#ipnu-nu .tf .sel span.caret{color:var(--text-muted);font-size:10px}\n#ipnu-nu .t-actions{display:flex;align-items:center;gap:6px;padding:2px 2px 10px}\n#ipnu-nu .t-actions .grow{flex:1}\n#ipnu-nu .t-actions .btn.gen{background:rgba(46,125,255,.14);border-color:var(--primary-border);color:#a9ccff;font-weight:600}\n#ipnu-nu .t-actions .btn.gen:hover{background:rgba(46,125,255,.24);color:#fff}\n#ipnu-nu .t-res{margin:0 2px;border-radius:11px;border:1px solid var(--line-2);background:rgba(4,16,31,.38);padding:10px 11px;flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;gap:9px}\n#ipnu-nu .t-res .rhead{display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--text-muted);font-family:Consolas,Menlo,monospace}\n#ipnu-nu .t-res .rhead .m{color:#8fe6ff}\n#ipnu-nu .t-res .rhead .ms{margin-left:auto}\n#ipnu-nu .verdicts{display:grid;grid-template-columns:1fr 1fr;gap:8px}\n#ipnu-nu .vd{display:flex;align-items:center;gap:7px;border-radius:9px;padding:7px 9px;background:rgba(73,224,160,.07);border:1px solid rgba(73,224,160,.24)}\n#ipnu-nu .vd .k{font-size:10.5px;color:var(--text-muted);font-family:Consolas,Menlo,monospace}\n#ipnu-nu .vd .v{margin-left:auto;font-size:12px;font-weight:700;color:#7be8b6}\n#ipnu-nu .vd.no{background:rgba(255,107,107,.06);border-color:rgba(255,107,107,.24)}\n#ipnu-nu .vd.no .v{color:#ffb3b3}\n#ipnu-nu .rlabel{font-size:10.5px;color:var(--text-muted);font-family:Consolas,Menlo,monospace}\n#ipnu-nu .reply{position:relative;margin-top:5px;border-radius:11px 11px 11px 3px;background:linear-gradient(135deg,rgba(46,125,255,.26),rgba(63,216,255,.10));border:1px solid rgba(120,180,255,.30);padding:9px 11px;font-size:12.5px;line-height:1.65;color:#f2f8ff}\n#ipnu-nu .thought{font-size:11.5px;line-height:1.6;color:var(--text-dim);border-left:2px solid rgba(167,139,250,.5);padding:1px 0 1px 8px}\n#ipnu-nu .thought b{color:#cbb8ff;font-weight:600;font-size:10.5px;font-family:Consolas,Menlo,monospace;display:block;margin-bottom:2px}\n#ipnu-nu .pbtag{flex:none;font-size:9.5px;font-weight:600;color:#8ec0ff;background:rgba(46,125,255,.14);border:1px solid rgba(46,125,255,.34);border-radius:4px;padding:0 4px;line-height:15px}\n#ipnu-nu .pitem .pn{display:flex;align-items:center;gap:5px}\n#ipnu-nu .pitem .pn .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}\n#ipnu-nu .ed-body{overflow-y:auto}\n#ipnu-nu .ed-body::-webkit-scrollbar{width:6px}\n#ipnu-nu .ed-body::-webkit-scrollbar-thumb{background:rgba(120,180,255,.2);border-radius:999px}\n#ipnu-nu .pb-strip{margin:10px 16px 0;display:flex;align-items:center;gap:10px;padding:8px 10px 8px 11px;border-radius:11px;background:linear-gradient(90deg,rgba(46,125,255,.18),rgba(63,216,255,.05));border:1px solid rgba(120,180,255,.28);flex:none}\n#ipnu-nu .pb-strip.off{background:rgba(4,16,31,.34);border-style:dashed;border-color:var(--line-3)}\n#ipnu-nu .pb-strip .pb-ic{width:28px;height:28px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:rgba(46,125,255,.22);border:1px solid var(--primary-border);color:#a9ccff;font-size:13px;flex:none}\n#ipnu-nu .pb-strip.off .pb-ic{background:var(--ov-07);border-color:var(--line-2);color:var(--text-muted)}\n#ipnu-nu .pb-strip .pb-txt{flex:1;min-width:0}\n#ipnu-nu .pb-strip .pb-t{display:flex;align-items:center;gap:6px;font-size:12.5px;color:#eaf3ff;white-space:nowrap;overflow:hidden}\n#ipnu-nu .pb-strip .pb-t b{color:#fff;font-weight:700}\n#ipnu-nu .pb-strip .pb-t b.pb-n{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n#ipnu-nu .pb-strip .pb-t .chip{flex:none}\n#ipnu-nu .pb-strip .pb-k{font-size:10px;color:#8ec0ff;background:rgba(46,125,255,.16);border:1px solid var(--primary-border);border-radius:5px;padding:1px 5px;flex:none;font-weight:600;letter-spacing:.02em}\n#ipnu-nu .pb-strip .pb-s{font-size:11px;color:var(--text-muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n#ipnu-nu .pb-strip .pb-acts{display:flex;align-items:center;gap:3px;flex:none}\n#ipnu-nu .pb-strip .btn.sm{height:26px;font-size:11px;padding:0 8px;border-radius:7px}\n#ipnu-nu .pb-strip .btn.sm.pri{color:#fff;font-weight:600;border-color:transparent;background:linear-gradient(135deg,#3f8dff,#2e7dff);box-shadow:0 4px 12px rgba(46,125,255,.3)}\n#ipnu-nu .from-pb{font-size:10px;color:#8ec0ff;background:rgba(46,125,255,.14);border:1px solid rgba(46,125,255,.34);border-radius:999px;padding:1px 7px;white-space:nowrap;margin-left:2px}\n#ipnu-nu .flabel .ai-tag.pb{color:#8fe6ff;background:rgba(63,216,255,.08);border-color:rgba(63,216,255,.28)}\n#ipnu-nu .kb-chips{display:flex;align-items:center;gap:6px;margin-top:9px;flex-wrap:wrap}\n#ipnu-nu .kb-chips .kb-lab{width:100%;display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-muted);margin-bottom:1px}\n#ipnu-nu .kb-chips .kb-lab em{font-style:normal;color:#8ec0ff}\n#ipnu-nu .kb-chips .kb-lab .ln{height:1px;flex:1;background:var(--line-1)}\n#ipnu-nu .kb-chip{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px;border-radius:999px;border:1px solid var(--line-2);background:rgba(4,16,31,.36);font-size:11px;color:var(--text-dim);transition:.15s}\n#ipnu-nu .kb-chip:hover{border-color:var(--primary-border);color:#fff;background:rgba(46,125,255,.14)}\n#ipnu-nu .kb-chip i{width:5px;height:5px;border-radius:50%;background:#ffb547;flex:none}\n#ipnu-nu .kb-chip.l3 i{background:#7798bf}\n#ipnu-nu .kb-chip.used{border-color:rgba(46,125,255,.42);color:#bfe0ff;background:rgba(46,125,255,.12)}\n#ipnu-nu .test{padding:0;overflow:hidden}\n#ipnu-nu .rt-head{display:flex;align-items:center;gap:8px;padding:10px 12px 0;flex:none}\n#ipnu-nu .rt-tabs{display:flex;gap:3px;background:rgba(4,16,31,.42);border:1px solid var(--line-2);border-radius:10px;padding:3px}\n#ipnu-nu .rt-tab{height:28px;padding:0 10px;border-radius:8px;font-size:12px;color:var(--text-muted);display:inline-flex;align-items:center;gap:5px;white-space:nowrap;transition:.15s}\n#ipnu-nu .rt-tab .ic{font-size:11px;opacity:.85}\n#ipnu-nu .rt-tab:hover{color:#dbeaff}\n#ipnu-nu .rt-tab.on{background:linear-gradient(135deg,rgba(46,125,255,.36),rgba(46,125,255,.16));color:#fff;font-weight:600;box-shadow:inset 0 0 0 1px var(--primary-border)}\n#ipnu-nu .rt-tab .tdot{width:5px;height:5px;border-radius:50%;background:#3fd8ff;flex:none}\n#ipnu-nu .test-head .quota{margin-left:auto}\n#ipnu-nu .rt-head .quota{margin-left:auto;font-size:11px;color:#8fe6ff;background:rgba(63,216,255,.08);border:1px solid rgba(63,216,255,.26);border-radius:999px;padding:3px 9px;white-space:nowrap}\n#ipnu-nu .rt-head .quota b{font-weight:700}\n#ipnu-nu .rt-pane{flex:1;min-height:0;display:flex;flex-direction:column;padding:10px 12px 12px;overflow:hidden}\n#ipnu-nu #rtTest{overflow-y:auto}\n#ipnu-nu #rtTest::-webkit-scrollbar{width:6px}\n#ipnu-nu #rtTest::-webkit-scrollbar-thumb{background:rgba(120,180,255,.22);border-radius:999px}\n#ipnu-nu #rtTest .t-res{flex:none;overflow:visible}\n#ipnu-nu #rtTest .t-empty{flex:none;min-height:132px}\n#ipnu-nu .rt-pane .test-sub{padding:0 2px 8px}\n#ipnu-nu .rt-scroll{flex:1;min-height:0;overflow-y:auto;padding-right:4px;margin-right:-4px}\n#ipnu-nu .rt-scroll::-webkit-scrollbar{width:6px}\n#ipnu-nu .rt-scroll::-webkit-scrollbar-thumb{background:rgba(120,180,255,.22);border-radius:999px}\n#ipnu-nu .rt-scroll::-webkit-scrollbar-track{background:transparent}\n#ipnu-nu .pb-hero{display:flex;align-items:center;gap:10px;padding:10px 11px;border-radius:12px;background:linear-gradient(135deg,rgba(46,125,255,.22),rgba(63,216,255,.05));border:1px solid rgba(120,180,255,.28)}\n#ipnu-nu .pb-hero .hx{width:36px;height:36px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px;color:#04101f;background:linear-gradient(135deg,#3fd8ff,#2e7dff);flex:none}\n#ipnu-nu .pb-hero .hn{font-size:14.5px;font-weight:700;color:#fff;line-height:1.3}\n#ipnu-nu .pb-hero .hs{display:flex;align-items:center;gap:5px;margin-top:5px;flex-wrap:wrap}\n#ipnu-nu .pb-hero .pb-refill{flex:none;align-self:flex-start;font-size:11px;color:#7db3ff;padding:2px 5px;border-radius:6px;white-space:nowrap}\n#ipnu-nu .pb-hero .pb-refill:hover{color:#fff;background:rgba(120,180,255,.14)}\n#ipnu-nu .pb-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}\n#ipnu-nu .pb-stat{border-radius:9px;border:1px solid var(--line-1);background:rgba(4,16,31,.3);padding:6px 8px}\n#ipnu-nu .pb-stat b{display:block;font-size:15px;font-weight:700;color:#fff;font-variant-numeric:tabular-nums;line-height:1.25}\n#ipnu-nu .pb-stat span{font-size:10.5px;color:var(--text-muted);white-space:nowrap}\n#ipnu-nu .pb-sec{padding:9px 0 10px;border-bottom:1px dashed var(--line-1)}\n#ipnu-nu .pb-sec:last-of-type{border-bottom:0}\n#ipnu-nu .pb-sec .sk{display:flex;align-items:center;gap:6px;margin-bottom:6px}\n#ipnu-nu .pb-sec .sk b{font-size:11.5px;font-weight:600;color:#cfe4ff;letter-spacing:.02em}\n#ipnu-nu .pb-sec .sk .n{margin-left:auto;font-size:10.5px;color:var(--text-muted)}\n#ipnu-nu .pb-sec p{margin:0;font-size:12px;line-height:1.65;color:var(--text-sec)}\n#ipnu-nu .pb-pain{display:flex;flex-wrap:wrap;gap:5px}\n#ipnu-nu .pb-pain span{font-size:11px;line-height:1.5;padding:2px 8px;border-radius:7px;background:rgba(255,181,71,.08);border:1px solid rgba(255,181,71,.22);color:#ffd28a}\n#ipnu-nu .pb-kw{display:flex;flex-direction:column;gap:5px}\n#ipnu-nu .pb-kwrow{display:flex;align-items:center;gap:6px;width:100%;text-align:left;padding:5px 8px;border-radius:8px;background:rgba(4,16,31,.34);border:1px solid var(--line-1);font-size:12px;color:#eaf3ff;transition:.15s}\n#ipnu-nu .pb-kwrow:hover{border-color:var(--primary-border);background:rgba(46,125,255,.12)}\n#ipnu-nu .pb-kwrow .kw{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n#ipnu-nu .pb-kwrow .kwt{flex:none;font-size:10.5px;color:var(--text-muted)}\n#ipnu-nu .pb-kwrow .plus{flex:none;font-size:11px;color:#5f8dc4;margin-left:2px}\n#ipnu-nu .pb-kwrow:hover .plus{color:#8ec0ff}\n#ipnu-nu .pb-lv{flex:none;font-size:10px;padding:0 6px;line-height:16px;border-radius:999px;border:1px solid var(--line-2);white-space:nowrap}\n#ipnu-nu .pb-lv.l1{color:#ffd28a;border-color:rgba(255,181,71,.35);background:rgba(255,181,71,.08)}\n#ipnu-nu .pb-lv.l2{color:#8fe6ff;border-color:rgba(63,216,255,.32);background:rgba(63,216,255,.08)}\n#ipnu-nu .pb-lv.l3{color:var(--text-muted);border-color:var(--line-2);background:var(--ov-07)}\n#ipnu-nu .pb-quote{font-size:12px;line-height:1.65;color:#e8f2ff;padding:7px 10px;border-radius:9px;background:rgba(4,16,31,.36);border-left:2px solid rgba(63,216,255,.5)}\n#ipnu-nu .pb-quote + .pb-quote{margin-top:6px}\n#ipnu-nu .pb-quote b{display:block;font-size:10px;font-weight:600;color:#8fe6ff;letter-spacing:.03em;margin-bottom:2px}\n#ipnu-nu .pb-quote.amber{border-left-color:rgba(255,181,71,.55)}\n#ipnu-nu .pb-quote.amber b{color:#ffd28a}\n#ipnu-nu .pb-ban{display:flex;flex-wrap:wrap;gap:5px}\n#ipnu-nu .pb-ban span{font-size:11px;line-height:1.5;padding:2px 8px;border-radius:7px;background:rgba(255,107,107,.08);border:1px solid rgba(255,107,107,.26);color:#ffb3b3}\n#ipnu-nu .pb-note{display:flex;align-items:flex-start;gap:7px;margin-top:10px;padding:8px 10px;border-radius:10px;border:1px dashed var(--line-3);font-size:11.5px;line-height:1.55;color:var(--text-dim)}\n#ipnu-nu .pb-note .ni{color:#8fe6ff;flex:none}\n#ipnu-nu .pb-note button{color:#7db3ff;white-space:nowrap;flex:none;font-size:11.5px}\n#ipnu-nu .pb-note button:hover{color:#fff}\n#ipnu-nu .pb-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:20px 18px;gap:6px}\n#ipnu-nu .pb-empty .pe-ic{width:44px;height:44px;border-radius:13px;display:flex;align-items:center;justify-content:center;font-size:18px;color:var(--text-muted);background:var(--ov-07);border:1px dashed var(--line-3);margin-bottom:4px}\n#ipnu-nu .pb-empty .pe-t{font-size:13px;font-weight:600;color:#eaf3ff}\n#ipnu-nu .pb-empty .pe-s{font-size:11.5px;line-height:1.65;color:var(--text-muted);margin-bottom:6px}\n#ipnu-nu .pb-empty .btn.primary{height:32px;padding:0 14px;font-size:12px}\n#ipnu-nu .pb-samples{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px;padding:0 2px}\n#ipnu-nu .pb-samples .sl{width:100%;font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:5px}\n#ipnu-nu .pb-samples .sl em{font-style:normal;color:#8ec0ff}\n#ipnu-nu .pb-samples button{height:22px;padding:0 8px;border-radius:999px;border:1px solid var(--line-2);background:rgba(4,16,31,.36);font-size:11px;color:var(--text-dim)}\n#ipnu-nu .pb-samples button:hover{border-color:var(--primary-border);color:#fff;background:rgba(46,125,255,.14)}\n#ipnu-nu .pb-samples button.on{border-color:var(--primary-border);background:rgba(46,125,255,.18);color:#bfe0ff}\n#ipnu-nu .t-empty{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:5px;margin:0 2px;border-radius:11px;border:1px dashed var(--line-2);background:rgba(4,16,31,.26);padding:16px;color:var(--text-muted);font-size:11.5px;line-height:1.6}\n#ipnu-nu .t-empty b{color:var(--text-dim);font-weight:600;font-size:12px}\n#ipnu-nu .tf-lab{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}\n#ipnu-nu .tf-lab label{margin-bottom:0}\n#ipnu-nu .tf-lab .mini{font-size:10.5px;color:#8ec0ff}\n#ipnu-nu .pb-mask{position:absolute;inset:0;z-index:70;background:rgba(2,8,18,.68);backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:22px}\n#ipnu-nu .pb-modal{width:min(880px,100%);height:min(690px,94%);display:flex;flex-direction:column;border-radius:16px;background:linear-gradient(180deg,#0e3359,#08213d);border:1px solid var(--line-3);box-shadow:0 30px 80px rgba(0,0,0,.55);overflow:hidden}\n#ipnu-nu .pm-head{display:flex;align-items:flex-start;gap:12px;padding:16px 18px 12px;flex:none}\n#ipnu-nu .pm-t{font-size:16px;font-weight:700;color:#fff}\n#ipnu-nu .pm-s{font-size:11.5px;color:var(--text-muted);margin-top:4px}\n#ipnu-nu .pm-x{margin-left:auto;width:28px;height:28px;border-radius:8px;color:var(--text-muted);font-size:13px;display:inline-flex;align-items:center;justify-content:center}\n#ipnu-nu .pm-x:hover{background:var(--ov-12);color:#fff}\n#ipnu-nu .pm-search{display:flex;align-items:center;gap:8px;margin:0 18px 12px;height:36px;border-radius:10px;background:rgba(4,16,31,.46);border:1px solid var(--line-2);padding:0 11px;flex:none}\n#ipnu-nu .pm-search:focus-within{border-color:var(--primary-border);box-shadow:0 0 0 3px rgba(46,125,255,.14)}\n#ipnu-nu .pm-search svg{width:14px;height:14px;opacity:.65;flex:none}\n#ipnu-nu .pm-search input{flex:1;background:transparent;border:0;outline:none;color:#eaf3ff;font-size:12.5px}\n#ipnu-nu .pm-search input::placeholder{color:var(--text-muted)}\n#ipnu-nu .pm-list{flex:1;min-height:0;overflow-y:auto;padding:0 18px 12px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;align-content:start}\n#ipnu-nu .pm-list::-webkit-scrollbar{width:7px}\n#ipnu-nu .pm-list::-webkit-scrollbar-thumb{background:rgba(120,180,255,.22);border-radius:999px}\n#ipnu-nu .pm-card{display:flex;flex-direction:column;gap:6px;text-align:left;padding:10px 11px;border-radius:11px;border:1px solid var(--line-2);background:rgba(4,16,31,.32);transition:.15s;cursor:pointer}\n#ipnu-nu .pm-card:hover{border-color:var(--primary-border);background:rgba(46,125,255,.12);transform:translateY(-1px)}\n#ipnu-nu .pm-card.on{border-color:#3fd8ff;background:rgba(63,216,255,.10);box-shadow:inset 0 0 0 1px rgba(63,216,255,.35)}\n#ipnu-nu .pm-card .cn{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:#fff}\n#ipnu-nu .pm-card .cn .cur{margin-left:auto;font-size:10px;font-weight:600;color:#8fe6ff;border:1px solid rgba(63,216,255,.36);border-radius:999px;padding:0 6px;line-height:16px;flex:none}\n#ipnu-nu .pm-card .cm{display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden}\n#ipnu-nu .pm-card .ct{font-size:11px;color:var(--text-dim);line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n#ipnu-nu .pm-card .cf{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--text-muted);margin-top:1px}\n#ipnu-nu .pm-card .cf b{font-weight:600;color:#9fc0e8}\n#ipnu-nu .pm-empty{grid-column:1/-1;text-align:center;color:var(--text-muted);font-size:12px;padding:36px 0}\n#ipnu-nu .pm-foot{display:flex;align-items:center;gap:10px;padding:11px 18px;border-top:1px solid var(--line-1);background:rgba(4,16,31,.28);flex:none}\n#ipnu-nu .pm-tip{font-size:11px;color:var(--text-muted);line-height:1.5}\n#ipnu-nu .pb-toast{position:absolute;left:50%;bottom:74px;transform:translateX(-50%) translateY(8px);z-index:80;padding:8px 16px;border-radius:999px;background:rgba(10,37,66,.97);border:1px solid rgba(63,216,255,.42);color:#eaf6ff;font-size:12.5px;box-shadow:0 12px 30px rgba(0,0,0,.45);opacity:0;transition:.2s;pointer-events:none;white-space:nowrap}\n#ipnu-nu .pb-toast.show{opacity:1;transform:translateX(-50%) translateY(0)}\n#ipnu-nu .nu-page{display:flex;align-items:flex-end;gap:16px;flex:none;margin-bottom:13px}\n#ipnu-nu .nu-page .ph-txt{flex:1;min-width:0}\n#ipnu-nu .nu-state-pill{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 12px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line-2);background:var(--ov-07);color:var(--text-dim);white-space:nowrap}\n#ipnu-nu .nu-state-pill i{width:7px;height:7px;border-radius:50%;background:currentColor}\n#ipnu-nu .app.nu-running .nu-state-pill{color:#7be8b6;border-color:rgba(73,224,160,.34);background:rgba(73,224,160,.09)}\n#ipnu-nu .app.nu-running .nu-state-pill i{box-shadow:0 0 8px currentColor;animation:blink 1.6s infinite}\n@keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}\n#ipnu-nu #nuRunBtn.stop{background:linear-gradient(135deg,#ff7b7b,#e85555);box-shadow:0 6px 18px rgba(232,85,85,.32)}\n#ipnu-nu .nu-hero{flex:none;display:flex;align-items:stretch;gap:0;padding:0;overflow:hidden;margin-bottom:13px}\n#ipnu-nu .hero-l{display:flex;align-items:center;gap:14px;padding:14px 18px 14px 16px;flex:none;width:288px;border-right:1px solid var(--line-1)}\n#ipnu-nu .orb{width:52px;height:52px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;position:relative;background:radial-gradient(circle at 35% 30%,rgba(120,180,255,.30),rgba(10,37,66,.9));border:1px solid var(--line-3);color:var(--text-muted);font-size:19px}\n#ipnu-nu .app.nu-running .orb{color:#7be8b6;border-color:rgba(73,224,160,.4);background:radial-gradient(circle at 35% 30%,rgba(73,224,160,.32),rgba(10,37,66,.9))}\n#ipnu-nu .app.nu-running .orb::before,#ipnu-nu .app.nu-running .orb::after{content:\"\";position:absolute;inset:-1px;border-radius:50%;border:1px solid rgba(73,224,160,.5);animation:ring 2.2s ease-out infinite}\n#ipnu-nu .app.nu-running .orb::after{animation-delay:1.1s}\n@keyframes ring{0%{transform:scale(1);opacity:.7}100%{transform:scale(1.75);opacity:0}}\n#ipnu-nu .hero-l .hl-t{font-size:15px;font-weight:700;color:#fff;line-height:1.3}\n#ipnu-nu .hero-l .hl-s{font-size:11.5px;color:var(--text-muted);margin-top:4px;line-height:1.5}\n#ipnu-nu .hero-r{flex:1;min-width:0;display:flex;flex-direction:column;padding:11px 16px 11px}\n#ipnu-nu .hstats{display:flex;align-items:center;gap:0}\n#ipnu-nu .hstat{flex:1;min-width:0;padding:0 14px;border-left:1px solid var(--line-1)}\n#ipnu-nu .hstat:first-child{border-left:0;padding-left:2px}\n#ipnu-nu .hstat .k{font-size:11px;color:var(--text-muted);white-space:nowrap}\n#ipnu-nu .hstat .v{font-size:21px;font-weight:700;color:#fff;font-variant-numeric:tabular-nums;line-height:1.25;margin-top:2px;white-space:nowrap}\n#ipnu-nu .hstat .v small{font-size:11.5px;font-weight:400;color:var(--text-muted);margin-left:3px}\n#ipnu-nu .hstat.dim .v{color:#5f7ea6}\n#ipnu-nu .hstat .sub{font-size:11px;color:var(--text-muted);margin-top:1px;white-space:nowrap}\n#ipnu-nu .hstat .sub b{color:#9fc0e8;font-weight:600}\n#ipnu-nu .hprog{margin-top:9px;padding-top:9px;border-top:1px dashed var(--line-1);display:flex;flex-direction:column;gap:7px;min-height:0}\n#ipnu-nu .hp-row{display:flex;align-items:center;gap:9px;font-size:11.5px}\n#ipnu-nu .hp-row .nm{width:96px;flex:none;color:#eaf3ff;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n#ipnu-nu .hp-row .bar{flex:1;height:7px;border-radius:999px;background:rgba(120,180,255,.10);overflow:hidden;position:relative}\n#ipnu-nu .hp-row .bar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#2e7dff,#3fd8ff);box-shadow:0 0 10px rgba(63,216,255,.35)}\n#ipnu-nu .hp-row .bar.amber i{background:linear-gradient(90deg,#ffb547,#ffd28a);box-shadow:0 0 10px rgba(255,181,71,.3)}\n#ipnu-nu .hp-row .pc{width:34px;text-align:right;color:#8fe6ff;font-weight:600;font-variant-numeric:tabular-nums;flex:none}\n#ipnu-nu .hp-row .st{width:176px;flex:none;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}\n#ipnu-nu .hp-row .st b{color:#ffd28a;font-weight:600}\n#ipnu-nu .app:not(.nu-running) .only-run{display:none!important}\n#ipnu-nu .app:not(.nu-running):not(.nu-paused) .only-live{display:none!important}\n#ipnu-nu .app.nu-running .only-idle,#ipnu-nu .app.nu-paused .only-idle{display:none!important}\n#ipnu-nu .app:not(.nu-paused) .only-pause{display:none!important}\n#ipnu-nu .app.nu-paused .nu-state-pill{color:#ffd28a;border-color:rgba(255,181,71,.34);background:rgba(255,181,71,.09)}\n#ipnu-nu .app.nu-paused .nu-state-pill i{box-shadow:0 0 8px currentColor}\n#ipnu-nu .app.nu-paused .orb{color:#ffd28a;border-color:rgba(255,181,71,.42);background:radial-gradient(circle at 35% 30%,rgba(255,181,71,.30),rgba(10,37,66,.9))}\n#ipnu-nu .app.nu-paused .orb::before{content:\"\";position:absolute;inset:-1px;border-radius:50%;border:1px solid rgba(255,181,71,.5);animation:ring 2.2s ease-out infinite}\n#ipnu-nu .hp-row .pact{flex:none;height:22px;padding:0 8px;border-radius:7px;font-size:10.5px;font-weight:600;color:#ffe3b0;background:rgba(255,181,71,.12);border:1px solid rgba(255,181,71,.38);white-space:nowrap;transition:.15s}\n#ipnu-nu .hp-row .pact:hover{background:rgba(255,181,71,.24);color:#fff}\n#ipnu-nu .hp-row.paused .st{width:auto;flex:none}\n#ipnu-nu .hero-empty{display:flex;align-items:center;gap:8px;margin-top:10px;padding-top:9px;border-top:1px dashed var(--line-1);font-size:11.5px;color:var(--text-muted)}\n#ipnu-nu .hero-empty b{color:#9fc0e8;font-weight:600}\n#ipnu-nu .nu-grid{flex:none;display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr);gap:14px;margin-bottom:13px}\n#ipnu-nu .nu-card-h{display:flex;align-items:center;gap:9px;padding:12px 14px 10px;flex:none}\n#ipnu-nu .nu-card-h .ic{width:26px;height:26px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:var(--primary-soft);border:1px solid var(--primary-border);color:#8ec0ff;font-size:12px;flex:none;font-weight:700}\n#ipnu-nu .nu-card-h .t{font-size:13.5px;font-weight:700;color:#fff}\n#ipnu-nu .nu-card-h .sub{font-size:11px;color:var(--text-muted);margin-left:2px}\n#ipnu-nu .nu-card-h .right{margin-left:auto;display:flex;align-items:center;gap:6px}\n#ipnu-nu .nu-card-b{padding:0 14px 12px;flex:1;min-height:0}\n#ipnu-nu .nu-lead{font-size:11.5px;color:var(--text-muted);line-height:1.55;margin:0 0 9px}\n#ipnu-nu .arow{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:11px;border:1px solid var(--line-1);background:rgba(4,16,31,.24);margin-bottom:7px}\n#ipnu-nu .arow:hover{border-color:var(--line-3)}\n#ipnu-nu .arow.on{border-color:var(--primary-border);background:linear-gradient(90deg,rgba(46,125,255,.15),rgba(4,16,31,.2))}\n#ipnu-nu .arow.dis{opacity:.52;background:transparent}\n#ipnu-nu .ck{width:18px;height:18px;border-radius:6px;border:1px solid var(--line-3);flex:none;display:inline-flex;align-items:center;justify-content:center;background:rgba(4,16,31,.5);color:transparent;font-size:11px;font-weight:800}\n#ipnu-nu .arow.on .ck{background:linear-gradient(135deg,#3f8dff,#2e7dff);border-color:transparent;color:#fff}\n#ipnu-nu .arow .av{width:30px;height:30px;font-size:12px}\n#ipnu-nu .arow .am{flex:1;min-width:0}\n#ipnu-nu .arow .an{font-size:12.5px;font-weight:600;color:#eaf3ff;display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden}\n#ipnu-nu .arow .an em{font-style:normal;font-weight:400;font-size:11px;color:var(--text-muted)}\n#ipnu-nu .arow .as{font-size:11px;color:var(--text-muted);margin-top:2px;display:flex;align-items:center;gap:5px}\n#ipnu-nu .arow .as i{width:6px;height:6px;border-radius:50%;background:var(--accent-green);display:inline-block}\n#ipnu-nu .arow .as.off i{background:#5f7ea6}\n#ipnu-nu .arow .aright{flex:none;display:flex;align-items:center;gap:6px}\n#ipnu-nu .asub{margin:-3px 0 8px 38px;padding:8px 10px 8px 12px;border-left:2px solid rgba(46,125,255,.45);display:flex;flex-direction:column;gap:7px}\n#ipnu-nu .asub .kw-row{display:flex;align-items:center;gap:8px}\n#ipnu-nu .asub .kw-row label{font-size:11px;color:var(--text-muted);flex:none;width:58px}\n#ipnu-nu .asub .kw-row .inp{height:30px;font-size:12px;border-radius:8px;flex:1;background:rgba(4,16,31,.42)}\n#ipnu-nu .asub .bind-row{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--text-muted)}\n#ipnu-nu .nu-links{display:flex;align-items:center;gap:12px;margin-top:2px}\n#ipnu-nu .nu-links a{font-size:11.5px;color:#7db3ff;cursor:pointer}\n#ipnu-nu .nu-links a:hover{color:#fff}\n#ipnu-nu .rblock{padding:10px 0 11px;border-bottom:1px dashed var(--line-1)}\n#ipnu-nu .rblock:first-child{padding-top:2px}\n#ipnu-nu .rblock:last-child{border-bottom:0;padding-bottom:0}\n#ipnu-nu .rb-head{display:flex;align-items:center;gap:7px;margin-bottom:8px}\n#ipnu-nu .rb-head .rk{font-size:12.5px;font-weight:600;color:#eaf3ff}\n#ipnu-nu .rb-head .rh{font-size:11px;color:var(--text-muted)}\n#ipnu-nu .rb-head .presets{margin-left:auto;display:flex;gap:4px}\n#ipnu-nu .presets button{height:22px;padding:0 8px;border-radius:999px;font-size:10.5px;color:var(--text-muted);border:1px solid transparent}\n#ipnu-nu .presets button:hover{color:#bfe0ff}\n#ipnu-nu .presets button.on{color:#8ec0ff;background:var(--primary-soft);border-color:var(--primary-border);font-weight:600}\n#ipnu-nu .range-row{display:flex;align-items:center;gap:8px;margin-bottom:8px}\n#ipnu-nu .numbox{display:inline-flex;align-items:center;height:34px;border-radius:9px;background:rgba(4,16,31,.42);border:1px solid var(--line-2);padding:0 4px 0 10px;min-width:88px}\n#ipnu-nu .numbox input{width:44px;background:transparent;border:0;outline:none;color:#fff;font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}\n#ipnu-nu .numbox .u{font-size:11px;color:var(--text-muted);padding-right:6px}\n#ipnu-nu .range-row .sep{color:var(--text-muted)}\n#ipnu-nu .dual{flex:1;position:relative;height:6px;border-radius:999px;background:rgba(120,180,255,.13);margin:0 4px}\n#ipnu-nu .dual i{position:absolute;top:0;bottom:0;border-radius:999px;background:linear-gradient(90deg,#2e7dff,#3fd8ff)}\n#ipnu-nu .dual b{position:absolute;top:50%;width:14px;height:14px;border-radius:50%;background:#eaf6ff;border:2px solid #2e7dff;transform:translate(-50%,-50%);box-shadow:0 2px 6px rgba(0,0,0,.4)}\n#ipnu-nu .scale{display:flex;justify-content:space-between;font-size:10px;color:#5f7ea6;padding:0 2px;margin-top:-3px;margin-bottom:6px}\n#ipnu-nu .engage{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}\n#ipnu-nu .eng{border-radius:11px;border:1px solid var(--line-1);background:rgba(4,16,31,.24);padding:8px 10px 9px}\n#ipnu-nu .eng .ek{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-dim);margin-bottom:5px}\n#ipnu-nu .eng .ek span.ico{font-size:11px}\n#ipnu-nu .eng .ev{display:flex;align-items:baseline;gap:2px;font-size:19px;font-weight:700;color:#fff;font-variant-numeric:tabular-nums}\n#ipnu-nu .eng .ev small{font-size:11px;font-weight:400;color:var(--text-muted)}\n#ipnu-nu .eng .ebar{height:4px;border-radius:999px;background:rgba(120,180,255,.12);margin-top:6px;overflow:hidden}\n#ipnu-nu .eng .ebar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#2e7dff,#3fd8ff)}\n#ipnu-nu .eng.c2 .ebar i{background:linear-gradient(90deg,#a78bfa,#d3c2ff)}\n#ipnu-nu .eng.c3 .ebar i{background:linear-gradient(90deg,#49e0a0,#9ff5cf)}\n#ipnu-nu .rules{flex:none;display:flex;align-items:center;gap:10px;padding:9px 14px;margin-bottom:13px;border-radius:12px;background:rgba(63,216,255,.05);border:1px solid rgba(63,216,255,.18)}\n#ipnu-nu .rules .ri{width:26px;height:26px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:rgba(63,216,255,.12);color:#8fe6ff;font-size:13px;flex:none}\n#ipnu-nu .rules .rt{font-size:12px;color:var(--text-dim);flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n#ipnu-nu .rules .rt b{color:#fff;font-weight:600}\n#ipnu-nu .rules .rt em{font-style:normal;color:#ffb347}\n#ipnu-nu .rules button{font-size:11.5px;color:#7db3ff;flex:none;white-space:nowrap}\n#ipnu-nu .rules button:hover{color:#fff}\n#ipnu-nu .rec{flex:1;min-height:0;overflow:hidden}\n#ipnu-nu .rec-h{display:flex;align-items:center;gap:8px;padding:11px 14px 0;flex:none}\n#ipnu-nu .rec-h .ic{width:26px;height:26px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:var(--primary-soft);border:1px solid var(--primary-border);color:#8ec0ff;font-size:12px;flex:none}\n#ipnu-nu .rec-h .t{font-size:13.5px;font-weight:700;color:#fff}\n#ipnu-nu .rec-tabs{display:flex;align-items:center;gap:2px;margin-left:10px}\n#ipnu-nu .rec-tabs button{height:26px;padding:0 10px;border-radius:8px;font-size:11.5px;color:var(--text-muted);display:inline-flex;align-items:center;gap:5px}\n#ipnu-nu .rec-tabs button b{font-weight:600;font-variant-numeric:tabular-nums;opacity:.8}\n#ipnu-nu .rec-tabs button.on{background:var(--primary-soft);color:#8ec0ff;font-weight:600}\n#ipnu-nu .rec-h .ract{margin-left:auto;display:flex;gap:6px}\n#ipnu-nu .rec-h .ract .btn{height:28px;padding:0 11px;font-size:11.5px;border-radius:8px}\n#ipnu-nu .btn.danger-ghost{color:#ff9a9a;border-color:rgba(255,107,107,.28);background:rgba(255,107,107,.06)}\n#ipnu-nu .btn.danger-ghost:hover{background:rgba(255,107,107,.14);color:#ffc2c2}\n#ipnu-nu table.rtab{width:100%;border-collapse:collapse;margin-top:9px}\n#ipnu-nu table.rtab th{font-size:11px;font-weight:500;color:var(--text-muted);text-align:left;padding:7px 10px;background:rgba(120,180,255,.05);border-top:1px solid var(--line-1);border-bottom:1px solid var(--line-1);white-space:nowrap}\n#ipnu-nu table.rtab th:first-child,#ipnu-nu table.rtab td:first-child{padding-left:16px;width:34px}\n#ipnu-nu table.rtab td{font-size:12px;color:var(--text-sec);padding:8px 10px;border-bottom:1px solid var(--line-1);vertical-align:middle;white-space:nowrap}\n#ipnu-nu table.rtab tr:hover td{background:rgba(120,180,255,.04)}\n#ipnu-nu table.rtab tr.run td{background:linear-gradient(90deg,rgba(46,125,255,.10),rgba(46,125,255,.02))}\n#ipnu-nu table.rtab td .t2{font-size:11px;color:var(--text-muted);margin-top:2px;display:flex;align-items:center;gap:5px}\n#ipnu-nu table.rtab td .t2.act{color:#9fc0e8}\n#ipnu-nu table.rtab td .t2.act b{font-weight:400;color:#7798bf}\n#ipnu-nu .acc-stack{display:flex;align-items:center}\n#ipnu-nu .acc-stack .av{width:22px;height:22px;font-size:10px;border:2px solid #0b2b4f;margin-left:-6px}\n#ipnu-nu .acc-stack .av:first-child{margin-left:0}\n#ipnu-nu .acc-stack .an{margin-left:7px;color:#eaf3ff}\n#ipnu-nu .status{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600}\n#ipnu-nu .status i{width:6px;height:6px;border-radius:50%;background:currentColor}\n#ipnu-nu .status.run{color:#7be8b6}\n#ipnu-nu .status.done{color:#9fc0e8}\n#ipnu-nu .status.stop{color:#ffd28a}\n#ipnu-nu .status.fail{color:#ff9a9a}\n#ipnu-nu .mini-bar{width:74px;height:4px;border-radius:999px;background:rgba(120,180,255,.14);margin-top:5px;overflow:hidden}\n#ipnu-nu .mini-bar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#2e7dff,#3fd8ff)}\n#ipnu-nu .chip .pbsrc{margin-left:2px;font-size:9px;font-weight:700;color:#8ec0ff;background:rgba(46,125,255,.2);border:1px solid rgba(120,180,255,.3);border-radius:4px;padding:0 4px;line-height:14px;flex:none}\n#ipnu-nu .asub .kw-row .inp::placeholder{color:#647fa3}\n#ipnu-nu .kw-pb{margin-top:6px;padding:7px 9px 8px;border-radius:10px;background:linear-gradient(135deg,rgba(46,125,255,.10),rgba(63,216,255,.03));border:1px solid rgba(120,180,255,.22)}\n#ipnu-nu .kw-pb.off{background:rgba(4,16,31,.30);border:1px dashed var(--line-2)}\n#ipnu-nu .kw-pb-h{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--text-muted);margin-bottom:6px;white-space:nowrap;overflow:hidden;min-height:16px}\n#ipnu-nu .kw-pb-h .pk{font-size:9.5px;font-weight:700;color:#8ec0ff;background:rgba(46,125,255,.18);border:1px solid var(--primary-border);border-radius:4px;padding:0 4px;line-height:15px;flex:none;letter-spacing:.02em}\n#ipnu-nu .kw-pb-h .pk.off{color:var(--text-muted);background:var(--ov-07);border-color:var(--line-2)}\n#ipnu-nu .kw-pb-h em{font-style:normal;color:#cfe4ff;font-weight:600}\n#ipnu-nu .kw-pb-h .ln{flex:1;min-width:6px;height:1px;background:var(--line-1)}\n#ipnu-nu .kw-pb-h .tip{flex:none;color:#5f8dc4}\n#ipnu-nu .kw-pb-h .go{flex:none;color:#7db3ff;font-size:10.5px;padding:0}\n#ipnu-nu .kw-pb-h .go:hover{color:#fff}\n#ipnu-nu .kw-chips{display:flex;flex-wrap:wrap;gap:5px}\n#ipnu-nu .kwc{display:inline-flex;align-items:center;gap:4px;height:23px;padding:0 8px;border-radius:999px;border:1px solid var(--line-2);background:rgba(4,16,31,.42);font-size:10.5px;color:var(--text-dim);transition:.15s;max-width:100%;white-space:nowrap}\n#ipnu-nu .kwc i{width:5px;height:5px;border-radius:50%;background:#ffb547;flex:none}\n#ipnu-nu .kwc.l2 i{background:#3fd8ff}\n#ipnu-nu .kwc.l3 i{background:#7798bf}\n#ipnu-nu .kwc:hover{border-color:var(--primary-border);color:#fff;background:rgba(46,125,255,.18)}\n#ipnu-nu .kwc.used{border-color:rgba(46,125,255,.48);background:rgba(46,125,255,.16);color:#cfe6ff}\n#ipnu-nu .kwc.used::after{content:\"✓\";font-size:9px;color:#8fe6ff;font-weight:700}\n#ipnu-nu .kw-off-s{font-size:10.5px;color:var(--text-muted);line-height:1.55}\n#ipnu-nu .kw-hint{display:flex;align-items:flex-start;gap:6px;font-size:10.5px;color:var(--text-muted);line-height:1.55}\n#ipnu-nu .kw-hint::before{content:\"\";width:5px;height:5px;border-radius:50%;background:#3fd8ff;flex:none;margin-top:5px;opacity:.7}\n#ipnu-nu .kw-hint b{color:#9fc0e8;font-weight:600}\n#ipnu-nu .judge{display:flex;flex-direction:column;gap:6px}\n#ipnu-nu .jg{display:flex;align-items:center;gap:8px;padding:6px 9px;border-radius:9px;background:rgba(4,16,31,.3);border:1px solid var(--line-1)}\n#ipnu-nu .jg .n{width:18px;height:18px;border-radius:50%;background:var(--primary-soft);border:1px solid var(--primary-border);color:#8ec0ff;font-size:10.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;flex:none}\n#ipnu-nu .jg .jt{display:flex;align-items:baseline;gap:8px;min-width:0;white-space:nowrap;overflow:hidden}\n#ipnu-nu .jg .jt b{font-size:12px;font-weight:600;color:#eaf3ff;flex:none}\n#ipnu-nu .jg .jt span{font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis}\n#ipnu-nu .jg.hit{border-color:rgba(73,224,160,.26);background:rgba(73,224,160,.06)}\n#ipnu-nu .jg.hit .n{background:rgba(73,224,160,.16);border-color:rgba(73,224,160,.42);color:#7be8b6}\n#ipnu-nu .jg.hit .jt span{color:#9fe0c6}\n#ipnu-nu .jg.skip .n{background:var(--ov-07);border-color:var(--line-2);color:var(--text-muted)}\n#ipnu-nu .judge-note{font-size:10.5px;color:var(--text-muted);line-height:1.55;margin-top:7px}\n#ipnu-nu .judge-note b{color:#9fc0e8;font-weight:600}\n#ipnu-nu{position:absolute;left:0;right:0;top:64px;bottom:0;z-index:50;display:none;overflow:hidden;font-family:\"Microsoft YaHei\",\"PingFang SC\",\"Segoe UI\",system-ui,sans-serif;color:var(--text-sec);font-size:13px;-webkit-font-smoothing:antialiased;--primary:#2e7dff;--primary-strong:#4b93ff;--primary-soft:rgba(46,125,255,.16);--primary-border:rgba(46,125,255,.42);--accent-cyan:#3fd8ff;--accent-green:#49e0a0;--accent-amber:#ffb547;--accent-red:#ff6b6b;--accent-violet:#a78bfa;--text-main:#ffffff;--text-sec:#d6e7fa;--text-dim:#9fc0e8;--text-muted:#7798bf;--line-1:rgba(120,180,255,.10);--line-2:rgba(120,180,255,.16);--line-3:rgba(120,180,255,.24);--card:rgba(10,37,66,.62);--card-solid:#0a2542;--bg-app:#04101f;--ov-04:rgba(120,180,255,.05);--ov-07:rgba(120,180,255,.07);--ov-12:rgba(120,180,255,.12);--ov-16:rgba(120,180,255,.16);}\n#ipnu-nu.open{display:block}\n#ipnu-nu *,#ipnu-nu *::before,#ipnu-nu *::after{box-sizing:border-box}\n#ipnu-nu [hidden]{display:none!important}\n#ipnu-nu button{font-family:inherit;cursor:pointer;border:0;background:none;color:inherit;padding:0}\n#ipnu-nu input,#ipnu-nu textarea,#ipnu-nu select{font-family:inherit}\n#ipnu-nu .num{font-variant-numeric:tabular-nums}\n#ipnu-nu .app{display:flex;height:100%;border:0;border-radius:0;box-shadow:none;background:linear-gradient(180deg,#0b2b4f 0%,#08203c 46%,#04101f 100%)}\n#ipnu-nu .content{overflow-y:auto;overflow-x:hidden;padding-bottom:22px}\n#ipnu-nu .content::before{pointer-events:none}\n#ipnu-nu .numbox input::-webkit-outer-spin-button,#ipnu-nu .numbox input::-webkit-inner-spin-button,#ipnu-nu .eng .ev input::-webkit-outer-spin-button,#ipnu-nu .eng .ev input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}\n#ipnu-nu .numbox input[type=number],#ipnu-nu .eng .ev input[type=number]{-moz-appearance:textfield}\n#ipnu-nu .eng .ev input{width:38px;background:transparent!important;border:0!important;outline:none!important;box-shadow:none!important;color:#fff;font-size:19px;font-weight:700;font-variant-numeric:tabular-nums;padding:0;text-align:left;height:auto!important}\n#ipnu-nu .asub .kw-row .inp{color:#eaf3ff}\n#ipnu-nu .asub .kw-row .inp:disabled{opacity:.7;cursor:not-allowed}\n#ipnu-nu .numbox input:disabled,#ipnu-nu .eng .ev input:disabled{color:#9fc0e8;cursor:not-allowed}\n#ipnu-nu .rblock.locked{opacity:.72}\n#ipnu-nu .presets button:disabled{cursor:not-allowed;opacity:.5}\n#ipnu-nu .arow.locked{cursor:not-allowed}\n#ipnu-nu .nu-links a{cursor:pointer}\n#ipnu-nu .rtab-wrap{overflow-y:auto;max-height:360px;margin-top:6px;flex:1;min-height:0}\n#ipnu-nu table.rtab{margin-top:0}\n#ipnu-nu table.rtab thead th{position:sticky;top:0;z-index:2;background:#0b2a4c}\n#ipnu-nu .rec-empty{padding:26px 10px;text-align:center;color:var(--text-muted);font-size:12px;line-height:1.8}\n#ipnu-nu .rec-empty b{display:block;color:var(--text-dim);font-size:13px;margin-bottom:3px}\n#ipnu-nu .rules-all{margin:-6px 0 13px;padding:10px 14px 10px 36px;border-radius:12px;background:rgba(63,216,255,.05);border:1px solid rgba(63,216,255,.18);font-size:12px;color:var(--text-dim);line-height:1.85}\n#ipnu-nu .rules-all ol{margin:0;padding-left:16px}\n#ipnu-nu .rules-all li{margin:2px 0}\n#ipnu-nu .rules .rt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}\n#ipnu-nu .rules button{flex:none}\n#ipnu-nu .empty-acc{padding:18px 6px;text-align:center;color:var(--text-muted);font-size:12px;line-height:1.8}\n#ipnu-nu .empty-acc .btn{margin-top:8px}\n#ipnu-nu .hp-row .pact{cursor:pointer}\n#ipnu-nu .nu-card-b .kw-hint b{color:#d6e7fa;font-weight:600}\n#ipnu-nu .pct-hint{font-size:11px;color:var(--text-muted);margin-top:2px}\n#ipnu-nu .rec-tabs button b{font-weight:700}\n#ipnu-nu .btn.danger-ghost:disabled,#ipnu-nu .btn.text:disabled{opacity:.4;cursor:not-allowed}\n#ipnu-nu .arow{cursor:pointer}\n#ipnu-nu .st-warn{color:#ffd28a!important}\n#ipnu-nu ::-webkit-scrollbar{width:6px;height:6px}\n#ipnu-nu ::-webkit-scrollbar-thumb{background:rgba(120,180,255,.22);border-radius:3px}\n#ipnu-nu ::-webkit-scrollbar-track{background:transparent}\nbody.ipnu-nu-open .content-scroll-area{overflow:hidden!important}\nbody.ipnu-nu-open .account-nurture{visibility:hidden!important}\n";
+  var HTML = "<div class=\"app\" id=\"nuApp\">\n  <div class=\"main\">\n    <section class=\"content\">\n      <div class=\"nu-page\">\n        <div class=\"ph-txt\">\n          <h2 style=\"margin:0;font-size:21px;font-weight:700;color:#fff;line-height:1.25\">推荐流养号</h2>\n          <p style=\"margin:6px 0 0;font-size:12.5px;color:var(--text-muted);line-height:1.55\">让账号像真人一样刷推荐流：随机停留、按比例点赞 / 收藏 / 复制链接，降低新号风控。<b style=\"color:#9fc0e8;font-weight:600\">刷什么由账号绑定的人设与行业方案决定</b>：标题命中关键词直接完播，未命中再按人设研判；不关注、不私信、不评论。</p>\n        </div>\n        <span class=\"nu-state-pill\" id=\"nuPill\"><i></i><span class=\"only-run\" id=\"nuPillRun\">运行中</span><span class=\"only-pause\" id=\"nuPillPause\">部分暂停</span><span class=\"only-idle\">未启动</span></span>\n        <button class=\"btn primary\" id=\"nuRunBtn\" style=\"height:36px;padding:0 16px\" type=\"button\"><span class=\"only-run\">■ 停止养号</span><span class=\"only-pause\">■ 停止养号</span><span class=\"only-idle\">▶ 开始养号</span></button>\n      </div>\n\n      <!-- 运行面板 -->\n      <div class=\"card nu-hero\">\n        <div class=\"hero-l\">\n          <div class=\"orb\"><span class=\"only-run\">▶</span><span class=\"only-pause\">!</span><span class=\"only-idle\">Ⅱ</span></div>\n          <div>\n            <div class=\"hl-t only-run\" id=\"heroTxtRun\">—</div>\n            <div class=\"hl-t only-pause\" id=\"heroTxtPause\">—</div>\n            <div class=\"hl-t only-idle\">当前未启动养号</div>\n            <div class=\"hl-s only-run\" id=\"heroSubRun\"></div>\n            <div class=\"hl-s only-pause\" id=\"heroSubPause\">检测到平台限制提示：处理后从原进度接着跑，<b style=\"color:#ffd28a;font-weight:600\">等待不计入养号时长</b></div>\n            <div class=\"hl-s only-idle\">选好账号、设好节奏，点右上角「开始养号」</div>\n          </div>\n        </div>\n        <div class=\"hero-r\">\n          <div class=\"hstats\">\n            <div class=\"hstat\"><div class=\"k\">正在养号账号</div><div class=\"v\"><span class=\"only-live\" id=\"hsLive\">0</span><span class=\"only-idle\" style=\"color:#5f7ea6\">0</span><small id=\"hsAvail\">/ 0 个可用</small></div><div class=\"sub\" id=\"hsLiveSub\">—</div></div>\n            <div class=\"hstat\"><div class=\"k\">已浏览视频</div><div class=\"v\"><span class=\"only-live\" id=\"hsVideos\">0</span><span class=\"only-idle\" style=\"color:#5f7ea6\">0</span><small>个</small></div><div class=\"sub\">今天累计 <b id=\"hsToday\">0</b> 个</div></div>\n            <div class=\"hstat\"><div class=\"k\">互动次数</div><div class=\"v\"><span class=\"only-live\" id=\"hsInter\">0</span><span class=\"only-idle\" style=\"color:#5f7ea6\">0</span><small>次</small></div><div class=\"sub\">赞 <b id=\"hsLike\">0</b> · 藏 <b id=\"hsCollect\">0</b> · 链 <b id=\"hsLink\">0</b></div></div>\n            <div class=\"hstat\"><div class=\"k\">预计结束</div><div class=\"v only-live\" style=\"font-size:19px\" id=\"hsEnd\">—</div><div class=\"v only-idle\" style=\"font-size:19px;color:#5f7ea6\">—</div><div class=\"sub\" id=\"hsDurSub\">随机总时长 120 ~ 200 分钟</div></div>\n          </div>\n          <div class=\"hprog only-live\"><div id=\"nuProgRows\"></div></div>\n          <div class=\"hero-empty only-idle\">开始后会在这里显示每个账号的实时进度；详细轨迹可在「实况大屏」查看。</div>\n        </div>\n      </div>\n\n      <!-- 两张配置卡 -->\n      <div class=\"nu-grid\">\n        <!-- ① 账号与方向 -->\n        <div class=\"card\">\n          <div class=\"nu-card-h\"><span class=\"ic\">1</span><span class=\"t\">选择账号与养号方向</span><span class=\"sub\" id=\"nuSelCnt\">已选 0 个</span></div>\n          <div class=\"nu-card-b\">\n            <p class=\"nu-lead\">勾选要养的账号。每个账号刷什么，默认跟着它绑定的 <b style=\"color:#9fc0e8;font-weight:600\">IP 人设</b>走；人设关联了行业方案的，下面会列出该行业的<b style=\"color:#9fc0e8;font-weight:600\">高意向关键词</b>，点一下即填入标题（多个用逗号隔开）。</p>\n            <div id=\"nuAccList\"></div>\n            <div class=\"nu-links\"><a data-nav=\"账号池\">前往账号池管理账号 →</a><a data-nav=\"IP定位\">去 IP 定位看人设与方案 →</a></div>\n          </div>\n        </div>\n\n        <!-- ② 养号节奏 -->\n        <div class=\"card\">\n          <div class=\"nu-card-h\"><span class=\"ic\">2</span><span class=\"t\">养号节奏</span><span class=\"sub\" style=\"margin-left:auto;color:#7be8b6\" id=\"nuSaveState\">修改后自动保存 ✓</span></div>\n          <div class=\"nu-card-b\">\n            <div class=\"rblock\" data-block=\"dur\">\n              <div class=\"rb-head\">\n                <span class=\"rk\">养号总时长</span><span class=\"rh\">启动时在区间内随机取一个，模拟真人</span>\n                <span class=\"presets\" data-group=\"dur\"><button type=\"button\" data-a=\"30\" data-b=\"60\">30 分</button><button type=\"button\" data-a=\"60\" data-b=\"120\">1 小时</button><button type=\"button\" data-a=\"120\" data-b=\"200\">2–3 小时</button><button type=\"button\" data-a=\"240\" data-b=\"480\">半天</button></span>\n              </div>\n              <div class=\"range-row\">\n                <span class=\"numbox\"><input id=\"durMin\" type=\"number\" min=\"1\" max=\"480\" value=\"120\"><span class=\"u\">分</span></span>\n                <span class=\"sep\">~</span>\n                <span class=\"numbox\"><input id=\"durMax\" type=\"number\" min=\"1\" max=\"480\" value=\"200\"><span class=\"u\">分</span></span>\n                <div class=\"dual\" id=\"durDual\"><i></i><b></b><b></b></div>\n              </div>\n              <div class=\"scale\"><span>0</span><span>2 小时</span><span>4 小时</span><span>6 小时</span><span>8 小时</span></div>\n            </div>\n\n            <div class=\"rblock\" data-block=\"stay\">\n              <div class=\"rb-head\">\n                <span class=\"rk\">视频停留</span><span class=\"rh\">留空按默认 8~25 秒</span>\n                <span class=\"presets\" data-group=\"stay\"><button type=\"button\" data-a=\"5\" data-b=\"12\">快刷</button><button type=\"button\" data-a=\"8\" data-b=\"25\">正常</button><button type=\"button\" data-a=\"10\" data-b=\"30\">慢刷</button></span>\n              </div>\n              <div class=\"range-row\">\n                <span class=\"numbox\"><input id=\"stayMin\" type=\"number\" min=\"1\" max=\"60\" value=\"10\"><span class=\"u\">秒</span></span>\n                <span class=\"sep\">~</span>\n                <span class=\"numbox\"><input id=\"stayMax\" type=\"number\" min=\"1\" max=\"60\" value=\"30\"><span class=\"u\">秒</span></span>\n                <div class=\"dual\" id=\"stayDual\"><i></i><b></b><b></b></div>\n              </div>\n              <div class=\"scale\"><span>1s</span><span>15s</span><span>30s</span><span>45s</span><span>60s</span></div>\n            </div>\n\n            <div class=\"rblock\">\n              <div class=\"rb-head\">\n                <span class=\"rk\">视频互动比例</span><span class=\"rh\">全局生效；0 = 关闭该项</span>\n              </div>\n              <div class=\"engage\">\n                <div class=\"eng\"><div class=\"ek\"><span class=\"ico\">♥</span>点赞</div><div class=\"ev\"><input id=\"likePct\" type=\"number\" min=\"0\" max=\"100\" value=\"20\"><small>%</small></div><div class=\"ebar\"><i id=\"likeBar\" style=\"width:20%\"></i></div></div>\n                <div class=\"eng c2\"><div class=\"ek\"><span class=\"ico\">★</span>收藏</div><div class=\"ev\"><input id=\"collectPct\" type=\"number\" min=\"0\" max=\"100\" value=\"20\"><small>%</small></div><div class=\"ebar\"><i id=\"collectBar\" style=\"width:20%\"></i></div></div>\n                <div class=\"eng c3\"><div class=\"ek\"><span class=\"ico\">⧉</span>复制链接</div><div class=\"ev\"><input id=\"sharePct\" type=\"number\" min=\"0\" max=\"100\" value=\"20\"><small>%</small></div><div class=\"ebar\"><i id=\"shareBar\" style=\"width:20%\"></i></div></div>\n              </div>\n              <div class=\"fhint\" style=\"margin-top:8px\">设了关键词或人设后，只有命中的视频才按比例点赞、收藏；复制链接只复制分享链接，不发站内动态。</div>\n            </div>\n\n            <div class=\"rblock\">\n              <div class=\"rb-head\">\n                <span class=\"rk\">刷到一条视频，怎么判定「对口」</span><span class=\"rh\">按顺序判断，命中才完播并计入互动</span>\n              </div>\n              <div class=\"judge\">\n                <div class=\"jg hit\"><span class=\"n\">1</span><div class=\"jt\"><b>标题命中关键词</b><span>命中任一标题关键词 → 直接完播，不等 AI 研判</span></div></div>\n                <div class=\"jg\"><span class=\"n\">2</span><div class=\"jt\"><b>未命中，看人设</b><span>按账号绑定的 IP 人设研判，符合也完播</span></div></div>\n                <div class=\"jg skip\"><span class=\"n\">3</span><div class=\"jt\"><b>都不符合</b><span>跳过；人设判断未确认时，不点赞、不收藏</span></div></div>\n              </div>\n              <div class=\"judge-note\"><b>关键词和人设都没设</b>：正常浏览推荐流、随机互动。<b>人设在哪设</b>：去「IP 定位」建人设并关联行业方案，在「账号运营 · 账号池」绑定到账号。</div>\n            </div>\n          </div>\n        </div>\n      </div>\n\n      <!-- 规则摘要 -->\n      <div class=\"rules\">\n        <span class=\"ri\">✓</span>\n        <div class=\"rt\"><b>只做 3 件事</b>：浏览推荐流 · 按比例点赞 / 收藏 · 复制分享链接；<b>不做</b>关注、私信、评论回复。是否完播看「标题关键词 / 人设」；遇到直播自动跳过，遇到 <em>操作频繁 / 账号受限</em> 会暂停并记录原因，处理后点「继续养号」从原进度接着跑。</div>\n        <button type=\"button\" id=\"nuRulesBtn\">查看全部 10 条规则 ▾</button>\n      </div>\n      <div class=\"rules-all\" id=\"nuRulesAll\" hidden>\n        <ol>\n          <li>标题命中任一关键词：直接完播，不额外等待 AI 研判</li>\n          <li>标题未命中或未填关键词：绑定人设时按人设研判，符合人设也会完播</li>\n          <li>未填标题关键词且未绑人设：正常浏览推荐流</li>\n          <li>设置关键词或人设后，仅对命中视频按比例点赞、收藏；人设判断未确认时不点赞、不收藏</li>\n          <li>观看中按上方全局比例随机复制分享链接（不发布站内动态）</li>\n          <li>遇到直播会自动跳过</li>\n          <li>已赞、已收藏及已有互动记录的作品会跳过对应动作；结果待确认时不自动重复操作</li>\n          <li>遇到操作频繁、账号受限等平台提示会暂停，并记录原因，处理后可手动继续</li>\n          <li>不执行关注、私信、评论回复等获客互动</li>\n          <li>运行过程可在「实况大屏」查看轨迹</li>\n        </ol>\n      </div>\n\n      <!-- 记录 -->\n      <div class=\"card rec\">\n        <div class=\"rec-h\">\n          <span class=\"ic\">≋</span><span class=\"t\">养号记录</span>\n          <div class=\"rec-tabs\" id=\"recTabs\"><button type=\"button\" class=\"on\" data-f=\"all\">全部 <b id=\"cntAll\">0</b></button><button type=\"button\" data-f=\"run\">运行中 <b id=\"cntRun\">0</b></button><button type=\"button\" data-f=\"done\">已完成 <b id=\"cntDone\">0</b></button><button type=\"button\" data-f=\"bad\">有异常 <b id=\"cntBad\">0</b></button></div>\n          <div class=\"ract\"><button class=\"btn danger-ghost\" id=\"recDel\" type=\"button\" disabled>删除选中</button><button class=\"btn text\" id=\"recClear\" type=\"button\">清空记录</button></div>\n        </div>\n        <div class=\"rtab-wrap\">\n          <table class=\"rtab\">\n            <thead><tr><th style=\"width:34px\"><span class=\"ck\" id=\"recAll\"></span></th><th>开始时间</th><th>结束时间（预计 / 实际）</th><th>账号</th><th>总时长</th><th>数量</th><th>状态</th></tr></thead>\n            <tbody id=\"recBody\"></tbody>\n          </table>\n          <div class=\"rec-empty\" id=\"recEmpty\" hidden><b>暂无养号记录</b><span>从上方选择账号并点击「开始养号」后，这里会显示每次养号的时间与账号</span></div>\n        </div>\n      </div>\n      <div class=\"pb-toast\" id=\"nuToast\"></div>\n    </section>\n  </div>\n</div>";
+
+  var ROOT_ID = "ipnu-nu";
+  var root = null, active = false, loaded = false, loading = false, everActive = false;
+  var toastTimer = null, saveTimer = null, savingCfg = false;
+  var invoke = window.ipcRenderer && window.ipcRenderer.invoke;
+  var HUES = [28, 205, 160, 262, 30, 190, 12, 330, 220, 60, 130, 300];
+  var DEFAULT_CFG = { selectedAccounts: [], accountKeywords: {}, durationMin: 120, durationMax: 200, likePercent: 20, collectPercent: 20, sharePercent: 20, stayMin: 10, stayMax: 30 };
+
+  var S = {
+    cfg: clone(DEFAULT_CFG),
+    accounts: [],
+    personas: [], accountPersonas: {},
+    PB: [], PB_MAP: {},
+    tasks: [], records: [], filter: "all", selRecs: {},
+    authFree: false,
+    startedAt: 0,
+    dirty: false,
+    clearArm: 0
+  };
+
+  function $(id) { return root ? root.querySelector("#" + id) : null; }
+  function $$(sel, r) { return Array.prototype.slice.call((r || root || document).querySelectorAll(sel)); }
+  function clone(o) { try { return JSON.parse(JSON.stringify(o)); } catch (e) { return o; } }
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]; }); }
+  function call(ch) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    if (typeof invoke !== "function") return Promise.resolve({ success: false, msg: "桌面桥接尚未就绪" });
+    try { return Promise.resolve(invoke.apply(window.ipcRenderer, [ch].concat(args))); }
+    catch (e) { return Promise.resolve({ success: false, msg: String((e && e.message) || e) }); }
+  }
+  function taskStore() {
+    try {
+      var app = document.querySelector("#app");
+      var pinia = app && app.__vue_app__ && app.__vue_app__.config.globalProperties.$pinia;
+      return (pinia && pinia._s && pinia._s.get("task")) || null;
+    } catch (e) { return null; }
+  }
+  function toArr(x) { return Array.isArray(x) ? x : (x && typeof x === "object" ? Object.keys(x).map(function (k) { return x[k]; }) : []); }
+  function num(v, d) { var n = Number(v); return isFinite(n) ? n : d; }
+  function clampInt(v, lo, hi, d) { var n = Math.round(num(v, d)); return Math.max(lo, Math.min(hi, n)); }
+  function pad2(n) { return n < 10 ? "0" + n : "" + n; }
+  function hueOf(str) {
+    var s = String(str || ""), h = 0;
+    for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return HUES[h % HUES.length];
+  }
+  function hueBg(h) { return "linear-gradient(135deg,hsl(" + h + " 92% 74%),hsl(" + h + " 82% 56%))"; }
+  function toast(msg) {
+    var t = $("nuToast"); if (!t) return;
+    t.textContent = msg; t.classList.add("show");
+    clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.classList.remove("show"); }, 2800);
+  }
+
+  /* ================= 数据转换 ================= */
+  function buildPB(lib) {
+    var inds = (lib && lib.industries) || [], kws = (lib && lib.keywords) || [], cms = (lib && lib.comments) || [];
+    var byKw = {}, byCm = {};
+    kws.forEach(function (k) { var n = k["行业"]; if (!n) return; (byKw[n] = byKw[n] || []).push({ w: String(k["关键词"] || "").trim(), t: String(k["关键词类型"] || "").trim() }); });
+    cms.forEach(function (c) { var n = c["行业"]; if (!n) return; (byCm[n] = byCm[n] || []).push({ t: c["话术类型"], x: c["评论内容"] }); });
+    return inds.map(function (x) {
+      var n = String(x["行业"] || "").trim();
+      return { n: n, kws: (byKw[n] || []).filter(function (k) { return k.w; }), cm: byCm[n] || [] };
+    }).filter(function (x) { return x.n; });
+  }
+  function unwrapLib(resp) {
+    if (!resp) return null;
+    if (Array.isArray(resp.industries)) return resp;
+    if (resp.data && Array.isArray(resp.data.industries)) return resp.data;
+    return null;
+  }
+  function unwrapCfg(resp) {
+    if (!resp) return {};
+    if (resp.config && typeof resp.config === "object") return resp.config;
+    if (resp.data && resp.data.config && typeof resp.data.config === "object") return resp.data.config;
+    return {};
+  }
+  function normalizeCfg(raw) {
+    var c = clone(raw && typeof raw === "object" ? raw : {});
+    delete c.success; delete c.config; delete c.msg; delete c.error; delete c.keys;
+    var out = { selectedAccounts: [], accountKeywords: {} };
+    out.selectedAccounts = (Array.isArray(c.selectedAccounts) ? c.selectedAccounts : []).map(String);
+    var srcKw = (c.accountKeywords && typeof c.accountKeywords === "object" && !Array.isArray(c.accountKeywords)) ? c.accountKeywords : {};
+    for (var k in srcKw) {
+      if (!Object.prototype.hasOwnProperty.call(srcKw, k)) continue;
+      out.accountKeywords[k] = String(srcKw[k] == null ? "" : srcKw[k]).replace(/[\s，,、]+$/, "");
+    }
+    out.selectedAccounts.forEach(function (id) { if (out.accountKeywords[id] == null) out.accountKeywords[id] = ""; });
+    out.durationMin = clampInt(c.durationMin, 1, 480, 120);
+    out.durationMax = clampInt(c.durationMax, 1, 480, 200);
+    out.stayMin = c.stayMin === "" || c.stayMin == null ? 8 : clampInt(c.stayMin, 1, 60, 8);
+    out.stayMax = c.stayMax === "" || c.stayMax == null ? 25 : clampInt(c.stayMax, 1, 60, 25);
+    out.likePercent = clampInt(c.likePercent, 0, 100, 20);
+    out.collectPercent = clampInt(c.collectPercent, 0, 100, 20);
+    out.sharePercent = clampInt(c.sharePercent, 0, 100, 20);
+    return out;
+  }
+  function splitKw(s) { return String(s || "").split(/[,，、\s\n]+/).map(function (x) { return x.trim(); }).filter(Boolean); }
+  function personaById(id) {
+    for (var i = 0; i < S.personas.length; i++) if (S.personas[i].id === id) return S.personas[i];
+    return null;
+  }
+  function personaForAccount(accId) {
+    var pid = S.accountPersonas[accId];
+    if (!pid || pid === "none") return null;
+    return personaById(pid);
+  }
+  function industryOfPersona(p) {
+    if (!p) return null;
+    var cand = String(p.playbookIndustry || p.industry || "").trim();
+    if (cand && S.PB_MAP[cand]) return S.PB_MAP[cand];
+    var id = String(p.id || "");
+    if (id.indexOf("persona_playbook_") === 0) { var g = id.slice("persona_playbook_".length); if (S.PB_MAP[g]) return S.PB_MAP[g]; }
+    var nm = String(p.name || "").trim();
+    if (S.PB_MAP[nm] && /行业获客顾问/.test(String(p.role || ""))) return S.PB_MAP[nm];
+    return null;
+  }
+  function accountById(id) { for (var i = 0; i < S.accounts.length; i++) if (String(S.accounts[i].id) === String(id)) return S.accounts[i]; return null; }
+  function accName(a) { return a ? (a.nickname || a.name || a.remark || ("账号 " + String(a.id).slice(-4))) : "账号"; }
+
+  /* ================= 加载 ================= */
+  function hydrateStoreCfg(cfg) {
+    var st = taskStore();
+    if (!st) return;
+    try {
+      st.nurtureConfig = st.nurtureConfig || {};
+      for (var k in cfg) if (Object.prototype.hasOwnProperty.call(cfg, k)) st.nurtureConfig[k] = Array.isArray(cfg[k]) ? clone(cfg[k]) : (typeof cfg[k] === "object" ? clone(cfg[k]) : cfg[k]);
+    } catch (e) { /* ignore */ }
+  }
+  function loadData() {
+    if (loading) return Promise.resolve();
+    loading = true;
+    var st = taskStore();
+    return Promise.all([
+      call("get-nurture-config"),
+      call("get-playbook-library"),
+      call("get-account-pool"),
+      call("get-self-warmup-tasks")
+    ]).then(function (rs) {
+      var rawCfg = rs[0];
+      if (!rawCfg || typeof rawCfg !== "object" || (!rawCfg.selectedAccounts && !rawCfg.accountKeywords)) {
+        if (st && st.nurtureConfig && (st.nurtureConfig.selectedAccounts || st.nurtureConfig.accountKeywords)) rawCfg = clone(st.nurtureConfig);
+      }
+      S.cfg = normalizeCfg(rawCfg);
+      var lib = unwrapLib(rs[1]);
+      if (lib) { S.PB = buildPB(lib); S.PB_MAP = {}; S.PB.forEach(function (x) { S.PB_MAP[x.n] = x; }); }
+      var accounts = [];
+      if (st && Array.isArray(st.accounts) && st.accounts.length) accounts = st.accounts;
+      if (!accounts.length) {
+        var pool = rs[2];
+        if (Array.isArray(pool)) accounts = pool;
+        else if (pool && Array.isArray(pool.data)) accounts = pool.data;
+      }
+      S.accounts = accounts.filter(function (a) { return a && (a.platform === "douyin" || !a.platform); }).map(function (a) {
+        return { id: String(a.id), platform: a.platform || "douyin", name: a.name || "", nickname: a.nickname || "", remark: a.remark || "", status: a.status || "", proxy: a.proxy || null };
+      });
+      var cfgObj = {};
+      if (st && st.config && Array.isArray(st.config.personas) && st.config.personas.length) cfgObj = st.config;
+      S.personas = (cfgObj.personas || []).map(function (p) { return clone(p); });
+      S.accountPersonas = clone(cfgObj.accountPersonas || {});
+      S.authFree = !!(st && st.authInfo && st.authInfo.isFree);
+      var tasks = rs[3];
+      if (tasks && Array.isArray(tasks.data) && !Array.isArray(tasks)) tasks = tasks.data;
+      S.tasks = Array.isArray(tasks) ? tasks : [];
+      loaded = true;
+      renderAccounts(); renderCfgInputs(); renderRecords(); refreshRuntime();
+    }).catch(function (e) {
+      toast("读取养号配置失败：" + String((e && e.message) || e || "请稍后重试"));
+    }).then(function () { loading = false; });
+  }
+  /* 如果 store 里 config 后到（首次直接打开养号页），补一次 */
+  function reloadPersonasIfNeeded() {
+    if (S.personas.length) return;
+    var st = taskStore();
+    if (st && st.config && Array.isArray(st.config.personas)) {
+      S.personas = st.config.personas.map(function (p) { return clone(p); });
+      S.accountPersonas = clone(st.config.accountPersonas || {});
+      renderAccounts();
+    }
+  }
+
+  /* ================= 账号列表 ================= */
+  function isRunning() {
+    var st = taskStore();
+    return !!st && (st.nurtureStatus === "running" || toArr(st.nurtureRunningTasks).length > 0);
+  }
+  function runningLeadgenIds() {
+    var st = taskStore();
+    return toArr(st && st.runningTasks).filter(function (t) { return t && t.taskMode !== "nurture" && t.taskMode !== "warmup"; }).map(function (t) { return String(t.id); });
+  }
+  function todayMinFor(accId) {
+    var total = 0, now = new Date(), y0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    (S.tasks || []).forEach(function (t) {
+      if (!t || String(t.accountId || "") !== String(accId)) return;
+      var start = parseTime(t.createdAt || t.startedAt) || tsFromId(t.taskId || t.id) || 0;
+      if (start < y0) return;
+      var end = Number(t.endedAt) || parseTime(t.endedAt) || 0;
+      if (start && end && end > start) total += (end - start) / 60000;
+      else total += num(t.nurtureDurationMin, 0);
+    });
+    return Math.round(total);
+  }
+  function kwPbHtml(persona, ind) {
+    if (!persona) {
+      return '<div class="kw-pb-h"><span class="pk off">未绑定人设</span><span>这个账号还没绑定 IP 人设</span><span class="ln"></span><button type="button" class="go" data-go="ip">去绑定 →</button></div>' +
+        '<div class="kw-off-s">不填关键词也没人设时，按推荐流正常浏览；绑定人设后，未命中关键词的视频会按人设研判是否完播。</div>';
+    }
+    if (!ind) {
+      return '<div class="kw-pb-h"><span class="pk off">未关联方案库</span><span>人设「' + esc(persona.name || "") + '」还没关联行业方案</span><span class="ln"></span><button type="button" class="go" data-go="ip">去关联 →</button></div>' +
+        '<div class="kw-off-s">现在只能手填标题关键词；关联行业方案后，这里会出现该行业的高意向关键词，点一下就能填进标题。</div>';
+    }
+    return '<div class="kw-pb-h"><span class="pk">方案库</span><span><em>' + esc(ind.n) + "</em> · 高意向关键词 " + ind.kws.length + ' 个</span><span class="ln"></span><span class="tip">点一下填入标题</span></div>' +
+      '<div class="kw-chips">' + ind.kws.map(function (k) {
+        var w = k.w.replace(/^城市\+/, "");
+        return '<button type="button" class="kwc" data-kw="' + esc(w) + '" title="' + esc((k.t || "") + " · " + k.w) + '"><i></i>' + esc(w) + "</button>";
+      }).join("") + "</div>";
+  }
+  function kwHintHtml(persona, ind, hasKw) {
+    if (!persona) return "<span>关键词和人设都没设时，按推荐流正常浏览、随机互动。</span>";
+    if (!ind) return "<span>这个人设没关联行业方案，关键词只能手填；命中直接完播，否则按人设研判。</span>";
+    if (!hasKw) return "<span>还没填关键词：当前按人设<b>「" + esc(persona.name || "") + "」</b>研判；点上方方案库词加入标题后，命中即完播，更稳。</span>";
+    return "<span>命中任一关键词 → 直接完播，不等 AI 研判；都不命中 → 按人设<b>「" + esc(persona.name || "") + "」</b>研判，符合也完播。</span>";
+  }
+  function renderAccounts() {
+    var box = $("nuAccList"); if (!box) return;
+    var running = isRunning();
+    var lead = runningLeadgenIds();
+    S.accounts.forEach(function (a) { if (S.cfg.accountKeywords[a.id] == null) S.cfg.accountKeywords[a.id] = ""; });
+    if (!S.accounts.length) {
+      box.innerHTML = '<div class="empty-acc">暂无抖音账号，请先在账号池中添加并登录<br><button type="button" class="btn primary sm" data-nav="账号池">前往账号池</button></div>';
+      syncSelCnt(); return;
+    }
+    box.innerHTML = S.accounts.map(function (a) {
+      var sel = S.cfg.selectedAccounts.indexOf(a.id) >= 0;
+      var dis = running || lead.indexOf(a.id) >= 0;
+      var persona = personaForAccount(a.id);
+      var ind = industryOfPersona(persona);
+      var keywords = S.cfg.accountKeywords[a.id] || "";
+      var online = a.status === "online";
+      var chip = persona
+        ? '<span class="chip violet"><i></i>人设 · ' + esc(persona.name || "未命名") + (ind ? '<span class="pbsrc">方案库</span>' : "") + "</span>"
+        : (lead.indexOf(a.id) >= 0 ? '<span class="chip amber"><i></i>正在获客 · 暂不可选</span>' : '<span class="chip">未绑定人设</span>');
+      if (running && sel) chip = '<span class="chip violet"><i></i>' + (persona ? "人设 · " + esc(persona.name || "") + (ind ? '<span class="pbsrc">方案库</span>' : "") : "未绑定人设") + "</span>";
+      var sub = sel && !dis ? (
+        '<div class="asub">' +
+          '<div class="kw-row"><label>标题关键词</label><input class="inp kw-inp" value="' + esc(keywords) + '" placeholder="' + (ind ? "从下方方案库关键词点选，或自己填" : (persona ? "选填，多个用逗号隔开" : "选填，如：好物开箱, 平价好物")) + '" spellcheck="false"' + (running ? " disabled" : "") + "></div>" +
+          '<div class="kw-pb' + (!persona || !ind ? " off" : "") + '" data-pb-for="' + a.id + '">' + kwPbHtml(persona, ind) + "</div>" +
+          '<div class="kw-hint">' + kwHintHtml(persona, ind, !!keywords.trim()) + "</div>" +
+        "</div>"
+      ) : "";
+      return '<div class="arow' + (sel ? " on" : "") + (dis ? " dis" : "") + (running ? " locked" : "") + '" data-acc="' + esc(a.id) + '">' +
+          '<span class="ck">' + (sel ? "✓" : "") + "</span>" +
+          '<span class="av" style="background:' + hueBg(hueOf(a.id)) + '">' + esc(String(accName(a)).slice(0, 1)) + "</span>" +
+          '<div class="am"><div class="an">' + esc(accName(a)) + (a.name && a.nickname && a.name !== a.nickname ? " <em>" + esc(a.name) + "</em>" : "") + "</div>" +
+          '<div class="as' + (online ? "" : " off") + '"><i></i>' + (online ? "在线" : "离线") + " · 抖音" + (persona ? " · 今日已养 " + todayMinFor(a.id) + " 分钟" : " · 未绑定人设") + "</div></div>" +
+          '<div class="aright">' + chip + "</div>" +
+        "</div>" + sub;
+    }).join("");
+    // 恢复关键词 chips 的已选高亮
+    $$(".asub", box).forEach(function (sub) { syncKw(sub); });
+    syncSelCnt();
+  }
+  function syncSelCnt() {
+    var el = $("nuSelCnt"); if (!el) return;
+    var n = S.cfg.selectedAccounts.filter(function (id) { return !!accountById(id); }).length;
+    el.textContent = "已选 " + n + " 个";
+  }
+  function syncKw(sub) {
+    var inp = sub.querySelector(".kw-inp"); if (!inp) return;
+    var v = inp.value || "";
+    $$(".kwc", sub).forEach(function (c) { c.classList.toggle("used", v.indexOf(c.getAttribute("data-kw")) >= 0); });
+  }
+  function refillHintFor(accId) {
+    var row = root.querySelector('.arow[data-acc="' + accId + '"]');
+    var sub = row && row.nextElementSibling;
+    if (!sub || !sub.classList.contains("asub")) return;
+    var hint = sub.querySelector(".kw-hint");
+    var inp = sub.querySelector(".kw-inp");
+    if (hint) hint.innerHTML = kwHintHtml(personaForAccount(accId), industryOfPersona(personaForAccount(accId)), !!(inp && inp.value || "").trim());
+  }
+
+  /* ================= 节奏配置 ================= */
+  function renderCfgInputs() {
+    var c = S.cfg;
+    $("durMin").value = c.durationMin; $("durMax").value = c.durationMax;
+    $("stayMin").value = c.stayMin; $("stayMax").value = c.stayMax;
+    $("likePct").value = c.likePercent; $("collectPct").value = c.collectPercent; $("sharePct").value = c.sharePercent;
+    syncBars(); syncPresets(); syncLocked();
+  }
+  function syncBars() {
+    var c = S.cfg;
+    var d = $("durDual");
+    if (d) {
+      var lo = Math.max(0, Math.min(480, num(c.durationMin, 0))), hi = Math.max(0, Math.min(480, num(c.durationMax, 0)));
+      var l = (lo / 480 * 100), r = 100 - (hi / 480 * 100);
+      d.querySelector("i").style.left = l + "%"; d.querySelector("i").style.right = Math.max(0, r) + "%";
+      var bs = d.querySelectorAll("b"); bs[0].style.left = l + "%"; bs[1].style.left = Math.min(100, hi / 480 * 100) + "%";
+    }
+    var s = $("stayDual");
+    if (s) {
+      var slo = Math.max(1, Math.min(60, num(c.stayMin, 8))), shi = Math.max(1, Math.min(60, num(c.stayMax, 25)));
+      var sl = ((slo - 1) / 59 * 100), sr = 100 - ((shi - 1) / 59 * 100);
+      s.querySelector("i").style.left = sl + "%"; s.querySelector("i").style.right = Math.max(0, sr) + "%";
+      var sb = s.querySelectorAll("b"); sb[0].style.left = sl + "%"; sb[1].style.left = Math.min(100, (shi - 1) / 59 * 100) + "%";
+    }
+    $("likeBar").style.width = clampInt(c.likePercent, 0, 100, 0) + "%";
+    $("collectBar").style.width = clampInt(c.collectPercent, 0, 100, 0) + "%";
+    $("shareBar").style.width = clampInt(c.sharePercent, 0, 100, 0) + "%";
+  }
+  function syncPresets() {
+    $$(".presets").forEach(function (g) {
+      var grp = g.getAttribute("data-group");
+      $$("button", g).forEach(function (b) {
+        var a = +b.getAttribute("data-a"), c = +b.getAttribute("data-b");
+        var on = grp === "dur" ? (+S.cfg.durationMin === a && +S.cfg.durationMax === c) : (+S.cfg.stayMin === a && +S.cfg.stayMax === c);
+        b.classList.toggle("on", on);
+      });
+    });
+  }
+  function syncLocked() {
+    var running = isRunning();
+    $$(".rblock").forEach(function (b) { b.classList.toggle("locked", running); });
+    ["durMin", "durMax", "stayMin", "stayMax", "likePct", "collectPct", "sharePct"].forEach(function (id) { var el = $(id); if (el) el.disabled = running; });
+    $$(".presets button").forEach(function (b) { b.disabled = running; });
+    var btn = $("nuRunBtn");
+    if (btn) {
+      var hasSel = S.cfg.selectedAccounts.some(function (id) { return !!accountById(id); });
+      var valid = hasSel && S.cfg.durationMin > 0 && S.cfg.durationMax > 0 && S.cfg.durationMin <= S.cfg.durationMax;
+      btn.disabled = !running && !valid;
+      btn.classList.toggle("stop", running);
+    }
+  }
+  function scheduleSave() {
+    S.dirty = true;
+    var el = $("nuSaveState");
+    if (el) { el.textContent = "保存中…"; el.style.color = "#ffd28a"; }
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () { saveCfgNow(); }, 450);
+  }
+  function saveCfgNow() {
+    if (savingCfg) return Promise.resolve({ success: true });
+    savingCfg = true;
+    S.cfg = normalizeCfg(S.cfg);
+    var payload = clone(S.cfg);
+    hydrateStoreCfg(payload);
+    return call("save-nurture-config", payload).then(function (r) {
+      var el = $("nuSaveState");
+      if (r && r.success === false) {
+        if (el) { el.textContent = "保存失败，点击重试"; el.style.color = "#ffb3b3"; }
+        return r;
+      }
+      S.dirty = false;
+      if (el) { el.textContent = "修改后自动保存 ✓"; el.style.color = "#7be8b6"; }
+      return r;
+    }).catch(function () {
+      var el = $("nuSaveState");
+      if (el) { el.textContent = "保存失败，点击重试"; el.style.color = "#ffb3b3"; }
+      return { success: false };
+    }).then(function (r) { savingCfg = false; return r; });
+  }
+
+  /* ================= 运行面板 ================= */
+  function pctOf(s) {
+    var rem = Number(s && s.nurtureRemainingMin), tot = Number(s && s.nurtureTotalMin);
+    if (isFinite(rem) && isFinite(tot) && tot > 0) return Math.max(0, Math.min(100, Math.round((1 - rem / tot) * 100)));
+    return 0;
+  }
+  function tsFromId(id) {
+    var m = String(id || "").match(/_(\d{13})$/);
+    return m ? Number(m[1]) : 0;
+  }
+  function parseTime(v) {
+    if (v == null || v === "") return 0;
+    if (typeof v === "number") return v;
+    var n = Number(v); if (isFinite(n) && n > 1e11) return n;
+    var t = Date.parse(String(v));
+    if (isFinite(t)) return t;
+    var m = String(v).match(/(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/);
+    if (m) return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)).getTime();
+    return 0;
+  }
+  function fmtHM(ts) { if (!ts) return "—"; var d = new Date(ts); return pad2(d.getHours()) + ":" + pad2(d.getMinutes()); }
+  function fmtMD(ts) { if (!ts) return "—"; var d = new Date(ts); return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()); }
+  function dayLabel(ts) {
+    if (!ts) return "";
+    var d = new Date(ts), now = new Date();
+    var d0 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    var n0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    var diff = Math.round((n0 - d0) / 86400000);
+    if (diff === 0) return "今天";
+    if (diff === 1) return "昨天";
+    if (diff === 2) return "前天";
+    if (diff > 2) return diff + " 天前";
+    return "";
+  }
+  function fmtDur(ms) {
+    var sec = Math.max(0, Math.floor(ms / 1000));
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (h > 0) return h + " 小时 " + m + " 分";
+    if (m > 0) return m + " 分 " + s + " 秒";
+    return s + " 秒";
+  }
+  function setText(id, v) { var el = $(id); if (el && el.textContent !== String(v)) el.textContent = String(v); }
+
+  function runtimeSnapshot() {
+    var st = taskStore();
+    var running = toArr(st && st.nurtureRunningTasks);
+    var stats = (st && st.accountStats) || {};
+    var live = [], paused = [];
+    running.forEach(function (t) {
+      if (!t) return;
+      var sid = String(t.id || t.accountId || "");
+      var s = stats[sid] || {};
+      var isPaused = !!(s.nurtureSafetyPaused || s.nurtureLeaseWaiting);
+      var item = { t: t, s: s, id: sid, isPaused: isPaused };
+      if (isPaused) paused.push(item); else live.push(item);
+    });
+    var all = live.concat(paused);
+    var sum = { videos: 0, likes: 0, collects: 0, links: 0 };
+    all.forEach(function (x) {
+      var s = x.s || {};
+      sum.videos += num(s.videos, 0);
+      sum.likes += num(s.likes != null ? s.likes : s.liked, 0);
+      sum.collects += num(s.collections != null ? s.collections : (s.collects != null ? s.collects : s.collects), 0);
+      sum.links += num(s.linksCopied != null ? s.linksCopied : (s.shares != null ? s.shares : s.profileShares), 0);
+    });
+    return { st: st, running: running, all: all, live: live, paused: paused, sum: sum };
+  }
+  function refreshRuntime() {
+    if (!root || !loaded) return;
+    reloadPersonasIfNeeded();
+    var snap = runtimeSnapshot();
+    var appEl = $("nuApp");
+    var state = !snap.running.length ? "idle" : (snap.live.length ? "run" : "pause");
+    appEl.classList.toggle("nu-running", state === "run");
+    appEl.classList.toggle("nu-paused", state === "pause");
+    var isRunNow = snap.running.length > 0;
+    if (S._wasRunning !== isRunNow) { S._wasRunning = isRunNow; renderAccounts(); }
+    syncLocked();
+
+    setText("nuPillRun", "运行中 · " + snap.live.length + " 个账号养号中" + (snap.paused.length ? " · " + snap.paused.length + " 个暂停" : ""));
+    setText("nuPillPause", "部分暂停 · " + snap.paused.length + " 个账号待处理");
+    setText("heroTxtRun", snap.live.length + " 个账号正在养号" + (snap.paused.length ? " · " + snap.paused.length + " 个暂停" : ""));
+    setText("heroTxtPause", snap.paused.length + " 个账号被平台限制暂停");
+
+    // 运行时长 / 预计结束
+    var now = Date.now();
+    var starts = snap.all.map(function (x) { return tsFromId(x.t.taskId) || S.startedAt || now; });
+    var minStart = starts.length ? Math.min.apply(null, starts) : 0;
+    var ends = snap.all.map(function (x, i) { return starts[i] + num(x.t.durationMax, S.cfg.durationMax) * 60000; });
+    var maxEnd = ends.length ? Math.max.apply(null, ends) : 0;
+    var subRun = $("heroSubRun");
+    if (subRun) {
+      var html = "已运行 <b class=\"num\" style=\"color:#d6e7fa;font-weight:600\">" + esc(fmtDur(now - minStart)) + "</b> · 预计 " + esc(fmtHM(maxEnd)) + " 全部结束";
+      if (subRun.innerHTML !== html) subRun.innerHTML = html;
+    }
+    setText("hsLive", snap.live.length);
+    setText("hsAvail", "/ " + S.accounts.length + " 个可用");
+    var lead = runningLeadgenIds().length;
+    setText("hsLiveSub", snap.paused.length ? "还有 " + snap.paused.length + " 个账号暂停中" : (lead ? "还有 " + lead + " 个账号正在获客" : (snap.running.length ? "全部账号正常养号中" : ("可用抖音账号 " + S.accounts.length + " 个"))));
+    setText("hsVideos", snap.sum.videos);
+    setText("hsInter", snap.sum.likes + snap.sum.collects + snap.sum.links);
+    setText("hsLike", snap.sum.likes); setText("hsCollect", snap.sum.collects); setText("hsLink", snap.sum.links);
+    setText("hsEnd", fmtHM(maxEnd));
+    setText("hsDurSub", "随机总时长 " + S.cfg.durationMin + " ~ " + S.cfg.durationMax + " 分钟");
+    // 今天累计浏览：服务器记录今日 watched + 当前运行浏览
+    var todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
+    var todayWatched = 0;
+    (S.tasks || []).forEach(function (t) {
+      var stt = parseTime(t.createdAt || t.startedAt) || tsFromId(t.taskId || t.id) || 0;
+      if (stt >= todayStart.getTime() && t.stats) todayWatched += num(t.stats.watched || t.stats.videos, 0);
+    });
+    todayWatched = Math.max(todayWatched, snap.sum.videos);
+    setText("hsToday", todayWatched);
+
+    // 进度行
+    var rowsHtml = snap.all.map(function (x) {
+      var t = x.t, s = x.s || {};
+      var nm = t.nickname || t.name || accName(accountById(x.id)) || x.id;
+      var pct = pctOf(s);
+      var action = s.action || (s.videos ? "正在看第 " + s.videos + " 个视频" : "养号初始化…");
+      var stPaused = "已暂停 · <b style=\"color:#ffd28a\">" + esc(s.nurtureSafetyReason || (s.nurtureLeaseWaiting ? "等待连接恢复" : "操作频繁")) + "</b>，等待处理";
+      return '<div class="hp-row' + (x.isPaused ? " paused" : "") + '"><span class="nm">' + esc(nm) + '</span><div class="bar' + (x.isPaused ? " amber" : "") + '"><i style="width:' + pct + '%"></i></div><span class="pc">' + pct + "%</span>" +
+        '<span class="st' + (x.isPaused ? " st-warn" : "") + '">' + (x.isPaused ? stPaused : esc(action)) + "</span>" +
+        (x.isPaused ? '<button class="pact" type="button" data-resume="' + esc(t.taskId || "") + '" data-acc="' + esc(x.id) + '">▶ 处理后继续</button>' : "") + "</div>";
+    }).join("");
+    var prog = $("nuProgRows");
+    if (prog && prog.innerHTML !== rowsHtml) prog.innerHTML = rowsHtml;
+
+    // 频率接口更新记录表（仅当有运行任务时轻量刷新）
+    var r = recomputeRecords();
+    if (r.changed) renderRecords();
+  }
+
+  /* ================= 养号记录 ================= */
+  function mapServerStatus(stt) {
+    stt = String(stt || "").toLowerCase();
+    if (stt === "completed" || stt === "done" || stt === "success") return { key: "done", cls: "done", label: "已完成" };
+    if (stt === "running" || stt === "active" || stt === "queued") return { key: "run", cls: "run", label: "运行中" };
+    if (stt === "stopped" || stt === "cancelled" || stt === "canceled") return { key: "stop", cls: "stop", label: "已停止" };
+    if (stt === "failed" || stt === "error") return { key: "fail", cls: "fail", label: "执行失败" };
+    if (stt === "ready" || stt === "pending") return { key: "stop", cls: "stop", label: "已停止 · 未开始" };
+    return { key: "fail", cls: "fail", label: stt || "未知状态" };
+  }
+  var _recSig = "";
+  function recomputeRecords() {
+    var st = taskStore();
+    var running = toArr(st && st.nurtureRunningTasks);
+    var stats = (st && st.accountStats) || {};
+    var rows = [];
+    var seenIds = {};
+    // 1) 运行时任务（实时进度）
+    running.forEach(function (t) {
+      if (!t) return;
+      var id = String(t.taskId || "");
+      var sid = String(t.id || t.accountId || "");
+      if (!id) return;
+      seenIds[id] = 1;
+      var s = stats[sid] || {};
+      var isPaused = !!(s.nurtureSafetyPaused || s.nurtureLeaseWaiting);
+      var start = tsFromId(id) || S.startedAt || Date.now();
+      var dmax = num(t.durationMax, S.cfg.durationMax), dmin = num(t.durationMin, S.cfg.durationMin);
+      rows.push({
+        id: id, source: "runtime", start: start, end: 0, expectEnd: start + dmax * 60000,
+        dmin: dmin, dmax: dmax, accounts: [{ id: sid, name: t.nickname || t.name || accName(accountById(sid)) }],
+        statusKey: "run", statusCls: isPaused ? "fail" : "run", statusLabel: isPaused ? "已暂停 · " + (s.nurtureSafetyReason || "操作频繁") : "运行中",
+        pct: pctOf(s), running: true
+      });
+    });
+    // 2) 服务端历史任务
+    (S.tasks || []).forEach(function (t) {
+      if (!t) return;
+      var id = String(t.taskId || t.id || "");
+      if (!id) return;
+      var isNur = t.taskMode === "nurture" || id.indexOf("nurture_") === 0;
+      if (!isNur || seenIds[id]) return;
+      if (!t.taskId && !t.nurtureKeywords && !t.nurturePersona && t.taskMode !== "nurture") return;
+      seenIds[id] = 1;
+      var m = mapServerStatus(t.status);
+      var start = parseTime(t.createdAt || t.startedAt) || tsFromId(id) || 0;
+      var end = Number(t.endedAt) || parseTime(t.endedAt) || 0;
+      var dmin = num(t.nurtureDurationMin, 0), dmax = num(t.nurtureDurationMax, 0);
+      if (!dmin && !dmax) { dmin = S.cfg.durationMin; dmax = S.cfg.durationMax; }
+      var nm = t.nickname || t.name || (t.accountId ? accName(accountById(t.accountId)) : "账号");
+      rows.push({
+        id: id, source: "server", start: start, end: end, expectEnd: start ? start + dmax * 60000 : 0,
+        dmin: dmin, dmax: dmax, accounts: [{ id: String(t.accountId || id), name: nm }],
+        statusKey: m.key, statusCls: m.cls, statusLabel: m.label + (t.endReason && /manual|user|stop/i.test(String(t.endReason)) && m.key === "stop" ? " · 手动结束" : ""),
+        pct: 0, running: false
+      });
+    });
+    // 3) 本地历史（服务端没有时兜底，避免重复）
+    var locals = toArr(st && st.nurtureHistory);
+    locals.forEach(function (h, i) {
+      if (!h) return;
+      var lid = "local_" + (h.id || i);
+      if (seenIds[lid]) return;
+      var start = parseTime(h.startedAt) || parseTime(h.time) || 0;
+      var end = parseTime(h.endedAt) || parseTime(h.actualEnd) || parseTime(h.endTime) || 0;
+      var accStr = String(h.accounts || "");
+      var dup = rows.some(function (r) { return start && r.start && Math.abs(r.start - start) < 180000 && (r.accounts[0].name === accStr || accStr.indexOf(r.accounts[0].name) >= 0); });
+      if (dup) return;
+      seenIds[lid] = 1;
+      var names = accStr.split(/[、,，]/).map(function (x) { return x.trim(); }).filter(Boolean);
+      rows.push({
+        id: lid, source: "local", start: start, end: end, expectEnd: start && h.durationMax ? start + num(h.durationMax, 0) * 60000 : 0,
+        dmin: num(h.durationMin, 0), dmax: num(h.durationMax, 0),
+        accounts: (names.length ? names : ["账号"]).map(function (n) { return { id: n, name: n }; }),
+        statusKey: h.endedAt || h.actualEnd ? "done" : (h.endTime ? "done" : "stop"), statusCls: h.endedAt || h.actualEnd ? "done" : "stop",
+        statusLabel: h.endedAt || h.actualEnd ? "已完成" : "已停止", pct: 0, running: false
+      });
+    });
+    rows.sort(function (a, b) { return (b.running ? 1 : 0) - (a.running ? 1 : 0) || b.start - a.start; });
+    var sig = rows.map(function (r) { return [r.id, r.statusKey, r.statusLabel, r.pct, r.end, r.start, r.accounts.map(function (a) { return a.name; }).join("|")].join(":"); }).join(";") + "|" + S.filter + "|" + Object.keys(S.selRecs).join(",");
+    var changed = sig !== _recSig;
+    _recSig = sig;
+    S.records = rows;
+    return { changed: changed };
+  }
+  function renderRecords() {
+    var rows = S.records || [];
+    var counts = { all: rows.length, run: 0, done: 0, bad: 0 };
+    rows.forEach(function (r) { if (r.statusKey === "run") counts.run++; else if (r.statusKey === "done") counts.done++; else if (r.statusKey === "fail") counts.bad++; });
+    setText("cntAll", counts.all); setText("cntRun", counts.run); setText("cntDone", counts.done); setText("cntBad", counts.bad);
+    $$("#recTabs button").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-f") === S.filter); });
+    var list = rows.filter(function (r) {
+      if (S.filter === "all") return true;
+      if (S.filter === "run") return r.statusKey === "run";
+      if (S.filter === "done") return r.statusKey === "done";
+      if (S.filter === "bad") return r.statusKey === "fail";
+      return true;
+    });
+    var body = $("recBody"), empty = $("recEmpty");
+    if (!list.length) {
+      body.innerHTML = "";
+      empty.hidden = false;
+      empty.innerHTML = "<b>" + (rows.length ? "当前筛选下没有记录" : "暂无养号记录") + "</b><span>" + (rows.length ? "切换上方筛选查看其他记录" : "从上方选择账号并点击「开始养号」后，这里会显示每次养号的时间与账号") + "</span>";
+    } else {
+      empty.hidden = true;
+      body.innerHTML = list.map(function (r) {
+        var avs = r.accounts.slice(0, 3).map(function (a) { return '<span class="av" style="background:' + hueBg(hueOf(a.id || a.name)) + '">' + esc(String(a.name || "账").slice(0, 1)) + "</span>"; }).join("");
+        var endHtml = "";
+        if (r.running) endHtml = '<div class="t2 act"><b>预计</b> ' + esc(fmtHM(r.expectEnd)) + "</div>";
+        else {
+          if (r.expectEnd) endHtml += '<div class="t2 act"><b>预计</b> ' + esc(fmtHM(r.expectEnd)) + "</div>";
+          if (r.end) endHtml += '<div class="t2 act"><b>实际</b> ' + esc(fmtHM(r.end)) + "</div>";
+          if (!endHtml) endHtml = '<div class="t2">—</div>';
+        }
+        var statusHtml = '<span class="status ' + r.statusCls + '"><i></i>' + esc(r.statusLabel) + (r.running && r.pct ? " " + r.pct + "%" : "") + "</span>" +
+          (r.running ? '<div class="mini-bar"><i style="width:' + (r.pct || 0) + '%"></i></div>' : "");
+        return '<tr class="' + (r.running ? "run" : "") + '" data-rec="' + esc(r.id) + '">' +
+          '<td><span class="ck' + (S.selRecs[r.id] ? " on" : "") + '" data-check="' + esc(r.id) + '">' + (S.selRecs[r.id] ? "✓" : "") + "</span></td>" +
+          "<td>" + esc(fmtMD(r.start)) + '<div class="t2">' + esc(dayLabel(r.start)) + "</div></td>" +
+          "<td>" + endHtml + "</td>" +
+          '<td><div class="acc-stack">' + avs + '<span class="an">' + esc(r.accounts.map(function (a) { return a.name; }).join("、")) + "</span></div></td>" +
+          '<td class="num">' + (r.dmin || r.dmax ? esc(r.dmin + " ~ " + r.dmax + " 分钟") : "—") + "</td>" +
+          "<td>" + r.accounts.length + " 个账号</td>" +
+          "<td>" + statusHtml + "</td></tr>";
+      }).join("");
+    }
+    // 全选态
+    var allEl = $("recAll");
+    var selCount = Object.keys(S.selRecs).length;
+    if (allEl) {
+      allEl.classList.toggle("on", selCount > 0 && list.length > 0 && list.every(function (r) { return S.selRecs[r.id]; }));
+      allEl.textContent = allEl.classList.contains("on") ? "✓" : "";
+    }
+    var del = $("recDel"); if (del) del.disabled = selCount === 0;
+    var clr = $("recClear"); if (clr) { clr.disabled = rows.length === 0; if (Date.now() > S.clearArm) clr.textContent = "清空记录"; }
+  }
+  function refreshRecords() {
+    return call("get-self-warmup-tasks").then(function (tasks) {
+      if (tasks && Array.isArray(tasks.data) && !Array.isArray(tasks)) tasks = tasks.data;
+      if (Array.isArray(tasks)) S.tasks = tasks;
+      recomputeRecords(); renderRecords();
+    }).catch(function () { /* 静默 */ });
+  }
+  function deleteRecords(ids, localIds) {
+    var serverIds = ids.filter(function (id) { return String(id).indexOf("local_") !== 0; });
+    var locIds = localIds || [];
+    var st = taskStore();
+    var jobs = [];
+    if (serverIds.length) {
+      jobs.push(call("delete-self-warmup-tasks", serverIds).then(function (r) {
+        if (r && r.success === false) { toast((r && (r.error || r.message)) || "删除失败，请重试"); return false; }
+        if (r && r.partial && r.message) toast(r.message);
+        return true;
+      }));
+    }
+    if (locIds.length && st && typeof st.removeNurtureRecords === "function") {
+      try { st.removeNurtureRecords(locIds); } catch (e) { /* ignore */ }
+    }
+    return Promise.all(jobs).then(function () {
+      ids.forEach(function (id) { delete S.selRecs[id]; });
+      return refreshRecords();
+    });
+  }
+
+  /* ================= 开始 / 停止 ================= */
+  function buildTask(acc, n, e) {
+    var kwStr = S.cfg.accountKeywords[acc.id] || "";
+    var kws = splitKw(kwStr);
+    var persona = personaForAccount(acc.id);
+    var strategy = persona ? "persona" : (kws.length ? "title_keywords" : "recommend");
+    var lo = clampInt(S.cfg.stayMin, 1, 60, 8), hi = clampInt(S.cfg.stayMax, 1, 60, 25);
+    if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
+    var st = taskStore();
+    var auth = (st && st.authInfo) || {};
+    return {
+      taskId: "nurture_" + acc.id + "_" + Date.now(), taskMode: "nurture", accountId: acc.id, platform: acc.platform || "douyin",
+      name: acc.name || "", nickname: acc.nickname || "", proxy: acc.proxy || { enabled: false, type: "http", host: "", port: "", username: "", password: "" },
+      nurtureDurationMin: n, nurtureDurationMax: e, nurtureKeywords: kws, nurtureTitleKeywords: kws,
+      nurtureStrategy: strategy, nurturePersonaName: (persona && persona.name) || "", nurturePersona: persona ? clone(persona) : null,
+      nurtureLikePercent: clampInt(S.cfg.likePercent, 0, 100, 10), nurtureCollectPercent: clampInt(S.cfg.collectPercent, 0, 100, 10), nurtureSharePercent: clampInt(S.cfg.sharePercent, 0, 100, 10),
+      keywords: kws.join(","), stayMin: lo, stayMax: hi,
+      enableLike: false, enableComment: false, enableFollow: false, enableDM: false, enableWarmup: false, enableVideoComment: false, aiReplyMode: false,
+      videoSources: ["recommend"], viewKey: (acc.platform || "douyin") + "_" + acc.id,
+      isFree: !!auth.isFree, isTrial: !!auth.isTrial
+    };
+  }
+  function startNurture() {
+    var st = taskStore();
+    if (!st) { toast("任务数据尚未就绪，请稍后重试"); return; }
+    if (st.authInfo && st.authInfo.isFree) { toast("当前未激活专业版，请激活专业版后使用养号功能"); return; }
+    var accs = S.cfg.selectedAccounts.map(accountById).filter(Boolean);
+    if (!accs.length) { toast("请先勾选要养的账号"); return; }
+    var n = parseInt(S.cfg.durationMin, 10) || 60, e = parseInt(S.cfg.durationMax, 10) || 120;
+    if (n > e) { toast("最小时长不能大于最大时长"); return; }
+    var btn = $("nuRunBtn"); if (btn) btn.disabled = true;
+    saveCfgNow().then(function (saved) {
+      if (!saved || saved.success !== true) { toast((saved && (saved.error || saved.msg)) || "养号配置保存失败"); return null; }
+      return runStart(accs, n, e, st);
+    }).catch(function (err) { toast("启动失败：" + String((err && err.message) || err)); }).then(function () { syncLocked(); refreshRuntime(); });
+  }
+  function runStart(accs, n, e, st) {
+    // 确保 Pinia 里的 nurtureRunningTasks 是数组
+    if (!Array.isArray(st.nurtureRunningTasks)) { try { st.nurtureRunningTasks = toArr(st.nurtureRunningTasks); } catch (err) { /* ignore */ } }
+    var runningArr = toArr(st.nurtureRunningTasks);
+    if (!Array.isArray(st.nurtureRunningTasks)) {
+      try { st.nurtureRunningTasks = runningArr; } catch (err2) { /* ignore */ }
+    }
+    var leadIds = runningLeadgenIds();
+    var started = 0, lastErr = "", startedNames = [];
+    var tasks = [];
+    accs.forEach(function (acc) {
+      if (leadIds.indexOf(acc.id) >= 0) { toast((accName(acc)) + " 正在获客，已跳过"); return; }
+      if (runningArr.some(function (t) { return t && String(t.id) === acc.id; })) return;
+      tasks.push({ acc: acc, task: buildTask(acc, n, e) });
+    });
+    if (!tasks.length) { toast("没有可启动的账号，请检查是否与其他任务冲突"); return null; }
+    S.startedAt = Date.now();
+    var chain = Promise.resolve();
+    tasks.forEach(function (x) {
+      chain = chain.then(function () {
+        var acc = x.acc, T = x.task;
+        try {
+          st.accountStats[acc.id] = { videos: 0, likes: 0, replies: 0, follows: 0, messages: 0, status: "running", action: "养号初始化...", taskKind: "nurture" };
+          if (typeof st.clearAccountLogs === "function") st.clearAccountLogs(acc.id);
+          var kwsTxt = splitKw(T.keywords).slice(0, 3).join("、");
+          var ie = T.nurtureStrategy === "persona" && T.nurturePersonaName ? "标题命中或符合人设「" + T.nurturePersonaName + "」时完播" : (T.nurtureTitleKeywords.length ? "标题命中关键词时完播" : "正常浏览推荐流");
+          if (typeof st.addAccountLog === "function") st.addAccountLog(acc.id, "养号启动：" + n + "~" + e + " 分钟，推荐流养号，" + ie + "，标题关键词：" + (kwsTxt || "未设置"));
+          runningArr.push({ id: acc.id, taskId: T.taskId, viewKey: T.viewKey, platform: acc.platform, name: acc.name, nickname: acc.nickname, taskKind: "nurture", durationMin: n, durationMax: e });
+        } catch (e1) { /* ignore store glitches */ }
+        return call("start-task", T).then(function (receipt) {
+          if (!receipt || receipt.success !== true) {
+            lastErr = (receipt && (receipt.error || receipt.msg)) || "养号启动失败";
+            try { if (typeof st.removeNurtureRunningTask === "function") st.removeNurtureRunningTask(T.taskId); } catch (e2) { /* ignore */ }
+            try { st.accountStats[acc.id] = Object.assign({}, st.accountStats[acc.id], { status: "finished", action: lastErr }); } catch (e3) { /* ignore */ }
+            toast((accName(acc)) + "：" + lastErr);
+            return;
+          }
+          started++; startedNames.push(accName(acc));
+        }).catch(function (err) {
+          lastErr = String((err && err.message) || err || "养号启动失败");
+          try { if (typeof st.removeNurtureRunningTask === "function") st.removeNurtureRunningTask(T.taskId); } catch (e2) { /* ignore */ }
+          toast((accName(acc)) + "：" + lastErr);
+        });
+      });
+    });
+    return chain.then(function () {
+      if (started === 0) { toast(lastErr || "没有可启动的账号，请检查是否与其他任务冲突"); return; }
+      var f = new Date(), nowStr = f.toLocaleString("zh-CN", { hour: false, hour12: false });
+      var endStr = new Date(f.getTime() + e * 60000).toLocaleString("zh-CN", { hour12: false });
+      try { if (typeof st.addNurtureRecord === "function") st.addNurtureRecord({ time: nowStr, endTime: endStr, accounts: startedNames.join("、"), durationMin: n, durationMax: e, startedCount: started }); } catch (e4) { /* ignore */ }
+      try { if (window.ipcRenderer && typeof window.ipcRenderer.send === "function") window.ipcRenderer.send("set-views-visible", false); } catch (e5) { /* ignore */ }
+      try { if (typeof st.setNurtureStatus === "function") st.setNurtureStatus("running"); } catch (e6) { /* ignore */ }
+      toast("已启动 " + started + " 个账号养号，可在「实况大屏」查看进度");
+    });
+  }
+  function stopNurture() {
+    var st = taskStore(); if (!st) return;
+    var runningArr = toArr(st.nurtureRunningTasks);
+    runningArr.forEach(function (r) {
+      if (r && r.taskId) {
+        try {
+          if (window.ipcRenderer && typeof window.ipcRenderer.send === "function") window.ipcRenderer.send("stop-task", { taskId: r.taskId });
+          else call("stop-task", { taskId: r.taskId });
+        } catch (e) { /* ignore */ }
+      }
+    });
+    try { if (typeof st.clearNurtureRunningTasks === "function") st.clearNurtureRunningTasks(); } catch (e1) { /* ignore */ }
+    try { if (typeof st.setNurtureStatus === "function") st.setNurtureStatus("idle"); } catch (e2) { /* ignore */ }
+    try { if (typeof st.setLastNurtureRecordActualEnd === "function") st.setLastNurtureRecordActualEnd(new Date().toLocaleString("zh-CN", { hour12: false })); } catch (e3) { /* ignore */ }
+    toast("养号任务已停止");
+    setTimeout(function () { refreshRuntime(); refreshRecords(); }, 400);
+  }
+  function resumeTask(taskId, accId) {
+    if (!taskId) return;
+    call("resume-nurture-safety", { taskId: taskId, accountId: accId }).then(function (res) {
+      if (res && (res.ok || res.success)) { toast("已继续，从原进度接着跑"); refreshRuntime(); }
+      else toast((res && (res.reason || res.msg || res.error)) || "暂时无法继续，请稍后重试");
+    }).catch(function (e) { toast("继续养号失败：" + String((e && e.message) || e)); });
+  }
+
+  /* ================= 绑定事件 ================= */
+  function bindOnce() {
+    $("nuRunBtn").addEventListener("click", function () { if (isRunning()) stopNurture(); else startNurture(); });
+    $("nuSaveState").addEventListener("click", function () { if (/失败/.test(this.textContent || "")) { saveCfgNow(); } });
+    if ($("nuSaveState")) $("nuSaveState").style.cursor = "pointer";
+
+    $("nuAccList").addEventListener("click", function (e) {
+      var row = e.target.closest(".arow");
+      if (!row) {
+        if (e.target.closest("[data-nav]")) gotoNav(e.target.closest("[data-nav]").getAttribute("data-nav"));
+        var go = e.target.closest("[data-go]");
+        if (go) gotoNav("IP定位");
+        var c = e.target.closest(".kwc");
+        if (c) {
+          var sub = c.closest(".asub"), inp = sub && sub.querySelector(".kw-inp");
+          if (inp && !inp.disabled) {
+            var kw = c.getAttribute("data-kw"), v = inp.value || "";
+            if (v.indexOf(kw) < 0) {
+              v = v.replace(/[，,\s]+$/, "");
+              inp.value = (v ? v + "，" : "") + kw;
+              var accId = (sub.previousElementSibling && sub.previousElementSibling.getAttribute("data-acc")) || "";
+              if (accId) { S.cfg.accountKeywords[accId] = inp.value; refillHintFor(accId); }
+              syncKw(sub); scheduleSave();
+              try { inp.focus(); } catch (err) { /* ignore */ }
+            }
+          }
+          return;
+        }
+        return;
+      }
+      if (row.classList.contains("dis") || row.classList.contains("locked") || isRunning()) return;
+      var id = row.getAttribute("data-acc");
+      var idx = S.cfg.selectedAccounts.indexOf(id);
+      if (idx >= 0) S.cfg.selectedAccounts.splice(idx, 1);
+      else { S.cfg.selectedAccounts.push(id); if (S.cfg.accountKeywords[id] == null) S.cfg.accountKeywords[id] = ""; }
+      renderAccounts(); syncLocked(); scheduleSave();
+    });
+    $("nuAccList").addEventListener("input", function (e) {
+      var inp = e.target.closest(".kw-inp"); if (!inp) return;
+      var sub = inp.closest(".asub"), row = sub && sub.previousElementSibling;
+      var accId = row && row.getAttribute("data-acc"); if (!accId) return;
+      S.cfg.accountKeywords[accId] = inp.value;
+      syncKw(sub); refillHintFor(accId); scheduleSave();
+    });
+    $("nuAccList").addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && e.target.closest(".kw-inp")) e.preventDefault();
+    });
+
+    $$(".presets").forEach(function (g) {
+      g.addEventListener("click", function (e) {
+        var b = e.target.closest("button"); if (!b || b.disabled || isRunning()) return;
+        var a = +b.getAttribute("data-a"), c = +b.getAttribute("data-b");
+        if (g.getAttribute("data-group") === "dur") { S.cfg.durationMin = a; S.cfg.durationMax = c; $("durMin").value = a; $("durMax").value = c; }
+        else { S.cfg.stayMin = a; S.cfg.stayMax = c; $("stayMin").value = a; $("stayMax").value = c; }
+        syncBars(); syncPresets(); syncLocked(); scheduleSave();
+      });
+    });
+    var bindNum = function (id, key, min, max) {
+      var el = $(id); if (!el) return;
+      el.addEventListener("input", function () {
+        if (this.value === "") return;
+        var v = Number(this.value); if (!isFinite(v)) return;
+        S.cfg[key] = Math.max(min, Math.min(max, v));
+        syncBars(); syncPresets(); syncLocked(); scheduleSave();
+      });
+      el.addEventListener("blur", function () {
+        var v = clampInt(this.value, min, max, S.cfg[key]);
+        S.cfg[key] = v; this.value = v;
+        if (key === "durationMin" || key === "durationMax") {
+          // 区间写反时，自动把另一端拉到合法范围
+          if (S.cfg.durationMin > S.cfg.durationMax) { if (key === "durationMin") { S.cfg.durationMax = S.cfg.durationMin; $("durMax").value = S.cfg.durationMax; } else { S.cfg.durationMin = S.cfg.durationMax; $("durMin").value = S.cfg.durationMin; } }
+        } else if (key === "stayMin" || key === "stayMax") {
+          if (S.cfg.stayMin > S.cfg.stayMax) { if (key === "stayMin") { S.cfg.stayMax = S.cfg.stayMin; $("stayMax").value = S.cfg.stayMax; } else { S.cfg.stayMin = S.cfg.stayMax; $("stayMin").value = S.cfg.stayMin; } }
+        }
+        syncBars(); syncPresets(); syncLocked(); scheduleSave();
+      });
+    };
+    bindNum("durMin", "durationMin", 1, 480); bindNum("durMax", "durationMax", 1, 480);
+    bindNum("stayMin", "stayMin", 1, 60); bindNum("stayMax", "stayMax", 1, 60);
+    bindNum("likePct", "likePercent", 0, 100); bindNum("collectPct", "collectPercent", 0, 100); bindNum("sharePct", "sharePercent", 0, 100);
+
+    $$(".nu-links a").forEach(function (a) { a.addEventListener("click", function () { gotoNav(this.getAttribute("data-nav")); }); });
+    $("nuRulesBtn").addEventListener("click", function () {
+      var box = $("nuRulesAll"), open = box.hidden;
+      box.hidden = !open;
+      this.textContent = open ? "收起规则 ▴" : "查看全部 10 条规则 ▾";
+    });
+    $("recTabs").addEventListener("click", function (e) {
+      var b = e.target.closest("button[data-f]"); if (!b) return;
+      S.filter = b.getAttribute("data-f");
+      renderRecords();
+    });
+    $("recBody").addEventListener("click", function (e) {
+      var ck = e.target.closest("[data-check]"); if (!ck) return;
+      var id = ck.getAttribute("data-check");
+      if (S.selRecs[id]) delete S.selRecs[id]; else S.selRecs[id] = 1;
+      renderRecords();
+    });
+    $("recAll").addEventListener("click", function () {
+      var list = (S.records || []).filter(function (r) { return S.filter === "all" || (S.filter === "run" && r.statusKey === "run") || (S.filter === "done" && r.statusKey === "done") || (S.filter === "bad" && r.statusKey === "fail"); });
+      var allOn = list.length && list.every(function (r) { return S.selRecs[r.id]; });
+      if (allOn) list.forEach(function (r) { delete S.selRecs[r.id]; });
+      else list.forEach(function (r) { S.selRecs[r.id] = 1; });
+      renderRecords();
+    });
+    $("recDel").addEventListener("click", function () {
+      var ids = Object.keys(S.selRecs);
+      if (!ids.length) return;
+      var localIds = ids.filter(function (id) { return id.indexOf("local_") === 0; });
+      deleteRecords(ids, localIds).then(function () { toast("已删除选中的养号记录"); });
+    });
+    $("recClear").addEventListener("click", function () {
+      var rows = (S.records || []).filter(function (r) { return !r.running; });
+      if (!rows.length) { toast("没有可清空的记录（运行中的记录需先停止养号）"); return; }
+      if (Date.now() > S.clearArm) {
+        S.clearArm = Date.now() + 3000;
+        this.textContent = "再点一次确认清空";
+        var self = this;
+        setTimeout(function () { if (self && Date.now() > S.clearArm - 10) self.textContent = "清空记录"; }, 3100);
+        return;
+      }
+      S.clearArm = 0;
+      this.textContent = "清空记录";
+      var ids = rows.map(function (r) { return r.id; });
+      var st = taskStore(); var localIds = ids.filter(function (id) { return id.indexOf("local_") === 0; });
+      var serverIds = ids.filter(function (id) { return id.indexOf("local_") !== 0; });
+      var done = function () {
+        try { if (st && typeof st.clearNurtureHistory === "function") st.clearNurtureHistory(); } catch (e1) { /* ignore */ }
+        S.selRecs = {};
+        refreshRecords();
+        toast("已清空养号记录");
+      };
+      if (serverIds.length) {
+        call("delete-self-warmup-tasks", serverIds).then(function (r) {
+          if (r && r.success === false) { toast((r && (r.error || r.message)) || "清空失败，请重试"); return; }
+          if (r && r.partial && r.message) toast(r.message);
+          done();
+        }).catch(function () { toast("清空失败，请稍后重试"); });
+      } else done();
+    });
+    $("nuProgRows").addEventListener("click", function (e) {
+      var b = e.target.closest("[data-resume]"); if (!b) return;
+      resumeTask(b.getAttribute("data-resume"), b.getAttribute("data-acc"));
+    });
+  }
+  function gotoNav(label) {
+    var items = $$(".nav-item", document);
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].textContent.trim().indexOf(label) === 0) { items[i].click(); return true; }
+    }
+    return false;
+  }
+
+  /* ================= 挂载 / 显示切换 ================= */
+  function installCSS() {
+    if (document.getElementById(ROOT_ID + "-css")) return;
+    var st = document.createElement("style");
+    st.id = ROOT_ID + "-css";
+    st.textContent = CSS;
+    (document.head || document.documentElement).appendChild(st);
+  }
+  function positionRoot(el) {
+    var mc = el.parentElement; if (!mc) return;
+    var header = mc.querySelector(".app-header");
+    var top = 0;
+    if (header) { var hr = header.getBoundingClientRect(), mr = mc.getBoundingClientRect(); top = Math.max(0, Math.round(hr.bottom - mr.top)); }
+    if (el.style.top !== top + "px") el.style.top = top + "px";
+  }
+  function mountRoot() {
+    installCSS();
+    var mc = document.querySelector(".main-content"); if (!mc) return null;
+    var el = document.getElementById(ROOT_ID);
+    if (!el) {
+      el = document.createElement("div");
+      el.id = ROOT_ID;
+      el.innerHTML = HTML;
+      mc.appendChild(el);
+      root = el;
+      bindOnce();
+    } else if (el.parentElement !== mc) mc.appendChild(el);
+    root = el;
+    positionRoot(el);
+    return el;
+  }
+  function sync() {
+    var present = !!document.querySelector(".account-nurture");
+    var el = mountRoot();
+    if (!el) return;
+    if (present) {
+      if (!active) {
+        active = true;
+        positionRoot(el);
+        el.classList.add("open");
+        document.body.classList.add("ipnu-nu-open");
+        if (!loaded && !loading) loadData();
+        else if (everActive) { refreshRecords(); renderAccounts(); }
+      }
+      everActive = true;
+    } else if (active) {
+      active = false;
+      el.classList.remove("open");
+      document.body.classList.remove("ipnu-nu-open");
+    }
+  }
+  function tick() {
+    if (!active) return;
+    reloadPersonasIfNeeded();
+    refreshRuntime();
+  }
+  var recTimer = null;
+  function boot() {
+    if (!document.querySelector(".main-content")) { setTimeout(boot, 300); return; }
+    sync();
+    setInterval(sync, 350);
+    setInterval(tick, 1200);
+    recTimer = setInterval(function () { if (active && loaded) refreshRecords(); }, 6000);
+    window.addEventListener("resize", function () { if (root) positionRoot(root); });
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
+  window.__ACCOUNT_NURTURE_ENTRY__ = { reload: function () { loaded = false; return loadData(); }, state: S, renderAccounts: renderAccounts, renderRecords: renderRecords, refreshRuntime: refreshRuntime };
+
+})();
