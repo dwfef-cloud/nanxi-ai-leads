@@ -137,6 +137,41 @@
   }
   function accountById(id) { for (var i = 0; i < S.accounts.length; i++) if (String(S.accounts[i].id) === String(id)) return S.accounts[i]; return null; }
   function accName(a) { return a ? (a.nickname || a.name || a.remark || ("账号 " + String(a.id).slice(-4))) : "账号"; }
+  /* 账号列表只认账号池（get-account-pool，和账号池页同一个通道、同一份数据）：
+     任何演示数据 / store 里的旧缓存都不能顶替接口结果；接口失败时才退回 store 已有值 */
+  function normalizeAccounts(raw) {
+    var list = [];
+    if (Array.isArray(raw)) list = raw;
+    else if (raw && Array.isArray(raw.data)) list = raw.data;
+    else if (raw && Array.isArray(raw.accounts)) list = raw.accounts;
+    else return null;
+    return list.filter(function (a) { return a && (a.platform === "douyin" || !a.platform); }).map(function (a) {
+      return { id: String(a.id), platform: a.platform || "douyin", name: a.name || "", nickname: a.nickname || "", remark: a.remark || "", status: a.status || "", proxy: a.proxy || null };
+    });
+  }
+  function accSig(list) {
+    return (list || []).map(function (a) { return [a.id, a.name, a.nickname, a.status, a.remark].join("|"); }).join(";");
+  }
+  function applyAccounts(list, force) {
+    var sig = accSig(list);
+    if (!force && sig === S._accSig) return false;
+    S._accSig = sig;
+    S.accounts = list;
+    S.accounts.forEach(function (a) { if (S.cfg.accountKeywords[a.id] == null) S.cfg.accountKeywords[a.id] = ""; });
+    // 正在展开的人设下拉如果属于已删除账号，收起（已选记录保留，账号池再加回来还在）
+    var live = {}; list.forEach(function (a) { live[a.id] = 1; });
+    if (S.openPersona && !live[S.openPersona]) S.openPersona = null;
+    return true;
+  }
+  function refreshPool() {
+    return call("get-account-pool").then(function (pool) {
+      var list = normalizeAccounts(pool);
+      if (!list) return false;
+      var changed = applyAccounts(list);
+      if (changed) renderAccounts();
+      return changed;
+    }).catch(function () { return false; });
+  }
 
   /* ================= 加载 ================= */
   function hydrateStoreCfg(cfg) {
@@ -155,7 +190,8 @@
       call("get-nurture-config"),
       call("get-playbook-library"),
       call("get-account-pool"),
-      call("get-self-warmup-tasks")
+      call("get-self-warmup-tasks"),
+      call("get-task-config")
     ]).then(function (rs) {
       var rawCfg = rs[0];
       if (!rawCfg || typeof rawCfg !== "object" || (!rawCfg.selectedAccounts && !rawCfg.accountKeywords)) {
@@ -164,18 +200,16 @@
       S.cfg = normalizeCfg(rawCfg);
       var lib = unwrapLib(rs[1]);
       if (lib) { S.PB = buildPB(lib); S.PB_MAP = {}; S.PB.forEach(function (x) { S.PB_MAP[x.n] = x; }); }
-      var accounts = [];
-      if (st && Array.isArray(st.accounts) && st.accounts.length) accounts = st.accounts;
-      if (!accounts.length) {
-        var pool = rs[2];
-        if (Array.isArray(pool)) accounts = pool;
-        else if (pool && Array.isArray(pool.data)) accounts = pool.data;
-      }
-      S.accounts = accounts.filter(function (a) { return a && (a.platform === "douyin" || !a.platform); }).map(function (a) {
-        return { id: String(a.id), platform: a.platform || "douyin", name: a.name || "", nickname: a.nickname || "", remark: a.remark || "", status: a.status || "", proxy: a.proxy || null };
-      });
+      var accounts = normalizeAccounts(rs[2]);
+      if (!accounts && st && Array.isArray(st.accounts)) accounts = normalizeAccounts(st.accounts) || [];
+      if (!accounts) accounts = [];
+      S._accSig = "";
+      applyAccounts(accounts, true);
       var cfgObj = {};
       if (st && st.config && Array.isArray(st.config.personas) && st.config.personas.length) cfgObj = st.config;
+      var tc = rs[4];
+      if (tc && tc.config && Array.isArray(tc.config.personas)) cfgObj = tc.config;
+      else if (tc && Array.isArray(tc.personas)) cfgObj = tc;
       S.personas = (cfgObj.personas || []).map(function (p) { return clone(p); });
       S.accountPersonas = clone(cfgObj.accountPersonas || {});
       S.authFree = !!(st && st.authInfo && st.authInfo.isFree);
@@ -1095,7 +1129,7 @@
         el.classList.add("open");
         document.body.classList.add("ipnu-nu-open");
         if (!loaded && !loading) loadData();
-        else if (everActive) { refreshRecords(); renderAccounts(); }
+        else if (everActive) { refreshPool(); refreshRecords(); renderAccounts(); }
       }
       everActive = true;
     } else if (active) {
@@ -1115,7 +1149,7 @@
     sync();
     setInterval(sync, 350);
     setInterval(tick, 1200);
-    recTimer = setInterval(function () { if (active && loaded) refreshRecords(); }, 6000);
+    recTimer = setInterval(function () { if (active && loaded) { refreshRecords(); refreshPool(); } }, 6000);
     window.addEventListener("resize", function () { if (root) positionRoot(root); });
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
