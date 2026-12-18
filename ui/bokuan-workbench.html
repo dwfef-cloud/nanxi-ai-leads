@@ -48,8 +48,9 @@ button{cursor:pointer}
 
 /* ---------- layout ---------- */
 .wrap{max-width:1720px;margin:0 auto;padding:16px 20px 60px}
-.layout{display:grid;grid-template-columns:252px minmax(0,1fr);gap:14px;align-items:start}
-.side{position:sticky;top:14px;display:flex;flex-direction:column;gap:6px}
+.layout{display:grid;grid-template-columns:230px minmax(0,1fr);gap:14px;align-items:start}
+.side{position:sticky;top:14px;display:flex;flex-direction:column;gap:4px;padding:16px 12px;
+  background:var(--panel);border:1px solid var(--line);border-radius:10px}
 /* 2026-11-27 用户定：左栏、右栏各自独立滚动——滚轮在竖线左边只滚功能列表，在右边只滚内容区。
    页面本身不再整体滚动：body 变成一列（顶栏不参与伸缩），.wrap 占满剩余高度且 overflow:hidden，
    .side / .main 各自 overflow:auto。（窄屏 <1081px 仍走原来的整页滚动 + 横排功能块） */
@@ -59,27 +60,28 @@ button{cursor:pointer}
   .top{flex:none}
   .wrap{flex:1 1 auto;min-height:0;width:100%;padding:16px 20px 16px;overflow:hidden}
   .layout{height:100%;align-items:stretch}
-  .side{position:static;overflow-y:auto;min-height:0;padding-right:6px;padding-bottom:52px;overscroll-behavior:contain}  /* 底部留白避开左下角悬浮的登录手机号胶囊（#authChip），最后一个功能卡的红字不被挡 */
+  .side{position:static;overflow-y:auto;min-height:0;padding:16px 10px 52px 12px;overscroll-behavior:contain}  /* 底部留白避开左下角悬浮的登录手机号胶囊（#authChip），最后一个功能项的文字不被挡 */
   .main{height:100%;min-height:0;overflow:auto;padding-right:6px;overscroll-behavior:contain}
 }
-/* 功能卡片：模仿「视频创作」页 —— 左缩略图 + 右(标题/描述) + 箭头 */
-.fbtn{display:flex;align-items:center;gap:9px;width:100%;text-align:left;border:1px solid var(--line);background:var(--panel);
-  border-radius:10px;padding:8px;box-shadow:0 1px 1px rgba(16,24,40,.02);transition:background .15s,border-color .15s}
-.fbtn .thumb{flex:none;width:56px;height:42px;object-fit:cover;border-radius:7px;background:var(--line-2)}
+/* 功能列表：对齐「视频创作」页左侧场景列表（2026-12-18 用户定）——不要卡片边框、不要右箭头：
+   28×28 圆角小图 + 单行标题(13px/500) + 单行描述(10px)，行高 48px；选中只给一块圆角浅蓝底，悬停轻微提亮。 */
+.fbtn{display:flex;align-items:center;gap:10px;width:100%;min-height:48px;text-align:left;
+  border:0;background:transparent;border-radius:6px;padding:8px 10px;transition:background .15s}
+.fbtn .th{flex:none;display:block;width:28px;height:28px;border-radius:6px;overflow:hidden;
+  border:1px solid var(--line);background:var(--panel)}
+.fbtn .th img{display:block;width:100%;height:100%;object-fit:cover}
 .fbtn .meta{display:block;min-width:0;flex:1}
-.fbtn .t{display:block;font-size:12.5px;font-weight:650;margin:0 0 3px;line-height:1.35;color:var(--text)}
-.fbtn .d{display:block;font-size:10.5px;line-height:1.4;color:var(--muted)}
-.fbtn .go{flex:none;color:var(--faint);font-size:18px;line-height:1;margin-left:2px}
-.fbtn:hover{border-color:#c8cfd8;background:#fcfdfe}
-.fbtn[aria-selected="true"]{background:var(--accent-soft);border-color:#b9cdf7;box-shadow:inset 3px 0 0 var(--accent),0 1px 2px rgba(37,99,235,.08)}
-.fbtn[aria-selected="true"] .t{color:#1d4ed8}
-.fbtn[aria-selected="true"] .d{color:#3b5bab}
-.fbtn[aria-selected="true"] .go{color:#1d4ed8}
+.fbtn .t{display:block;font-size:13px;font-weight:500;line-height:1.55;margin:0;color:var(--text);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fbtn .d{display:block;font-size:10px;line-height:1.5;margin-top:2px;color:var(--muted);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fbtn:hover{background:#f1f3f6}
+.fbtn[aria-selected="true"],.fbtn[aria-selected="true"]:hover{background:var(--accent-soft)}
 .main{min-width:0}
 @media (max-width:1080px){
   .layout{grid-template-columns:1fr}
-  .side{position:static;flex-direction:row;flex-wrap:wrap}
-  .fbtn{flex:1 1 190px}
+  .side{position:static;flex-direction:row;flex-wrap:wrap;padding:12px}
+  .fbtn{flex:1 1 200px}
 }
 
 /* ---------- func panel ---------- */
@@ -380,37 +382,31 @@ html::after{content:"";position:fixed;inset:0;z-index:2147483000;pointer-events:
 <div class="wrap">
   <div class="layout">
 
-    <!-- 左侧功能块：模仿「视频创作」页的 缩略图 + 标题 + 描述 分组列表 -->
+    <!-- 左侧功能列表：对齐「视频创作」页左侧场景列表 —— 28px 方形小图 + 单行标题 + 单行描述，选中为圆角浅蓝底 -->
     <aside class="side">
-      <button class="fbtn" data-fn="fn1" aria-selected="true">
-        <img class="thumb" src="./fn-thumbs/thumb-fn1.jpg" alt="">
+      <button class="fbtn" data-fn="fn1" aria-selected="true" title="换人换背景：换模特、换环境（没传对应参考图的部分一律原样保留）">
+        <span class="th"><img class="thumb" src="./fn-thumbs/thumb-fn1.jpg" alt=""></span>
         <span class="meta"><span class="t">换人换背景</span><span class="d">换模特、换环境（没传对应参考图的部分一律原样保留）</span></span>
-        <span class="go">›</span>
       </button>
-      <button class="fbtn" data-fn="fn2" aria-selected="false">
-        <img class="thumb" src="./fn-thumbs/thumb-fn2.jpg" alt="">
+      <button class="fbtn" data-fn="fn2" aria-selected="false" title="换人换背景换产品：功能1 基础上再换产品，露出时机与位置不变">
+        <span class="th"><img class="thumb" src="./fn-thumbs/thumb-fn2.jpg" alt=""></span>
         <span class="meta"><span class="t">换人换背景换产品</span><span class="d">功能1 基础上再换产品，露出时机与位置不变</span></span>
-        <span class="go">›</span>
       </button>
-      <button class="fbtn" data-fn="fn3" aria-selected="false">
-        <img class="thumb" src="./fn-thumbs/thumb-fn3.jpg" alt="">
+      <button class="fbtn" data-fn="fn3" aria-selected="false" title="换人换背景换产品换文案换音色：反推重写提示词，整段重新生成；可换音色换文案">
+        <span class="th"><img class="thumb" src="./fn-thumbs/thumb-fn3.jpg" alt=""></span>
         <span class="meta"><span class="t">换人换背景换产品换文案换音色</span><span class="d">反推重写提示词，整段重新生成；可换音色换文案</span></span>
-        <span class="go">›</span>
       </button>
-      <button class="fbtn" data-fn="fn4" aria-selected="false">
-        <img class="thumb" src="./fn-thumbs/thumb-fn4.jpg" alt="">
+      <button class="fbtn" data-fn="fn4" aria-selected="false" title="批量复刻：根据参考视频一次复刻裂变多条新视频">
+        <span class="th"><img class="thumb" src="./fn-thumbs/thumb-fn4.jpg" alt=""></span>
         <span class="meta"><span class="t">批量复刻</span><span class="d">根据参考视频一次复刻裂变多条新视频</span></span>
-        <span class="go">›</span>
       </button>
-      <button class="fbtn" data-fn="fn5" aria-selected="false">
-        <img class="thumb" src="./fn-thumbs/thumb-fn5.jpg" alt="">
+      <button class="fbtn" data-fn="fn5" aria-selected="false" title="多人物/多宠物/短剧类视频复刻：同时替换多个人物，支持换产品换文案换音色">
+        <span class="th"><img class="thumb" src="./fn-thumbs/thumb-fn5.jpg" alt=""></span>
         <span class="meta"><span class="t">多人物/多宠物/短剧类视频复刻</span><span class="d">同时替换多个人物，支持换产品换文案换音色</span></span>
-        <span class="go">›</span>
       </button>
-      <button class="fbtn" data-fn="fn6" aria-selected="false">
-        <img class="thumb" src="./fn-thumbs/thumb-fn6.jpg" alt="">
+      <button class="fbtn" data-fn="fn6" aria-selected="false" title="自定义文案生成视频：参考爆款视频风格，根据指定文案生成视频">
+        <span class="th"><img class="thumb" src="./fn-thumbs/thumb-fn6.jpg" alt=""></span>
         <span class="meta"><span class="t">自定义文案生成视频</span><span class="d">参考爆款视频风格，根据指定文案生成视频</span></span>
-        <span class="go">›</span>
       </button>
     </aside>
 
