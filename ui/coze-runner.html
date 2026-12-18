@@ -39,9 +39,12 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
 .frame-wrap{flex:1 1 auto;position:relative;min-height:0;
   background:linear-gradient(180deg,#0d2f56 0%,#0a2542 42%,#04101f 100%)}
 .frame-wrap iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#04101f;
-  opacity:1;transition:opacity .18s ease}
+  opacity:1;transition:opacity .18s ease;z-index:2}
 .frame-wrap iframe.pending{opacity:0}
 .frame-wrap iframe[hidden]{display:none}
+/* 后台预热中的标签页：叠在活动页下面、透明且不接收鼠标。
+   不能用 hidden（display:none）—— 隐藏文档会被浏览器节流，后台加载和主题注入都会变慢。 */
+.frame-wrap iframe.warm{opacity:0!important;pointer-events:none;z-index:1}
 </style>
 </head>
 <body>
@@ -61,7 +64,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
    · 视频创作 / 探店视频 / 数字人 = 熊猫AI 官方对应功能页的直达路由（不是首页）
    熊猫AI 未登录时会把功能路由重定向到它官网首页；跨源 iframe 读不到当前地址，
    所以给一个「重新进入本页」按钮：在里面登录完（或误点去了首页）点一下即回到本页路由。
-   每个标签第一次点开才创建 iframe，之后保留在后台，切回来不丢已填内容。 */
+   三个远程页共用同一套 SPA 资源（约 1.5MB），首次点开才拉会白等好几秒：
+   本页一打开就在后台把三个远程 iframe 都建好预热（透明叠在下面），点标签只是把对应那页切到眼前，
+   切回来也不丢已填内容。 */
 (function(){
   var TABS = {
     bokuan: {
@@ -91,12 +96,29 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
   var btns = Array.prototype.slice.call(document.querySelectorAll('#seg button'));
   var frames = {};
   var current = null;
+  var warmStarted = false;
 
   /* 远程页（熊猫AI）主题就绪后才显示：先加 .pending 透明，主进程注入完主题会推 ggai-themed。
      浏览器里直接打开本页（没有桌面壳桥）时，兜底 6 秒后照常显示，不至于一直空白。 */
   function revealFrame(key){
     var f = frames[key];
     if (f) f.classList.remove('pending');
+    /* 当前活动的远程页一露出来，就说明它的首屏已经让出了带宽，可以在后台预热其余标签页 */
+    if (key === current && TABS[key] && TABS[key].remote) setTimeout(warmRemote, 350);
+  }
+
+  /* 后台预热：把还没创建过的远程标签页建好藏在下层，让它们趁用户看当前页时先加载完。
+     默认打开的是本地「爆款复刻」，所以一进来就预热三个远程页；若首个标签本身就是远程页，
+     则等它主题就绪（revealFrame）后再预热，避免和首屏抢带宽。 */
+  function warmRemote(){
+    if (warmStarted) return;
+    warmStarted = true;
+    ['creator', 'store', 'dh'].forEach(function(k, i){
+      if (frames[k]) return;
+      setTimeout(function(){
+        if (!frames[k] && TABS[k] && TABS[k].remote) frameFor(k, true);
+      }, i * 180);
+    });
   }
   function revealByPath(path){
     var mapped = null;
@@ -120,7 +142,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
     }
   } catch(e){}
 
-  function frameFor(key){
+  /* warm=true：后台预热创建，不占 hidden（保持布局、不被节流），靠 .warm 透明叠在活动页下面 */
+  function frameFor(key, warm){
     if (frames[key]) return frames[key];
     var cfg = TABS[key];
     var f = document.createElement('iframe');
@@ -128,7 +151,12 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
     f.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen; autoplay; microphone; camera; downloads');
     f.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
     f.src = cfg.src;
-    f.hidden = true;
+    if (warm) {
+      f.classList.add('warm');
+      f.setAttribute('inert', '');   /* 后台页不参与 Tab 焦点，免得键盘焦点落进看不见的页面 */
+    } else {
+      f.hidden = true;
+    }
     if (cfg.remote) {
       f.classList.add('pending');
       setTimeout(function(){ revealFrame(key); }, 6000);
@@ -143,7 +171,18 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
     current = key;
     var cfg = TABS[key];
     ORDER.forEach(function(k){
-      if (frames[k]) frames[k].hidden = (k !== key);
+      var f = frames[k];
+      if (!f) return;
+      if (k === key) {
+        f.classList.remove('warm');
+        f.removeAttribute('inert');
+        f.hidden = false;
+      } else {
+        /* 后台页不用 display:none，否则会被浏览器降频 */
+        f.hidden = false;
+        f.classList.add('warm');
+        f.setAttribute('inert', '');
+      }
     });
     frameFor(key).hidden = false;
     btns.forEach(function(b){
@@ -180,6 +219,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
     if (m) init = m[1];
   }
   show(TABS[init] ? init : 'bokuan');
+  /* 首个标签是本地爆款复刻：稍等本页稳定后立刻在后台预热三个远程页（远程首标签走 revealFrame 触发） */
+  if (!TABS[current].remote) setTimeout(warmRemote, 300);
 })();
 </script>
 </body>
