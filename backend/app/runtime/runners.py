@@ -1542,6 +1542,20 @@ def _warmup_scrolls_left(scrolls: int, dwell_ms: int, remaining_s: float) -> int
     return min(scrolls, max(0, int((remaining_s - 25) / (dwell_ms / 1000 + 0.6))))
 
 
+def _warmup_round_timeout(scrolls: int, dwell_ms: int, remaining_s: float) -> float:
+    """不限流（正常浏览推荐流）一轮 warmup-watch 的等待上限（秒）。
+
+    一轮 = scrolls 屏 × (每屏停留 + 切屏余量 9s)，再加首屏加载/启动余量。
+    历史 bug（2026-12-19 真机）：这里写死 min(240, remaining+12)，而页面设「停留
+    40-60 秒 × 6 屏」一轮本来就要 4~5 分钟；壳还在正常浏览（日志里进度一屏一屏在涨），
+    后端第 240 秒先判「等待壳回传超时」把任务掐成 failed。超时必须按一轮的真实
+    耗时估，并且不低于 240s、不超过剩余预算 + 15s。
+    壳侧 evaluationMs 用同一套估算、比这里少 20s，好让壳自己的报错能先回传。
+    """
+    estimated = scrolls * (dwell_ms / 1000.0 + 9.0) + 110.0
+    return min(remaining_s + 15.0, max(240.0, estimated))
+
+
 def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
     """养号：按**页面设置**跑推荐流浏览，时长/停留/点赞概率全部以配置为准。
 
@@ -1631,7 +1645,7 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
                                "shareProbability": round(share_p * 100, 1),
                                "likeMax": _int(cfg.get("likeMax"), 0, 0, 5) if like_percent is None else 0},
                               db_path=db_path,
-                              timeout=max(1.0, remaining_s + 12) if filtered else min(240.0, max(1.0, remaining_s + 12)),
+                              timeout=max(1.0, remaining_s + 12) if filtered else _warmup_round_timeout(round_scrolls, dwell, remaining_s),
                               log=lambda m, l="normal": log(ctx, m, l),
                               stop_check=ctx.stop.is_set,
                               account_id=ctx.account_id,

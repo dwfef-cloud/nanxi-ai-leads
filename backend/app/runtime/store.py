@@ -18,7 +18,7 @@ import json
 import sqlite3
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -233,8 +233,32 @@ def reap_stale_runs(db_path, reason: str = "服务重启，任务已中断（未
         con.execute(
             "UPDATE runtime_cycles SET status='aborted', ended_ms=?, detail=? "
             "WHERE status='running'", (now, str(reason)[:400]))
+        # 养号任务本身（tasks.payload.status）也要收尾：否则重启前还在跑的账号
+        # 在「养号记录」里永远显示「运行中」，而实际线程早没了（真机 2026-12-19）。
+        reaped_tasks = 0
+        try:
+            rows = con.execute(
+                "SELECT id, payload FROM tasks WHERE task_type='self_warmup' AND status='running'"
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        stamp = datetime.now(timezone.utc).isoformat()
+        for task_id, payload in rows:
+            try:
+                rec = json.loads(payload or "{}")
+                if not isinstance(rec, dict):
+                    rec = {}
+            except (TypeError, ValueError):
+                rec = {}
+            rec.update({"status": "failed", "endReason": "aborted",
+                        "error": str(reason)[:500], "lastMessage": str(reason)[:500],
+                        "endedAt": now})
+            con.execute(
+                "UPDATE tasks SET status='failed', payload=?, error_message=?, updated_at=? WHERE id=?",
+                (json.dumps(rec, ensure_ascii=False), str(reason)[:500], stamp, task_id))
+            reaped_tasks += 1
         con.commit()
-        return int(runs)
+        return int(runs) + reaped_tasks
     finally:
         con.close()
 

@@ -1166,7 +1166,7 @@ const WARMUP_JS = `(async () => {
     checkStopped();
   };
   const scrolls = Math.max(1, Math.min(__SCROLLS__, 20));
-  const dwell = Math.max(400, Math.min(__DWELL__, 30000));
+  const dwell = Math.max(400, Math.min(__DWELL__, 60000));
   const deadlineMs = __DEADLINE__;
   const likeMax = Math.max(0, Math.min(__LIKE_MAX__, 5));
   // 页面「养号」设置的是点赞概率（%）。没给概率时退回旧的「每轮上限」语义：
@@ -4697,8 +4697,8 @@ function sendWarmupAdvanceScroll(view, width, height) {
 async function warmupWatch(cmd) {
   const scrolls = Math.max(1, Math.min(parseInt(cmd.scrolls, 10) || 6, 20));
   const deadlineMs = Math.max(0, Number(cmd.deadlineMs) || 0);
-  // 上限放到 30s：页面「停留 8-25 秒」是真实浏览时长，压到 15s 会让设置失真
-  const dwell = Math.max(400, Math.min(parseInt(cmd.dwellMs, 10) || 1800, 30000));
+  // 上限跟页面设置一致到 60s：页面「视频停留」可设 1~60 秒，压到 30s 会让 40-60 秒的设置失真
+  const dwell = Math.max(400, Math.min(parseInt(cmd.dwellMs, 10) || 1800, 60000));
   const likeMax = Math.max(0, Math.min(parseInt(cmd.likeMax, 10) || 0, 5));
   const likeProb = Math.max(0, Math.min(parseFloat(cmd.likeProbability) || 0, 100));
   const collectProb = Math.max(0, Math.min(Number(cmd.collectProbability) || 0, 100));
@@ -4962,8 +4962,11 @@ async function warmupWatch(cmd) {
       .replace("__DEADLINE__", String(deadlineMs));
     let page;
     const timeUntilDeadline = deadlineMs ? Math.max(1000, deadlineMs - Date.now() + 1000) : Infinity;
+    // 不限流一轮的真实耗时 = scrolls × (停留 + 切屏余量) + 首屏加载余量；以前写死 230s，
+    // 「停留 40-60 秒 × 6 屏」一轮要 4~5 分钟，脚本本身正常也会被提前掐掉。
+    // 估算比后端 runners._warmup_round_timeout 少 20s，保证壳的报错能先回传。
     const evaluationMs = filtered ? Math.min(8 * 60 * 60 * 1000 + 1000, timeUntilDeadline) :
-      Math.min(230000, scrolls * (dwell + 6500) + 65000, timeUntilDeadline);
+      Math.min(scrolls * (dwell + 9000) + 90000, timeUntilDeadline);
     watching = true;
     try {
       page = await wait(evaluate(view, js, evaluationMs));

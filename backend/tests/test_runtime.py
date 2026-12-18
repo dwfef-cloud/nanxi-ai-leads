@@ -607,6 +607,53 @@ def test_warmup_last_round_respects_remaining_time():
     assert _warmup_scrolls_left(6, 20000, 20) == 0
 
 
+def test_warmup_round_timeout_scales_with_dwell_and_scrolls():
+    """40~60 秒 × 6 屏的一轮要 4~5 分钟，不能被写死的 240s 截成「等待壳回传超时」。"""
+    from app.runtime.runners import _warmup_round_timeout
+
+    assert _warmup_round_timeout(6, 60000, 3600) == 524.0
+    assert _warmup_round_timeout(6, 40000, 3600) == 404.0
+    # 短停留也保留 240s 的启动/加载余量
+    assert _warmup_round_timeout(6, 1000, 3600) == 240.0
+    # 临近截止时间时不能超过剩余预算太多
+    assert _warmup_round_timeout(6, 60000, 100) == 115.0
+
+
+def test_warmup_unfiltered_round_gets_dwell_based_timeout(db, shell_online, monkeypatch):
+    """真机 2026-12-19：停留 40-60 秒不限流浏览，壳第 240 秒被判超时失败（进度其实在涨）。"""
+    seen: dict = {}
+
+    def fake_execute(cmd, **kw):
+        seen.update(cmd)
+        seen["_timeout"] = kw.get("timeout")
+        return {"ok": True, "liked": 0, "actions": [{"round": 1, "dwellMs": cmd.get("dwellMs")}]}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    _warmup_task(db, cycles=1, scrolls=6, dwellMs=500, likeMax=0,
+                 nurtureDurationMin=60, nurtureDurationMax=60,
+                 stayMin=60, stayMax=60, nurtureLikePercent=0)
+    assert registry.start(db, "warmup", "warm_1")["success"] is True
+    assert registry.wait_idle(db, timeout=15)
+    assert 524 <= seen["_timeout"] <= 530, seen["_timeout"]
+
+
+def test_warmup_filtered_round_keeps_full_remaining_timeout(db, shell_online, monkeypatch):
+    seen: dict = {}
+
+    def fake_execute(cmd, **kw):
+        seen.update(cmd)
+        seen["_timeout"] = kw.get("timeout")
+        return {"ok": True, "liked": 0, "actions": []}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    _warmup_task(db, cycles=1, scrolls=6, dwellMs=500,
+                 nurtureDurationMin=60, nurtureDurationMax=60,
+                 stayMin=40, stayMax=60, nurtureTitleKeywords=["智能体"])
+    assert registry.start(db, "warmup", "warm_1")["success"] is True
+    assert registry.wait_idle(db, timeout=15)
+    assert seen["_timeout"] > 3000
+
+
 def test_warmup_finished_event_matches_persisted_result(db, shell_online, monkeypatch):
     from app.runtime import runners
     events = []
@@ -759,6 +806,26 @@ def test_stale_running_runs_are_reaped(db):
     assert "服务重启" in run_row["message"]
     cyc = [c for c in store.cycles_of(db, run_id=run_id) if c["id"] == cid][0]
     assert cyc["status"] == "aborted"
+
+
+def test_reap_stale_runs_finalizes_running_warmup_tasks(db):
+    """重启前在跑的养号任务，启动收尾后不能还在任务列表里显示「运行中」。"""
+    from app.api import task_store
+
+    store.run_begin(db, "warmup", "warm_1", "养号测试", "acct-real", "manual", "shell")
+    task_store.save_task(db, "warmup", {"id": "warm_1", "name": "养号测试", "status": "running"})
+
+    assert store.reap_stale_runs(db, "服务重启") == 2
+
+    rec = task_store.get_task(db, "warmup", "warm_1")
+    assert rec["status"] == "failed"
+    assert rec["endReason"] == "aborted"
+    assert "服务重启" in rec["lastMessage"]
+    assert rec["endedAt"] > 0
+    # 已完成/已停止的任务不受影响
+    task_store.save_task(db, "warmup", {"id": "warm_2", "name": "已完成", "status": "completed"})
+    assert store.reap_stale_runs(db) == 0
+    assert task_store.get_task(db, "warmup", "warm_2")["status"] == "completed"
 
 
 def test_active_automation_tasks_ignores_stale_db_rows(db):

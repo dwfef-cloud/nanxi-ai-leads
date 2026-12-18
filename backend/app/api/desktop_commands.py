@@ -97,11 +97,23 @@ def publish(command: dict) -> str:
                     _INFLIGHT_TIMEOUTS[cmd_id] = max(MANUAL_VERIFY_MAX_S, seconds + 180)
             except (ValueError, TypeError):
                 pass
-        if command.get("type") == "warmup-watch" and (command.get("titleKeywords") or command.get("persona")):
+        if command.get("type") == "warmup-watch":
+            filtered_warmup = bool(command.get("titleKeywords") or command.get("persona"))
             deadline_ms = command.get("deadlineMs")
-            if isinstance(deadline_ms, (int, float)):
+            if filtered_warmup and isinstance(deadline_ms, (int, float)):
                 remaining = min(8 * 60 * 60, deadline_ms / 1000 - time.time())
                 _INFLIGHT_TIMEOUTS[cmd_id] = max(INFLIGHT_MAX_S, remaining + 120)
+            elif not filtered_warmup:
+                # 不限流轮次按「屏数 ×（停留 + 切屏余量）」估，不能沿用默认 420s：
+                # 停留 40~60 秒 × 6 屏一轮可能超过 7 分钟，占位被提前回收会让同一账号
+                # 的窗口被并发下发第二条指令。与 runners._warmup_round_timeout 同一口径。
+                try:
+                    scrolls = max(1, min(int(command.get("scrolls") or 6), 20))
+                    dwell_s = max(0.4, min(float(command.get("dwellMs") or 1800) / 1000.0, 60.0))
+                except (TypeError, ValueError):
+                    scrolls, dwell_s = 6, 1.8
+                round_est = scrolls * (dwell_s + 9.0) + 120.0
+                _INFLIGHT_TIMEOUTS[cmd_id] = max(INFLIGHT_MAX_S, round_est)
         _EVENT.notify_all()
     return cmd_id
 

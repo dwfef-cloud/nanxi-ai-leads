@@ -198,6 +198,14 @@ def test_requeue_puts_command_back_without_losing_it():
     assert dc.requeue_command("not-taken") is False
 
 
+def test_long_unfiltered_warmup_keeps_inflight_slot_for_whole_round():
+    """停留 60s × 6 屏的一轮 ≈ 8 分钟，在飞占位不能被默认 420s 提前回收（否则同账号窗口会被并发下发）。"""
+    cid = dc.publish({"type": "warmup-watch", "accountId": "a", "scrolls": 6,
+                      "dwellMs": 60000, "deadlineMs": int(time.time() * 1000) + 3600_000})
+    assert dc._INFLIGHT_TIMEOUTS[cid] >= 500
+    dc._INFLIGHT_TIMEOUTS.pop(cid, None)  # 兜底清理，不影响其它用例
+
+
 def test_stale_running_command_is_reaped():
     cid = dc.publish({"type": "read-comments", "accountId": "a"})
     assert dc.next_command("shell")["id"] == cid
