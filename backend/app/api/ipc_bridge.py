@@ -1439,6 +1439,34 @@ def _playbook_presets(_: Any) -> dict:
         return {"success": False, "error": f"预置方案读取失败：{exc}"}
 
 
+# ── 知识库（原「行业获客方案库」）：可编辑工作副本 ─────────────────────────
+# get 返回归一化可编辑库（工作副本优先，否则随包资产）；save 整库原子落盘到
+# DATA_DIR/knowledge_base.json；reset 删除工作副本回到初始数据。
+def _knowledge_base_get(_: Any) -> dict:
+    try:
+        return {"success": True, **playbook_library.knowledge_base_payload()}
+    except (OSError, ValueError) as exc:
+        return {"success": False, "error": f"知识库读取失败：{exc}"}
+
+
+def _knowledge_base_save(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    db = payload.get("db")
+    if not isinstance(db, dict):
+        return {"success": False, "error": "缺少知识库数据"}
+    try:
+        return playbook_library.save_knowledge_base(db)
+    except (OSError, ValueError) as exc:
+        return {"success": False, "error": f"知识库保存失败：{exc}"}
+
+
+def _knowledge_base_reset(_: Any) -> dict:
+    try:
+        return playbook_library.reset_knowledge_base()
+    except (OSError, ValueError) as exc:
+        return {"success": False, "error": f"知识库恢复失败：{exc}"}
+
+
 def _persona_test_quota(_: dict) -> dict:
     return {"success": True, "data": ai_personas.persona_test_quota(DB_PATH, license_local.auth_overlay())}
 
@@ -5184,6 +5212,10 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "query-playbook-comments": _playbook_query,
     "install-playbook-industry": _playbook_install,
     "get-playbook-presets": _playbook_presets,
+    # 知识库（可编辑工作副本）：读取 / 整库保存 / 恢复初始数据
+    "get-knowledge-base": _knowledge_base_get,
+    "save-knowledge-base": _knowledge_base_save,
+    "reset-knowledge-base": _knowledge_base_reset,
     "get-persona-test-quota": _persona_test_quota,
     "dev-test-persona-ai": _persona_test,
     "get-task-model-settings": lambda a: ai_personas.public_model_settings(DB_PATH),

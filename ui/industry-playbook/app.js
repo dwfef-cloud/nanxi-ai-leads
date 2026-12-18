@@ -1,823 +1,1000 @@
-// 数据优先从系统后端 /ipc 读取；独立打开（file://）或后端未启动时回退静态 data.js。
-// 2026-12-08：话术库已接进系统数据层，不再只是前端静态展示。
-let DATA = window.PLAYBOOK_DATA || {};
-let INDUSTRIES = DATA.industries || [];
-let KEYWORDS = DATA.keywords || [];
-let COMMENTS = DATA.comments || [];
-let DELIVERY = DATA.delivery || [];
-let COMPLIANCE = DATA.compliance || [];
-let SOURCES = DATA.sources || [];
-let DATA_SOURCE = "本地静态数据";
-let SYS_STATUS = null;
+/* 知识库（原「行业获客方案库」）· 生产版前端
+ * 数据层：/ipc/get-knowledge-base 读取；所有增删改整库保存到 /ipc/save-knowledge-base
+ * （后端落 DATA_DIR/knowledge_base.json，同时驱动评论生成参照与话术库接入）；
+ * 「恢复初始数据」走 /ipc/reset-knowledge-base 删除工作副本。
+ * 未连接后端（file:// 直接打开）时只显示提示，不再用浏览器本地存储兜底。
+ */
 const CAN_IPC = /^https?:$/.test(location.protocol);
 
-const VIEW_TITLES = {
-  overview: "总览",
-  industries: "行业方案库",
-  keywords: "关键词工作台",
-  comments: "评论话术库",
-  delivery: "产品化交付",
-  compliance: "合规与来源",
-  search: "全局搜索",
-  export: "导出与复用"
-};
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const low = (v) => String(v ?? '').toLowerCase();
+const has = (v, q) => low(v).includes(low(q));
+const uniq = (arr) => Array.from(new Set(arr.filter(Boolean)));
 
-const state = {
-  view: "overview",
-  keywordPage: 1,
-  commentPage: 1,
-  searchType: "all"
-};
+let DB = { industries: [], compliance: [] };
+let META = { customized: false, revision: 0, updatedAt: '' };
+let STATUS = null;
+let READY = false;
 
-const $ = (selector, root = document) => root.querySelector(selector);
-const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
-const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
-  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-}[char]));
-const includes = (value, query) => String(value ?? "").toLowerCase().includes(String(query ?? "").toLowerCase());
-const unique = (items) => Array.from(new Set(items.filter(Boolean)));
-
-// ── 系统数据桥接 ──────────────────────────────────────────────────────────
-// POST /ipc/{channel}，外层 packet.data 是通道返回值。
 async function ipc(channel, args = {}) {
   const resp = await fetch(`/ipc/${channel}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ args: [args] })
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ args: [args] }),
   });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const packet = await resp.json();
-  if (!packet || packet.success === false) throw new Error((packet && packet.error) || "通道未接通");
+  if (!packet || packet.success === false) throw new Error((packet && packet.error) || '通道未接通');
   const data = packet.data;
-  if (data && data.success === false) throw new Error(data.error || data.msg || "系统返回失败");
+  if (data && data.success === false) throw new Error(data.error || data.msg || '系统返回失败');
   return data;
 }
 
-function applyData(lib, source) {
-  if (!lib || !Array.isArray(lib.industries) || !Array.isArray(lib.comments)) return false;
-  DATA = lib;
-  INDUSTRIES = lib.industries || [];
-  KEYWORDS = lib.keywords || [];
-  COMMENTS = lib.comments || [];
-  DELIVERY = lib.delivery || [];
-  COMPLIANCE = lib.compliance || [];
-  SOURCES = lib.sources || [];
-  DATA_SOURCE = source;
-  return true;
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => el.classList.remove('show'), 2200);
 }
-
-function installedInfo() {
-  return (SYS_STATUS && SYS_STATUS.installed) ? SYS_STATUS.installed : {};
-}
-
-function updateSourceBadge() {
-  const el = $("#sys-source");
-  if (!el) return;
-  const dot = $("#sys-dot");
-  const info = installedInfo();
-  const online = DATA_SOURCE === "系统数据库";
-  if (dot) dot.classList.toggle("off", !online);
-  el.textContent = online
-    ? `系统数据库 · 已接入 ${info.industryCount || 0} 个行业 / ${info.variants || 0} 条话术 · ${INDUSTRIES.length} 行业 / ${COMMENTS.length} 评论可读`
-    : `${DATA_SOURCE} · ${INDUSTRIES.length} 行业 / ${COMMENTS.length} 评论`;
-}
-
-async function refreshStatus() {
-  try { SYS_STATUS = await ipc("get-playbook-status", {}); } catch (e) { /* 状态刷新失败不阻断展示 */ }
-  updateSourceBadge();
-}
-
-async function syncPlaybook(force = false) {
-  if (!CAN_IPC) { toast("当前为独立演示模式，请在系统内打开方案库"); return; }
-  const btn = $("#sync-playbook");
-  if (btn) { btn.disabled = true; btn.textContent = "接入中…"; }
+function copy(text, msg = '已复制') {
+  const done = () => toast(msg);
   try {
-    const data = await ipc("sync-playbook-library", { force: !!force });
-    await refreshStatus();
-    const info = installedInfo();
-    toast(data && data.skipped
-      ? `话术库已是最新：${info.industryCount || 0} 个行业已接入`
-      : `已接入 ${(data && data.industries) || info.industryCount || 0} 个行业 / ${(data && data.variants) || info.variants || 0} 条话术`);
-  } catch (err) {
-    toast(`接入失败：${err.message || err}`);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "全量接入系统话术库"; }
-  }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
+      return;
+    }
+  } catch (e) { /* fall through */ }
+  fallbackCopy(text, done);
 }
-
-async function installIndustry(name) {
-  if (!CAN_IPC) { toast("请在系统内打开方案库后再接入"); return; }
-  const btn = document.querySelector('[data-drawer-action="install"]');
-  if (btn) { btn.disabled = true; btn.textContent = "正在接入…"; }
+function fallbackCopy(text, done) {
   try {
-    const data = await ipc("install-playbook-industry", { industry: name });
-    toast(`已接入系统话术库：${name}（${(data && data.variants) || 0} 条评论）`);
-    if (btn) btn.textContent = "✓ 已接入系统话术库";
-    await refreshStatus();
-  } catch (err) {
-    toast(`接入失败：${err.message || err}`);
-    if (btn) { btn.disabled = false; btn.textContent = "接入系统话术库"; }
-  }
-}
-
-function toast(message) {
-  const el = $("#toast");
-  el.textContent = message;
-  el.classList.add("show");
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => el.classList.remove("show"), 1800);
-}
-
-async function copyText(text, message = "已复制到剪贴板") {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast(message);
-  } catch {
-    const area = document.createElement("textarea");
+    const area = document.createElement('textarea');
     area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
+    area.setAttribute('readonly', '');
+    area.style.cssText = 'position:fixed;opacity:0;left:-9999px';
     document.body.appendChild(area);
     area.select();
-    document.execCommand("copy");
+    document.execCommand('copy');
     area.remove();
-    toast(message);
-  }
+  } catch (e) { /* ignore */ }
+  done();
 }
-
 function downloadFile(filename, content, type) {
   const blob = new Blob([content], { type });
   const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
+  const link = document.createElement('a');
   link.href = url;
   link.download = filename;
   document.body.appendChild(link);
   link.click();
   link.remove();
   URL.revokeObjectURL(url);
-  toast("文件已生成");
+  toast('文件已生成：' + filename);
 }
 
-function setView(view) {
-  state.view = view;
-  $$(".nav-item").forEach((btn) => btn.classList.toggle("active", btn.dataset.view === view));
-  $$(".view").forEach((section) => section.classList.toggle("active", section.dataset.view === view));
-  $("#view-title").textContent = VIEW_TITLES[view] || view;
-  window.scrollTo({ top: 0, behavior: "smooth" });
-  observeReveals();
-}
+const findInd = (name) => DB.industries.find((x) => x.name === name);
 
-function observeReveals() {
-  const items = $$(".view.active .reveal:not(.in)");
-  if (!("IntersectionObserver" in window)) {
-    items.forEach((item) => item.classList.add("in"));
-    return;
-  }
-  const observer = new IntersectionObserver((entries) => {
-    entries.forEach((entry) => {
-      if (entry.isIntersecting) {
-        entry.target.classList.add("in");
-        observer.unobserve(entry.target);
-      }
-    });
-  }, { threshold: 0.08 });
-  items.forEach((item) => observer.observe(item));
-}
-
-function badge(value) {
-  const key = String(value || "").slice(0, 1).toLowerCase();
-  const cls = ["a", "b", "c", "l1", "l2", "l3"].includes(key) ? key : "";
-  return `<span class="tag ${cls}">${esc(value)}</span>`;
-}
-
-function fillSelect(selector, values, allLabel = "全部") {
-  const select = $(selector);
-  if (!select) return;
-  select.innerHTML = `<option value="">${esc(allLabel)}</option>${values.map((v) => `<option>${esc(v)}</option>`).join("")}`;
-}
-
-function renderOverview() {
-  const stats = [
-    { label: "覆盖行业", value: INDUSTRIES.length, note: "按赛道与优先级分层" },
-    { label: "高意向关键词", value: KEYWORDS.length, note: "5 类关键词意图" },
-    { label: "评论话术", value: COMMENTS.length, note: "6 类话术均匀分布" },
-    { label: "交付方案", value: DELIVERY.length, note: "可售卖行业包模板" }
-  ];
-  $("#stat-row").innerHTML = stats.map((s) => `
-    <article class="stat-card reveal">
-      <div class="stat-label">${esc(s.label)}</div>
-      <div class="stat-value">${s.value}</div>
-      <div class="stat-note">${esc(s.note)}</div>
-    </article>
-  `).join("");
-
-  const priority = INDUSTRIES.filter((item) => item["优先级"] === "A").slice(0, 9);
-  $("#priority-list").innerHTML = priority.map((item) => `
-    <button class="priority-row" data-open-industry="${esc(item["行业"])}" type="button">
-      <span class="priority-badge">A</span>
-      <span><strong>${esc(item["行业"])}</strong><small>${esc(item["赛道"])} · ${esc(item["核心需求"])}</small></span>
-      <span class="arrow">→</span>
-    </button>
-  `).join("");
-}
-
-function getIndustryFilters() {
-  return {
-    q: $('[data-filter="industry-search"]').value.trim(),
-    priority: $('[data-filter="industry-priority"]').value,
-    segment: $('[data-filter="industry-segment"]').value
-  };
-}
-
-function filteredIndustries() {
-  const f = getIndustryFilters();
-  return INDUSTRIES.filter((item) =>
-    (!f.q || [item["行业"], item["赛道"], item["核心需求"], item["主要痛点"], item["目标客户"]].some((v) => includes(v, f.q))) &&
-    (!f.priority || item["优先级"] === f.priority) &&
-    (!f.segment || item["赛道"] === f.segment)
-  );
-}
-
-function renderIndustries() {
-  const rows = filteredIndustries();
-  $("#industry-count").textContent = `${rows.length} 个行业`;
-  $("#industry-table").innerHTML = `
-    <thead><tr><th>优先级</th><th>行业</th><th>赛道</th><th>核心需求</th><th>主要痛点</th><th>操作</th></tr></thead>
-    <tbody>${rows.map((item) => `
-      <tr>
-        <td>${badge(item["优先级"])}</td>
-        <td><strong>${esc(item["行业"])}</strong><br><span class="comment-meta">${esc(item["目标客户"])}</span></td>
-        <td>${esc(item["赛道"])}</td>
-        <td class="clamp">${esc(item["核心需求"])}</td>
-        <td class="clamp">${esc(item["主要痛点"])}</td>
-        <td><button class="mini-btn" data-open-industry="${esc(item["行业"])}" type="button">详情</button></td>
-      </tr>`).join("")}</tbody>
-  `;
-}
-
-function getKeywordFilters() {
-  return {
-    q: $('[data-filter="keyword-search"]').value.trim(),
-    industry: $('[data-filter="keyword-industry"]').value,
-    type: $('[data-filter="keyword-type"]').value,
-    level: $('[data-filter="keyword-level"]').value
-  };
-}
-
-function filteredKeywords() {
-  const f = getKeywordFilters();
-  return KEYWORDS.filter((item) =>
-    (!f.q || [item["关键词"], item["行业"], item["配套评论钩子"]].some((v) => includes(v, f.q))) &&
-    (!f.industry || item["行业"] === f.industry) &&
-    (!f.type || item["关键词类型"] === f.type) &&
-    (!f.level || item["意向层级"] === f.level)
-  );
-}
-
-function renderPager(container, total, page, pageSize, onChange) {
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-  const current = Math.min(page, pages);
-  $(container).innerHTML = `
-    <button type="button" data-page="prev" ${current <= 1 ? "disabled" : ""}>←</button>
-    <span>${current} / ${pages}</span>
-    <button type="button" data-page="next" ${current >= pages ? "disabled" : ""}>→</button>
-  `;
-  $(container).onclick = (event) => {
-    const btn = event.target.closest("button[data-page]");
-    if (!btn || btn.disabled) return;
-    onChange(btn.dataset.page === "next" ? current + 1 : current - 1);
-  };
-}
-
-function renderKeywords() {
-  const rows = filteredKeywords();
-  const pageSize = 40;
-  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
-  state.keywordPage = Math.min(state.keywordPage, pages);
-  const start = (state.keywordPage - 1) * pageSize;
-  const current = rows.slice(start, start + pageSize);
-  $("#keyword-count").textContent = `${rows.length} 条关键词`;
-  $("#keyword-table").innerHTML = `
-    <thead><tr><th>序号</th><th>行业</th><th>关键词</th><th>类型</th><th>意向</th><th>建议布局</th></tr></thead>
-    <tbody>${current.map((item) => `
-      <tr>
-        <td>${esc(item["序号"])}</td>
-        <td>${esc(item["行业"])}</td>
-        <td><strong>${esc(item["关键词"])}</strong></td>
-        <td>${esc(item["关键词类型"])}</td>
-        <td>${badge(String(item["意向层级"]).slice(0, 2))}</td>
-        <td class="clamp">${esc(item["建议布局位置"])}</td>
-      </tr>`).join("")}</tbody>
-  `;
-  renderPager("#keyword-pager", rows.length, state.keywordPage, pageSize, (page) => {
-    state.keywordPage = page;
-    renderKeywords();
+let FLAT_KW = [], FLAT_CM = [];
+function rebuildFlat() {
+  FLAT_KW = []; FLAT_CM = [];
+  DB.industries.forEach((i) => {
+    i.keywords = i.keywords || [];
+    i.comments = i.comments || [];
+    i.cmTotal = i.comments.length;
+    i.keywords.forEach((k, idx) => FLAT_KW.push({ ...k, industry: i.name, segment: i.segment, _ind: i, _idx: idx }));
+    i.comments.forEach((c, idx) => FLAT_CM.push({ ...c, industry: i.name, _ind: i, _idx: idx }));
   });
 }
 
-function getCommentFilters() {
-  return {
-    q: $('[data-filter="comment-search"]').value.trim(),
-    industry: $('[data-filter="comment-industry"]').value,
-    type: $('[data-filter="comment-type"]').value
-  };
-}
+const state = {
+  indQuery: '', indPriority: '', indSegment: '',
+  selected: '',
+  dtab: 'overview',          // overview | keywords | comments | delivery | compliance | export
+  dcmType: '',
+  exIndustry: '',
+  exMods: { industry: true, keywords: true, comments: true, delivery: true, compliance: true },
+};
 
-function filteredComments() {
-  const f = getCommentFilters();
-  return COMMENTS.filter((item) =>
-    (!f.q || [item["评论内容"], item["对应关键词"], item["行业"]].some((v) => includes(v, f.q))) &&
-    (!f.industry || item["行业"] === f.industry) &&
-    (!f.type || item["话术类型"] === f.type)
-  );
-}
+const cur = () => DB.industries.find((i) => i.name === state.selected) || DB.industries[0];
 
-function renderComments() {
-  const rows = filteredComments();
-  const pageSize = 40;
-  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
-  state.commentPage = Math.min(state.commentPage, pages);
-  const start = (state.commentPage - 1) * pageSize;
-  const current = rows.slice(start, start + pageSize);
-  $("#comment-count").textContent = `${rows.length} 条评论`;
-  $("#comment-list").innerHTML = current.map((item, index) => `
-    <article class="comment-card">
-      <div class="comment-card-head">
-        <span class="tag">${esc(item["话术类型"])}</span>
-        <span class="comment-meta">#${esc(item["序号"])}</span>
-      </div>
-      <p>${esc(item["评论内容"])}</p>
-      <div class="comment-meta">${esc(item["行业"])} · ${esc(item["对应关键词"])}</div>
-      <div class="comment-actions">
-        <button class="mini-btn" data-copy-comment="${esc(item["序号"])}" type="button">复制</button>
-        <button class="mini-btn" data-open-comment="${esc(item["序号"])}" type="button">详情</button>
-      </div>
-    </article>
-  `).join("");
-  renderPager("#comment-pager", rows.length, state.commentPage, pageSize, (page) => {
-    state.commentPage = page;
-    renderComments();
-  });
-}
+/* ---------- 保存（后端持久化） ---------- */
+const snapshot = () => JSON.stringify(DB);
 
-function getDeliveryFilters() {
-  return {
-    q: $('[data-filter="delivery-search"]').value.trim(),
-    industry: $('[data-filter="delivery-industry"]').value
-  };
-}
-
-function filteredDelivery() {
-  const f = getDeliveryFilters();
-  return DELIVERY.filter((item) =>
-    (!f.q || [item["行业"], item["买家画像"], item["核心卖点"], item["30秒介绍话术"], item["建议套餐"]].some((v) => includes(v, f.q))) &&
-    (!f.industry || item["行业"] === f.industry)
-  );
-}
-
-function renderDelivery() {
-  const rows = filteredDelivery();
-  $("#delivery-grid").innerHTML = rows.map((item) => `
-    <button class="delivery-card" data-open-delivery="${esc(item["行业"])}" type="button">
-      <div class="delivery-card-top">${badge(item["优先级"])}<span class="tag">${esc(item["赛道"])}</span></div>
-      <h3>${esc(item["行业"])}</h3>
-      <p>${esc(item["买家画像"])}</p>
-      <div class="delivery-card-footer">点击查看介绍话术 / 演示流程 / 套餐</div>
-    </button>
-  `).join("");
-}
-
-function renderCompliance() {
-  $("#compliance-table").innerHTML = `
-    <thead><tr><th>风险类型</th><th>高风险示例</th><th>合规替代做法</th></tr></thead>
-    <tbody>${COMPLIANCE.map((item) => `
-      <tr>
-        <td><strong>${esc(item["风险类型"])}</strong></td>
-        <td class="clamp">${esc(item["高风险示例"])}</td>
-        <td class="clamp">${esc(item["合规替代做法"])}</td>
-      </tr>`).join("")}</tbody>
-  `;
-  $("#source-list").innerHTML = SOURCES.map((item) => `
-    <div class="source-item">
-      <strong>${esc(item["编号"])} · ${esc(item["来源标题"])}</strong>
-      <a href="${esc(item["链接"])}" target="_blank" rel="noopener noreferrer">${esc(item["链接"])}</a>
-    </div>
-  `).join("");
-}
-
-function collectResults(query, type) {
-  const q = query.trim();
-  if (!q) return [];
-  const result = [];
-  if (type === "all" || type === "industry") {
-    INDUSTRIES.filter((i) => [i["行业"], i["核心需求"], i["主要痛点"], i["目标客户"]].some((v) => includes(v, q)))
-      .forEach((i) => result.push({ kind: "行业", title: i["行业"], desc: i["核心需求"], data: { type: "industry", value: i["行业"] } }));
+// 乐观更新：先按本地改动渲染，再整库提交后端；失败回滚到改动前快照。
+async function commit(prevJson, okMsg) {
+  renderAll();
+  if (!CAN_IPC) {
+    DB = JSON.parse(prevJson);
+    renderAll();
+    toast('未连接系统，改动未保存');
+    return false;
   }
-  if (type === "all" || type === "keyword") {
-    KEYWORDS.filter((i) => includes(i["关键词"], q) || includes(i["行业"], q))
-      .forEach((i) => result.push({ kind: "关键词", title: i["关键词"], desc: `${i["行业"]} · ${i["关键词类型"]} · ${i["意向层级"]}`, data: null }));
+  try {
+    const res = await ipc('save-knowledge-base', { db: JSON.parse(JSON.stringify(DB)) });
+    if (res && res.db && Array.isArray(res.db.industries)) DB = res.db;
+    if (res && res.meta) META = res.meta;
+    renderAll();
+    updateStatusText();
+    toast(okMsg || '已保存');
+    refreshStatus();
+    return true;
+  } catch (err) {
+    DB = JSON.parse(prevJson);
+    renderAll();
+    toast('保存失败：' + (err.message || err));
+    return false;
   }
-  if (type === "all" || type === "comment") {
-    COMMENTS.filter((i) => includes(i["评论内容"], q) || includes(i["对应关键词"], q))
-      .slice(0, 80)
-      .forEach((i) => result.push({ kind: "评论", title: i["评论内容"], desc: `${i["行业"]} · ${i["话术类型"]}`, data: { type: "comment", value: i["序号"] } }));
+}
+
+/* ---------- 系统状态 / 接入 ---------- */
+function updateStatusText() {
+  const el = $('#sysText');
+  const dot = $('#sysDot');
+  if (!el) return;
+  if (!READY) { el.textContent = '正在连接系统数据…'; return; }
+  const inst = STATUS && STATUS.installed ? STATUS.installed : null;
+  const parts = [`系统数据库 · ${DB.industries.length} 行业 / ${FLAT_KW.length} 关键词 / ${FLAT_CM.length.toLocaleString()} 话术`];
+  if (inst && inst.success !== false && inst.industryCount !== undefined) {
+    parts.push(`已接入 ${inst.industryCount} 行业 / ${inst.variants || 0} 条`);
   }
-  if (type === "all" || type === "delivery") {
-    DELIVERY.filter((i) => [i["行业"], i["买家画像"], i["30秒介绍话术"]].some((v) => includes(v, q)))
-      .forEach((i) => result.push({ kind: "交付", title: i["行业"], desc: i["买家画像"], data: { type: "delivery", value: i["行业"] } }));
+  if (META && META.customized) parts.push(`含自定义修改（第 ${META.revision} 版）`);
+  el.textContent = parts.join(' · ');
+  if (dot) {
+    dot.classList.toggle('off', !CAN_IPC);
+    const stale = !!(inst && inst.kbRevision !== undefined && inst.kbDataRevision !== undefined && inst.kbRevision !== inst.kbDataRevision);
+    dot.classList.toggle('stale', stale);
+    dot.title = stale ? '知识库有改动尚未接入系统话术库，点右侧「全量接入系统话术库」更新' : '';
   }
-  return result.slice(0, 120);
 }
 
-function renderSearch() {
-  const query = $("#cross-search").value;
-  const results = collectResults(query, state.searchType);
-  $("#search-results").innerHTML = results.length
-    ? results.map((r) => `
-        <button class="result-item" ${r.data ? `data-result-type="${esc(r.data.type)}" data-result-value="${esc(r.data.value)}"` : ""} type="button">
-          <span class="result-kind">${esc(r.kind)}</span>
-          <strong>${esc(r.title)}</strong>
-          <p>${esc(r.desc)}</p>
-        </button>`).join("")
-    : `<div class="empty-state">${query ? "没有找到匹配内容，换个说法试试。" : "输入关键词开始跨行业、关键词、评论和交付方案搜索。"}</div>`;
-  $$("#search-tabs .chip").forEach((chip) => chip.classList.toggle("active", chip.dataset.type === state.searchType));
+async function refreshStatus() {
+  if (!CAN_IPC) { updateStatusText(); return; }
+  try { STATUS = await ipc('get-playbook-status', {}); } catch (e) { /* 状态刷新失败不阻断展示 */ }
+  updateStatusText();
 }
 
-function openDrawer(title, kicker, blocks, actions = []) {
-  $("#drawer-title").textContent = title;
-  $("#drawer-kicker").textContent = kicker;
-  $("#drawer-body").innerHTML = blocks.map((block) => `
-    <div class="detail-block">
-      <div class="detail-label">${esc(block.label)}</div>
-      <div class="detail-value">${esc(block.value)}</div>
-    </div>
-  `).join("") + `
-    ${actions.length ? `<div class="detail-actions">${actions.map((a) => `<button class="${a.primary ? "primary-btn" : "ghost-btn"}" data-drawer-action="${esc(a.action)}" data-drawer-value="${esc(a.value)}" type="button">${esc(a.label)}</button>`).join("")}</div>` : ""}
-  `;
-  $("#drawer").classList.add("open");
-  $("#drawer").setAttribute("aria-hidden", "false");
-  $("#drawer-backdrop").classList.add("open");
+async function syncPlaybook(force) {
+  const btn = $('#syncPlaybook');
+  if (!CAN_IPC) { toast('未连接系统，无法接入话术库'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '接入中…'; }
+  try {
+    const data = await ipc('sync-playbook-library', { force: !!force });
+    await refreshStatus();
+    const info = (STATUS && STATUS.installed) || {};
+    toast(data && data.skipped
+      ? `话术库已是最新：${info.industryCount || 0} 个行业 / ${info.variants || 0} 条已接入`
+      : `已接入 ${(data && data.industries) || info.industryCount || 0} 个行业 / ${(data && data.variants) || info.variants || 0} 条话术`);
+  } catch (err) {
+    toast(`接入失败：${err.message || err}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '全量接入系统话术库'; }
+  }
 }
 
-function closeDrawer() {
-  $("#drawer").classList.remove("open");
-  $("#drawer").setAttribute("aria-hidden", "true");
-  $("#drawer-backdrop").classList.remove("open");
+async function installIndustry(name) {
+  const btn = $('#indDetail [data-act="install"]');
+  if (!CAN_IPC) { toast('未连接系统，无法接入话术库'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '正在接入…'; }
+  try {
+    const data = await ipc('install-playbook-industry', { industry: name });
+    toast(`已接入系统话术库：${name}（${(data && data.variants) || 0} 条评论）`);
+    if (btn) { btn.disabled = false; btn.textContent = '✓ 已接入话术库'; }
+    await refreshStatus();
+  } catch (err) {
+    toast(`接入失败：${err.message || err}`);
+    if (btn) { btn.disabled = false; btn.textContent = '接入话术库'; }
+  }
 }
 
-// 把「行业方案」映射为系统 IP 人设卡字段。id 用行业名做稳定键，
+// 把「行业」映射为系统 IP 人设卡字段。id 用行业名做稳定键，
 // 重复点击走后端 upsert（同 id 覆盖），不会产生重复人设。
 function industryToPersona(item) {
-  const industry = item["行业"] || "";
-  const track = item["赛道"] || "";
-  const target = item["目标客户"] || "";
-  const need = item["核心需求"] || "";
-  const pain = item["主要痛点"] || "";
-  const opener = item["私信/评论开场"] || "";
-  const qualify = item["资格摸底问题"] || "";
-  const avoid = item["禁用表述"] || "";
-  const goal = [target, need].filter(Boolean).join("；");
+  const industry = item.name || '';
+  const track = item.segment || '';
+  const target = item.target || '';
+  const need = item.need || '';
+  const pain = item.pain || '';
+  const opener = item.opener || '';
+  const qualify = item.qualify || '';
+  const avoid = item.avoid || '';
+  const goal = [target, need].filter(Boolean).join('；');
   const prompt = [
-    need ? `核心需求：${need}。` : "",
-    pain ? `客户痛点：${pain}。` : "",
-    opener ? `开场参考：${opener}` : "",
-    qualify ? `资格摸底：${qualify}` : "",
-    avoid ? `严禁表述：${avoid}。` : "",
-    "评论要像真实同行交流，先共鸣再引导，不硬推、不留联系方式。"
-  ].filter(Boolean).join("\n");
+    need ? `核心需求：${need}。` : '',
+    pain ? `客户痛点：${pain}。` : '',
+    opener ? `开场参考：${opener}` : '',
+    qualify ? `资格摸底：${qualify}` : '',
+    avoid ? `严禁表述：${avoid}。` : '',
+    '评论要像真实同行交流，先共鸣再引导，不硬推、不留联系方式。',
+  ].filter(Boolean).join('\n');
   return {
     id: `persona_playbook_${industry}`,
-    category: "custom",
+    category: 'custom',
     name: industry,
     subtitle: track,
     role: `${industry}行业获客顾问`,
-    goal: goal,
-    style: "",
-    prompt: prompt,
-    firstPostGoal: "",
-    firstPostStyle: ""
+    goal,
+    style: '',
+    prompt,
+    firstPostGoal: '',
+    firstPostStyle: '',
   };
 }
 
 async function setIndustryAsPersona(name) {
-  const item = INDUSTRIES.find((i) => i["行业"] === name);
+  const item = findInd(name);
   if (!item) return;
   const persona = industryToPersona(item);
-  const btn = document.querySelector('[data-drawer-action="set-persona"]');
-  if (btn) { btn.disabled = true; btn.textContent = "正在写入…"; }
+  const btn = $('#indDetail [data-act="persona"]');
+  if (btn) { btn.disabled = true; btn.textContent = '正在写入…'; }
   try {
-    const resp = await fetch("/ipc/upsert-playbook-persona", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ args: [persona] })
-    });
-    const packet = await resp.json();
-    const data = packet && packet.data;
-    if (!resp.ok || packet.success === false || !data || data.success !== true) {
-      throw new Error((data && data.msg) || (packet && packet.error) || "写入失败");
-    }
-    toast(`已设为IP人设：${persona.name}（到 IP定位 查看）`);
-    if (btn) { btn.textContent = "✓ 已设为IP人设"; }
+    if (!CAN_IPC) throw new Error('未连接系统');
+    await ipc('upsert-playbook-persona', persona);
+    toast(`已设为 IP 人设：${persona.name}（到「IP定位」查看）`);
+    if (btn) { btn.disabled = false; btn.textContent = '✓ 已设为 IP 人设'; }
   } catch (err) {
     toast(`写入失败：${err.message || err}`);
-    if (btn) { btn.disabled = false; btn.textContent = "设为IP人设 →"; }
+    if (btn) { btn.disabled = false; btn.textContent = '设为 IP 人设'; }
   }
 }
 
-function openIndustry(name) {
-  const item = INDUSTRIES.find((i) => i["行业"] === name);
-  if (!item) return;
-  const kwCount = KEYWORDS.filter((k) => k["行业"] === name).length;
-  const cmCount = COMMENTS.filter((c) => c["行业"] === name).length;
-  openDrawer(name, "INDUSTRY PROFILE", [
-    { label: "优先级 / 赛道", value: `${item["优先级"]} · ${item["赛道"]}` },
-    { label: "目标客户", value: item["目标客户"] },
-    { label: "核心需求", value: item["核心需求"] },
-    { label: "主要痛点", value: item["主要痛点"] },
-    { label: "高意向关键词", value: item["高意向关键词"] },
-    { label: "评论截流话术", value: item["评论截流话术"] },
-    { label: "私信 / 评论开场", value: item["私信/评论开场"] },
-    { label: "资格摸底问题", value: item["资格摸底问题"] },
-    { label: "禁用表述", value: item["禁用表述"] },
-    { label: "关联数据", value: `${kwCount} 条关键词 · ${cmCount} 条评论` }
-  ], [
-    { label: "设为IP人设 →", action: "set-persona", value: name, primary: true },
-    { label: "接入系统话术库", action: "install", value: name },
-    { label: "查看关键词", action: "keywords", value: name },
-    { label: "查看评论", action: "comments", value: name },
-    { label: "查看交付方案", action: "delivery", value: name }
-  ]);
+/* ---------- 选项填充 ---------- */
+function fillSelect(el, items, allLabel) {
+  el.innerHTML = `<option value="">${esc(allLabel)}</option>` + items.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
 }
 
-function openComment(seq) {
-  const item = COMMENTS.find((c) => String(c["序号"]) === String(seq));
-  if (!item) return;
-  openDrawer(`评论 #${item["序号"]}`, "COMMENT SCRIPT", [
-    { label: "行业 / 赛道", value: `${item["行业"]} · ${item["赛道"]}` },
-    { label: "话术类型", value: item["话术类型"] },
-    { label: "对应关键词", value: item["对应关键词"] },
-    { label: "评论内容", value: item["评论内容"] },
-    { label: "适用场景", value: item["适用场景"] },
-    { label: "使用提醒", value: item["使用提醒"] }
-  ], [{ label: "复制评论", action: "copy-comment", value: item["评论内容"] }]);
+/* ---------- 行业列表 ---------- */
+function renderStats() {
+  const s = [
+    [DB.industries.length, '覆盖行业'],
+    [FLAT_KW.length, '高意向关键词'],
+    [FLAT_CM.length.toLocaleString(), '评论话术'],
+    [DB.industries.filter((i) => i.delivery).length, '交付方案'],
+  ];
+  $('#statStrip').innerHTML = s.map(([n, l]) => `<div class="stat"><b>${n}</b><span>${esc(l)}</span></div>`).join('');
 }
 
-function openDelivery(name) {
-  const item = DELIVERY.find((d) => d["行业"] === name);
-  if (!item) return;
-  openDrawer(name, "DELIVERY PLAN", Object.keys(item).filter((k) => k !== "行业").map((key) => ({ label: key, value: item[key] })), [
-    { label: "导出该行业包", action: "export-industry", value: name }
-  ]);
+function renderIndList() {
+  const q = state.indQuery.trim();
+  const rows = DB.industries.filter((i) =>
+    (!q || [i.name, i.segment, i.need, i.pain, i.target].some((v) => has(v, q))) &&
+    (!state.indPriority || i.priority === state.indPriority) &&
+    (!state.indSegment || i.segment === state.indSegment)
+  );
+  $('#indCount').textContent = `${rows.length} 个行业`;
+  $('#indList').innerHTML = rows.map((i) => `
+    <button class="ind-row${i.name === state.selected ? ' active' : ''}" data-ind="${esc(i.name)}" type="button">
+      <span class="pri ${esc(String(i.priority || 'C').toLowerCase())}">${esc(i.priority || 'C')}</span>
+      <span class="ind-main">
+        <strong>${esc(i.name)}</strong>
+        <small>${esc(i.segment)} · ${esc(i.need)}</small>
+      </span>
+      <span class="ind-n">${(i.keywords || []).length} 词 · ${(i.comments || []).length} 话</span>
+    </button>`).join('') || `<div class="empty">没有匹配的行业，换个词试试</div>`;
 }
 
-function buildPackage(industryName, modules) {
-  const industry = INDUSTRIES.find((i) => i["行业"] === industryName);
-  if (!industry) return "";
-  const lines = [`# ${industryName} · 行业获客包`, "", "> 数据来源：抖音获客系统行业话术关键词汇总表。实际发布前请结合具体视频改写，并核对平台规则与客户资质。", ""];
-  if (modules.industry) {
-    lines.push("## 行业痛点与目标客户", "", `目标客户：${industry["目标客户"]}`, `核心需求：${industry["核心需求"]}`, `主要痛点：${industry["主要痛点"]}`, `资格摸底：${industry["资格摸底问题"]}`, "");
+const IND_DTABS = ['overview', 'keywords', 'comments', 'delivery'];
+
+/* ---------- 详情各子页 ---------- */
+function ovRow(label, html, opts) {
+  opts = opts || {};
+  if (!opts.key) return `<div class="ov-row"><div class="ov-label">${esc(label)}</div><div class="ov-text">${html}</div></div>`;
+  const isExtra = opts.idx !== undefined;
+  const idxAttr = isExtra ? ` data-idx="${opts.idx}"` : '';
+  const del = isExtra ? `<button class="copy danger" data-ovdel="${opts.idx}" type="button">删除</button>` : '';
+  return `<div class="ov-row ov-editable">
+    <div class="ov-label">${esc(label)}</div>
+    <div class="ov-text">${html || '<span class="ov-empty">未填写</span>'}</div>
+    <span class="ov-acts">
+      <button class="copy" data-ovedit="${opts.key}"${idxAttr} type="button">编辑</button>${del}
+    </span>
+  </div>`;
+}
+
+/* 概览里可直接点「编辑」逐项修改的字段 */
+const OV_FIELDS = {
+  target: { label: '目标客户', rows: 2, ph: '如：婚纱摄影工作室、旅拍公司' },
+  need: { label: '核心需求', rows: 2 },
+  pain: { label: '主要痛点', rows: 3 },
+  kwHeadline: { label: '高意向关键词', rows: 2, hint: '多个关键词用分号「；」分隔，概览里显示为标签' },
+  hook: { label: '评论截流话术', rows: 3 },
+  opener: { label: '私信 / 评论开场', rows: 2 },
+  qualify: { label: '资格摸底问题', rows: 2 },
+  avoid: { label: '禁用表述', rows: 2, hint: '多条用顿号「、」或逗号分隔' },
+};
+
+function complianceHtml() {
+  return `<div class="dbar">
+      <span class="meta">全行业通用 · 共 ${DB.compliance.length} 条</span>
+      <span class="grow"></span>
+      <button class="btn sm" data-add="compliance" type="button">＋ 新增红线</button>
+    </div>
+    <table class="tbl" id="cmpTable">
+      <thead><tr><th style="width:110px">风险类型</th><th>高风险示例</th><th>合规替代做法</th><th style="width:116px">操作</th></tr></thead>
+      <tbody>${DB.compliance.map((c, idx) => `
+        <tr>
+          <td class="strong">${esc(c.type)}</td>
+          <td class="sub">${esc(c.bad)}</td>
+          <td class="sub">${esc(c.good)}</td>
+          <td><div class="row-acts">
+            <button class="copy" data-edit="compliance" data-idx="${idx}" type="button">编辑</button>
+            <button class="copy danger" data-del="compliance" data-idx="${idx}" type="button">删除</button>
+          </div></td>
+        </tr>`).join('') || `<tr><td colspan="4" class="empty">暂无合规红线，点右上角「新增红线」添加</td></tr>`}</tbody>
+    </table>`;
+}
+
+function exportHtml(i) {
+  const ex = state.exIndustry && findInd(state.exIndustry) ? state.exIndustry : i.name;
+  const m = state.exMods;
+  return `<div class="export-grid">
+    <div class="export-form">
+      <label class="field-label" for="exIndustry">选择行业</label>
+      <select class="input" id="exIndustry">${DB.industries.map((x) => `<option value="${esc(x.name)}"${x.name === ex ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+      <span class="field-label" style="margin-top:16px">包含模块</span>
+      <label class="check"><input type="checkbox" data-module="industry"${m.industry ? ' checked' : ''}><span>行业痛点与摸底问题</span></label>
+      <label class="check"><input type="checkbox" data-module="keywords"${m.keywords ? ' checked' : ''}><span>高意向关键词</span></label>
+      <label class="check"><input type="checkbox" data-module="comments"${m.comments ? ' checked' : ''}><span>评论话术（前 30 条）</span></label>
+      <label class="check"><input type="checkbox" data-module="delivery"${m.delivery ? ' checked' : ''}><span>产品化交付方案</span></label>
+      <label class="check"><input type="checkbox" data-module="compliance"${m.compliance ? ' checked' : ''}><span>合规红线</span></label>
+      <div class="form-acts" style="border-top:0;position:static;margin-top:14px;padding-top:4px">
+        <button class="btn primary sm" id="exMd" type="button">导出 Markdown</button>
+        <button class="btn sm" id="exJson" type="button">导出 JSON</button>
+      </div>
+    </div>
+    <div>
+      <span class="field-label">导出内容预览</span>
+      <pre class="export-preview" id="exPreview"></pre>
+    </div>
+  </div>`;
+}
+
+function detailBody(i) {
+  if (state.dtab === 'overview') {
+    const chips = String(i.kwHeadline || '').split(/[；;]/).map((k) => k.trim()).filter(Boolean)
+      .map((k) => `<span class="kw-chip">${esc(k)}</span>`).join('');
+    const extra = Array.isArray(i.extra) ? i.extra : [];
+    return `<div>${[
+      ovRow('目标客户', i.target ? esc(i.target) : '', { key: 'target' }),
+      ovRow('核心需求', i.need ? esc(i.need) : '', { key: 'need' }),
+      ovRow('主要痛点', i.pain ? esc(i.pain) : '', { key: 'pain' }),
+      ovRow('高意向关键词', i.kwHeadline ? chips : '', { key: 'kwHeadline' }),
+      ovRow('评论截流话术', i.hook ? `<blockquote>${esc(i.hook)}</blockquote>` : '', { key: 'hook' }),
+      ovRow('私信 / 评论开场', i.opener ? esc(i.opener) : '', { key: 'opener' }),
+      ovRow('资格摸底问题', i.qualify ? esc(i.qualify) : '', { key: 'qualify' }),
+      ovRow('禁用表述', i.avoid ? `<span class="avoid">${esc(i.avoid)}</span>` : '', { key: 'avoid' }),
+      ...extra.map((e, idx) => ovRow(e.label || '未命名条目', e.text ? esc(e.text) : '', { key: 'extra', idx })),
+    ].join('')}</div>
+    <button class="ov-add" data-ovadd type="button">＋ 添加条目（自定义一行，如：常见异议、成交案例、竞品对比）</button>`;
   }
-  if (modules.keywords) {
-    lines.push("## 高意向关键词", "");
-    KEYWORDS.filter((k) => k["行业"] === industryName).forEach((k) => lines.push(`- ${k["关键词"]}（${k["关键词类型"]} / ${k["意向层级"]}）`));
-    lines.push("");
+  if (state.dtab === 'keywords') {
+    const rows = (i.keywords || []).map((k, idx) => `
+      <tr>
+        <td class="sub">${idx + 1}</td>
+        <td class="strong">${esc(k.text)}</td>
+        <td class="sub">${esc(k.type)}</td>
+        <td><span class="lv ${esc(low(k.level).slice(0, 2))}">${esc(k.level)}</span></td>
+        <td class="sub">${esc(k.place)}</td>
+        <td><div class="row-acts">
+          <button class="copy" data-edit="keyword" data-name="${esc(i.name)}" data-idx="${idx}" type="button">编辑</button>
+          <button class="copy" data-copy="${esc(k.text)}" type="button">复制</button>
+          <button class="copy danger" data-del="keyword" data-name="${esc(i.name)}" data-idx="${idx}" type="button">删除</button>
+        </div></td>
+      </tr>`).join('');
+    return `<div class="dbar">
+        <span class="meta">共 ${(i.keywords || []).length} 条</span>
+        <span class="grow"></span>
+        <button class="btn sm" data-add="keyword" data-name="${esc(i.name)}" type="button">＋ 添加关键词</button>
+      </div>
+      <table class="tbl">
+      <thead><tr><th style="width:34px">#</th><th>关键词</th><th style="width:96px">类型</th><th style="width:96px">意向</th><th>建议布局位置</th><th style="width:134px">操作</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="6" class="empty">还没有关键词，点右上角「添加关键词」</td></tr>`}</tbody>
+    </table>`;
   }
-  if (modules.comments) {
-    lines.push("## 评论话术（前30条）", "");
-    COMMENTS.filter((c) => c["行业"] === industryName).slice(0, 30).forEach((c) => lines.push(`- [${c["话术类型"]}] ${c["评论内容"]}`));
-    lines.push("");
+  if (state.dtab === 'comments') {
+    const comments = i.comments || [];
+    const types = uniq(comments.map((c) => c.type));
+    const list = comments.map((c, idx) => ({ c, idx })).filter(({ c }) => !state.dcmType || c.type === state.dcmType);
+    return `<div class="dbar">
+        <div class="chip-row" id="dcmTypes">
+          <button class="chip${state.dcmType === '' ? ' active' : ''}" data-dcm="" type="button">全部 ${comments.length}</button>
+          ${types.map((t) => `<button class="chip${state.dcmType === t ? ' active' : ''}" data-dcm="${esc(t)}" type="button">${esc(t)}</button>`).join('')}
+        </div>
+        <span class="grow"></span>
+        <button class="btn sm" data-add="comment" data-name="${esc(i.name)}" type="button">＋ 添加话术</button>
+      </div>
+      ${list.length ? `<div class="cm-grid">${list.map(({ c, idx }) => `
+        <article class="cm-card">
+          <div class="cm-head"><span class="tag">${esc(c.type)}</span><span class="row-acts">
+            <button class="copy" data-edit="comment" data-name="${esc(i.name)}" data-idx="${idx}" type="button">编辑</button>
+            <button class="copy" data-copy="${esc(c.text)}" type="button">复制</button>
+            <button class="copy danger" data-del="comment" data-name="${esc(i.name)}" data-idx="${idx}" type="button">删除</button>
+          </span></div>
+          <p>${esc(c.text)}</p>
+          <div class="cm-foot">对应关键词：${esc(c.kw)}</div>
+        </article>`).join('')}</div>` : `<div class="empty">还没有符合条件的话术，点右上角「添加话术」</div>`}`;
   }
-  if (modules.delivery) {
-    const d = DELIVERY.find((x) => x["行业"] === industryName);
-    if (d) {
-      lines.push("## 产品化交付", "", `买家画像：${d["买家画像"]}`, `核心卖点：${d["核心卖点"]}`, `介绍话术：${d["30秒介绍话术"]}`, `演示流程：${d["演示流程"]}`, `建议套餐：${d["建议套餐"]}`, `交付清单：${d["交付清单"]}`, `成功指标：${d["客户成功指标"]}`, "");
-    }
+  if (state.dtab === 'delivery') {
+    const d = i.delivery;
+    if (!d) return `<div class="empty">该行业暂无交付方案<br><br><button class="btn primary sm" data-add="delivery" data-name="${esc(i.name)}" type="button">＋ 新建交付方案</button></div>`;
+    return `<div class="dbar">
+        <span class="meta">产品化交付方案</span>
+        <span class="grow"></span>
+        <button class="btn sm" data-edit="delivery" data-name="${esc(i.name)}" type="button">编辑交付方案</button>
+      </div>
+      <div>${[
+        ovRow('买家画像', esc(d.buyer)),
+        ovRow('核心卖点', esc(d.selling)),
+        ovRow('30 秒介绍话术', `<blockquote>${esc(d.pitch)}</blockquote>`),
+        ovRow('演示流程', esc(d.demo)),
+        ovRow('建议套餐', esc(d.plan)),
+        ovRow('交付清单', esc(d.checklist)),
+        ovRow('客户成功指标', esc(d.kpi)),
+        ovRow('风险提示', `<span class="avoid">${esc(d.risk)}</span>`),
+        ovRow('首批样板建议', esc(d.sample)),
+      ].join('')}</div>`;
   }
-  if (modules.compliance) {
-    lines.push("## 合规红线", "");
-    COMPLIANCE.forEach((c) => lines.push(`- ${c["风险类型"]}：${c["合规替代做法"]}`));
-  }
-  return lines.join("\n");
+  if (state.dtab === 'compliance') return complianceHtml();
+  if (state.dtab === 'export') return exportHtml(i);
+  return '';
 }
 
-function currentModules() {
-  const modules = {};
-  $$("[data-module]").forEach((input) => { modules[input.dataset.module] = input.checked; });
-  return modules;
+function renderDetail() {
+  const i = cur();
+  if (!i) {
+    $('#indDetail').innerHTML = `<div class="empty">还没有行业，点左上角「＋ 新建行业」开始添加</div>`;
+    return;
+  }
+  const tab = state.dtab;
+  $('#indDetail').innerHTML = `
+    <div class="detail-head">
+      <div class="detail-title">
+        <h2>${esc(i.name)}</h2>
+        <span class="pill">${esc(i.priority)} 优先级</span>
+        <span class="pill">${esc(i.segment)}</span>
+      </div>
+      <div class="detail-tabs" id="detailTabs">
+        <button class="dtab${tab === 'overview' ? ' active' : ''}" data-dtab="overview" type="button">概览</button>
+        <button class="dtab${tab === 'keywords' ? ' active' : ''}" data-dtab="keywords" type="button">关键词<em>${(i.keywords || []).length}</em></button>
+        <button class="dtab${tab === 'comments' ? ' active' : ''}" data-dtab="comments" type="button">评论话术<em>${(i.comments || []).length}</em></button>
+        <button class="dtab${tab === 'delivery' ? ' active' : ''}" data-dtab="delivery" type="button">交付方案</button>
+        <span class="dtab-sep" aria-hidden="true"></span>
+        <button class="dtab${tab === 'compliance' ? ' active' : ''}" data-dtab="compliance" type="button">合规<em>${DB.compliance.length}</em></button>
+        <button class="dtab${tab === 'export' ? ' active' : ''}" data-dtab="export" type="button">导出</button>
+      </div>
+      <div class="detail-actions">
+        <button class="btn sm" data-edit="industry" data-name="${esc(i.name)}" type="button">编辑行业</button>
+        <button class="btn primary sm" data-act="persona" type="button">设为 IP 人设</button>
+        <button class="btn sm" data-act="install" type="button">接入话术库</button>
+      </div>
+    </div>
+    <div class="detail-body" id="detailBody">${detailBody(i)}</div>`;
+  if (state.dtab === 'export') updateExport();
 }
 
-function updateExportPreview() {
-  const name = $("#export-industry").value;
-  const text = buildPackage(name, currentModules());
-  $("#export-preview").textContent = text ? text.slice(0, 2600) + (text.length > 2600 ? "\n\n… 预览已截断，导出文件包含完整内容。" : "") : "选择一个行业后，这里会显示将要导出的内容结构。";
+/* ---------- 导出 ---------- */
+function buildMd(name, mods) {
+  const i = findInd(name);
+  if (!i) return '';
+  const L = [`# ${i.name} · 行业获客包`, '', '> 来自系统知识库。发布前请结合具体视频改写并核对平台规则。', ''];
+  if (mods.industry) {
+    L.push('## 行业痛点与目标客户', '', `目标客户：${i.target}`, `核心需求：${i.need}`, `主要痛点：${i.pain}`, `资格摸底：${i.qualify}`, '');
+    (i.extra || []).forEach((e) => L.push(`${e.label}：${e.text}`));
+    if ((i.extra || []).length) L.push('');
+  }
+  if (mods.keywords) { L.push('## 高意向关键词', ''); (i.keywords || []).forEach((k) => L.push(`- ${k.text}（${k.type} / ${k.level}）`)); L.push(''); }
+  if (mods.comments) { L.push('## 评论话术（前 30 条）', ''); (i.comments || []).slice(0, 30).forEach((c) => L.push(`- [${c.type}] ${c.text}`)); L.push(''); }
+  if (mods.delivery && i.delivery) { const d = i.delivery; L.push('## 产品化交付', '', `买家画像：${d.buyer}`, `核心卖点：${d.selling}`, `介绍话术：${d.pitch}`, `演示流程：${d.demo}`, `建议套餐：${d.plan}`, `交付清单：${d.checklist}`, `客户成功指标：${d.kpi}`, ''); }
+  if (mods.compliance) { L.push('## 合规红线', ''); DB.compliance.forEach((c) => L.push(`- ${c.type}：${c.good}`)); }
+  return L.join('\n');
+}
+function updateExport() {
+  const sel = $('#exIndustry');
+  if (!sel) return;
+  state.exIndustry = sel.value;
+  const text = buildMd(sel.value, state.exMods);
+  $('#exPreview').textContent = text ? (text.length > 2400 ? text.slice(0, 2400) + '\n\n… 预览已截断，导出文件包含完整内容。' : text) : '选择一个行业后，这里显示将要导出的内容结构。';
 }
 
-function initFilters() {
-  const industryNames = INDUSTRIES.map((i) => i["行业"]);
-  const segments = unique(INDUSTRIES.map((i) => i["赛道"]));
-  const keywordTypes = unique(KEYWORDS.map((k) => k["关键词类型"]));
-  const keywordLevels = unique(KEYWORDS.map((k) => k["意向层级"]));
-  const commentTypes = unique(COMMENTS.map((c) => c["话术类型"]));
-
-  fillSelect('[data-filter="industry-segment"]', segments);
-  fillSelect('[data-filter="keyword-industry"]', industryNames);
-  fillSelect('[data-filter="keyword-type"]', keywordTypes);
-  fillSelect('[data-filter="keyword-level"]', keywordLevels);
-  fillSelect('[data-filter="comment-industry"]', industryNames);
-  fillSelect('[data-filter="comment-type"]', commentTypes);
-  fillSelect('[data-filter="delivery-industry"]', industryNames);
-  fillSelect("#export-industry", industryNames, "请选择行业");
-
-  const mapping = {
-    "industry-search": renderIndustries,
-    "industry-priority": renderIndustries,
-    "industry-segment": renderIndustries,
-    "keyword-search": () => { state.keywordPage = 1; renderKeywords(); },
-    "keyword-industry": () => { state.keywordPage = 1; renderKeywords(); },
-    "keyword-type": () => { state.keywordPage = 1; renderKeywords(); },
-    "keyword-level": () => { state.keywordPage = 1; renderKeywords(); },
-    "comment-search": () => { state.commentPage = 1; renderComments(); },
-    "comment-industry": () => { state.commentPage = 1; renderComments(); },
-    "comment-type": () => { state.commentPage = 1; renderComments(); },
-    "delivery-search": renderDelivery,
-    "delivery-industry": renderDelivery
-  };
-  Object.entries(mapping).forEach(([key, fn]) => {
-    const el = $(`[data-filter="${key}"]`);
-    if (el) el.addEventListener(el.tagName === "INPUT" ? "input" : "change", fn);
-  });
-
-  $$("[data-clear]").forEach((btn) => btn.addEventListener("click", () => {
-    const scope = btn.dataset.clear;
-    const prefixes = scope === "industries" ? ["industry"] : ["comment"];
-    prefixes.forEach((prefix) => {
-      $$(`[data-filter^="${prefix}-"]`).forEach((el) => { el.value = ""; });
-    });
-    if (scope === "industries") renderIndustries();
-    if (scope === "comments") { state.commentPage = 1; renderComments(); }
-    if (scope === "delivery") renderDelivery();
-  }));
+/* ---------- 抽屉 ---------- */
+function openDrawer(title, html) {
+  $('#drawerTitle').textContent = title;
+  $('#drawerBody').innerHTML = html;
+  $('#drawer').classList.add('open');
+  $('#drawer').setAttribute('aria-hidden', 'false');
+  $('#drawerBackdrop').classList.add('open');
+}
+function closeDrawer() {
+  editing = null;
+  $('#drawer').classList.remove('open');
+  $('#drawer').setAttribute('aria-hidden', 'true');
+  $('#drawerBackdrop').classList.remove('open');
 }
 
-function initEvents() {
-  $("#nav").addEventListener("click", (event) => {
-    const btn = event.target.closest(".nav-item");
-    if (btn) setView(btn.dataset.view);
+/* ---------- 编辑 / 添加 ---------- */
+let editing = null;
+
+function armDelete(btn) {
+  if (!btn._orig) btn._orig = btn.textContent;
+  if (btn._timer) clearTimeout(btn._timer);
+  btn.dataset.armed = '1';
+  btn.textContent = '确认删除？';
+  btn.classList.add('armed');
+  btn._timer = setTimeout(() => {
+    if (!btn.isConnected) return;
+    btn.dataset.armed = '';
+    btn.textContent = btn._orig;
+    btn.classList.remove('armed');
+  }, 2800);
+}
+
+function formSchema(kind) {
+  if (kind === 'industry') {
+    return { fields: [
+      { k: 'name', label: '行业名称', type: 'text', req: true },
+      { k: 'priority', label: '优先级', type: 'select', options: ['A', 'B', 'C'] },
+      { k: 'segment', label: '赛道', type: 'text', ph: '如：本地生活 / 招商加盟' },
+      { k: 'target', label: '目标客户', type: 'textarea', rows: 2 },
+      { k: 'need', label: '核心需求', type: 'textarea', rows: 2 },
+      { k: 'pain', label: '主要痛点', type: 'textarea', rows: 3 },
+      { k: 'kwHeadline', label: '高意向关键词', type: 'textarea', rows: 2, hint: '多个关键词用分号「；」分隔' },
+      { k: 'hook', label: '评论截流话术', type: 'textarea', rows: 3 },
+      { k: 'opener', label: '私信 / 评论开场', type: 'textarea', rows: 2 },
+      { k: 'qualify', label: '资格摸底问题', type: 'textarea', rows: 2 },
+      { k: 'avoid', label: '禁用表述', type: 'textarea', rows: 2 },
+      { k: 'note', label: '备注', type: 'textarea', rows: 2 },
+    ] };
+  }
+  if (kind === 'keyword') {
+    return { fields: [
+      { k: 'industry', label: '所属行业', type: 'select', options: DB.industries.map((x) => x.name) },
+      { k: 'text', label: '关键词', type: 'text', req: true },
+      { k: 'type', label: '关键词类型', type: 'text', ph: '如：痛点共鸣 / 场景需求词' },
+      { k: 'level', label: '意向层级', type: 'select', options: uniq(FLAT_KW.map((x) => x.level).concat(['L1 高意向', 'L2 决策期', 'L3 培育期'])) },
+      { k: 'place', label: '建议布局位置', type: 'textarea', rows: 2, ph: '如：视频标题 / 口播前 3 秒 / 评论区置顶' },
+    ] };
+  }
+  if (kind === 'comment') {
+    return { fields: [
+      { k: 'industry', label: '所属行业', type: 'select', options: DB.industries.map((x) => x.name) },
+      { k: 'type', label: '话术类型', type: 'text', req: true, ph: '如：痛点共鸣 / 经验分享 / 避坑提醒' },
+      { k: 'text', label: '评论内容', type: 'textarea', rows: 4, req: true },
+      { k: 'kw', label: '对应关键词', type: 'text' },
+    ] };
+  }
+  if (kind === 'delivery') {
+    return { fields: [
+      { k: 'buyer', label: '买家画像', type: 'textarea', rows: 2 },
+      { k: 'selling', label: '核心卖点', type: 'textarea', rows: 2 },
+      { k: 'pitch', label: '30 秒介绍话术', type: 'textarea', rows: 3 },
+      { k: 'demo', label: '演示流程', type: 'textarea', rows: 3 },
+      { k: 'plan', label: '建议套餐', type: 'textarea', rows: 2 },
+      { k: 'checklist', label: '交付清单', type: 'textarea', rows: 3 },
+      { k: 'kpi', label: '客户成功指标', type: 'textarea', rows: 2 },
+      { k: 'risk', label: '风险提示', type: 'textarea', rows: 2 },
+      { k: 'sample', label: '首批样板建议', type: 'textarea', rows: 2 },
+    ] };
+  }
+  if (kind === 'compliance') {
+    return { fields: [
+      { k: 'type', label: '风险类型', type: 'text', req: true },
+      { k: 'bad', label: '高风险示例', type: 'textarea', rows: 2 },
+      { k: 'good', label: '合规替代做法', type: 'textarea', rows: 2 },
+    ] };
+  }
+  return { fields: [] };
+}
+
+function fieldHtml(f, val) {
+  const req = f.req ? '<span class="req">*</span>' : '';
+  const hint = f.hint ? `<span class="field-hint">${esc(f.hint)}</span>` : '';
+  if (f.type === 'textarea') {
+    return `<div class="fld"><label>${esc(f.label)}${req}</label>${hint}<textarea class="input" name="${f.k}" rows="${f.rows || 3}" placeholder="${esc(f.ph || '')}">${esc(val ?? '')}</textarea></div>`;
+  }
+  if (f.type === 'select') {
+    return `<div class="fld"><label>${esc(f.label)}${req}</label>${hint}<select class="input" name="${f.k}">${(f.options || []).map((o) => `<option value="${esc(o)}"${String(val ?? '') === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select></div>`;
+  }
+  return `<div class="fld"><label>${esc(f.label)}${req}</label>${hint}<input class="input" name="${f.k}" type="text" value="${esc(val ?? '')}" placeholder="${esc(f.ph || '')}"></div>`;
+}
+
+function renderEditor(prefix, fields, values, isNew, opts) {
+  opts = opts || {};
+  const title = opts.title || ((isNew ? '新建' : '编辑') + prefix);
+  const html = `<form id="editForm" autocomplete="off">
+    ${fields.map((f) => fieldHtml(f, values[f.k])).join('')}
+    <div class="form-acts">
+      ${isNew || opts.noDelete ? '' : '<button class="btn sm danger" id="editDelete" type="button">删除</button>'}
+      <span class="grow"></span>
+      <button class="btn sm" data-cancel-edit type="button">取消</button>
+      <button class="btn primary sm" type="submit">保存</button>
+    </div>
+  </form>`;
+  openDrawer(title, html);
+  const form = $('#editForm');
+  form.addEventListener('submit', (e) => { e.preventDefault(); saveEditor(new FormData(form)); });
+  const del = $('#editDelete');
+  if (del) del.addEventListener('click', () => {
+    if (del.dataset.armed === '1') { performEditorDelete(); return; }
+    armDelete(del);
   });
+  const first = form.querySelector('input[type=text], textarea') || form.querySelector('select');
+  if (first) setTimeout(() => { try { first.focus(); } catch (err) { /* ignore */ } }, 80);
+}
 
-  document.addEventListener("click", (event) => {
-    const go = event.target.closest("[data-go]");
-    if (go) setView(go.dataset.go);
+function openEditor(kind, opts) {
+  opts = opts || {};
+  if (kind === 'industry') {
+    const ind = opts.name ? findInd(opts.name) : null;
+    editing = { kind, ind, isNew: !ind };
+    const blank = { name: '', priority: 'C', segment: '', target: '', need: '', pain: '', kwHeadline: '', hook: '', opener: '', qualify: '', avoid: '', note: '' };
+    renderEditor('行业', formSchema('industry').fields, ind || blank, !ind);
+  } else if (kind === 'keyword') {
+    const ind = (opts.name ? findInd(opts.name) : null) || findInd(state.selected) || DB.industries[0];
+    if (!ind) return toast('请先新建行业');
+    const idx = typeof opts.idx === 'number' ? opts.idx : -1;
+    const isNew = idx < 0 || !(ind.keywords || [])[idx];
+    editing = { kind, ind, idx, isNew };
+    const v = isNew ? { industry: ind.name, text: '', type: '', level: '', place: '' } : Object.assign({ industry: ind.name }, ind.keywords[idx]);
+    renderEditor('关键词', formSchema('keyword').fields, v, isNew);
+  } else if (kind === 'comment') {
+    const ind = (opts.name ? findInd(opts.name) : null) || findInd(state.selected) || DB.industries[0];
+    if (!ind) return toast('请先新建行业');
+    const idx = typeof opts.idx === 'number' ? opts.idx : -1;
+    const isNew = idx < 0 || !(ind.comments || [])[idx];
+    editing = { kind, ind, idx, isNew };
+    const v = isNew ? { industry: ind.name, type: '', text: '', kw: '' } : Object.assign({ industry: ind.name }, ind.comments[idx]);
+    renderEditor('话术', formSchema('comment').fields, v, isNew);
+  } else if (kind === 'delivery') {
+    const ind = (opts.name ? findInd(opts.name) : null) || findInd(state.selected) || DB.industries[0];
+    if (!ind) return toast('请先新建行业');
+    const isNew = !ind.delivery;
+    editing = { kind, ind, isNew };
+    renderEditor('交付方案', formSchema('delivery').fields, ind.delivery || {}, isNew);
+  } else if (kind === 'compliance') {
+    const idx = typeof opts.idx === 'number' ? opts.idx : -1;
+    const isNew = idx < 0 || !DB.compliance[idx];
+    editing = { kind, idx, isNew };
+    const v = isNew ? { type: '', bad: '', good: '' } : DB.compliance[idx];
+    renderEditor('合规红线', formSchema('compliance').fields, v, isNew);
+  }
+}
 
-    const industry = event.target.closest("[data-open-industry]");
-    if (industry) openIndustry(industry.dataset.openIndustry);
+/* ---------- 概览：单项编辑 / 自定义条目 ---------- */
+function openOvFieldEdit(key) {
+  const ind = cur();
+  const meta = OV_FIELDS[key];
+  if (!ind || !meta) return;
+  editing = { kind: 'overview', ind, key };
+  const fields = [{ k: 'value', label: meta.label, type: 'textarea', rows: meta.rows || 2, ph: meta.ph || '', hint: meta.hint || '' }];
+  renderEditor(meta.label, fields, { value: ind[key] || '' }, false, { title: '编辑概览 · ' + meta.label, noDelete: true });
+}
 
-    const comment = event.target.closest("[data-open-comment]");
-    if (comment) openComment(comment.dataset.openComment);
+const OV_EXTRA_FIELDS = [
+  { k: 'label', label: '条目标题', type: 'text', req: true, ph: '如：常见异议 / 成交案例 / 竞品对比' },
+  { k: 'text', label: '条目内容', type: 'textarea', rows: 4, req: true, ph: '这一行要展示的内容' },
+];
 
-    const delivery = event.target.closest("[data-open-delivery]");
-    if (delivery) openDelivery(delivery.dataset.openDelivery);
+function openOvExtraAdd() {
+  const ind = cur();
+  if (!ind) return toast('请先新建行业');
+  editing = { kind: 'ovextra', ind, idx: -1, isNew: true };
+  renderEditor('概览条目', OV_EXTRA_FIELDS, { label: '', text: '' }, true);
+}
+function openOvExtraEdit(idx) {
+  const ind = cur();
+  const e = ind && Array.isArray(ind.extra) ? ind.extra[idx] : null;
+  if (!e) return;
+  editing = { kind: 'ovextra', ind, idx, isNew: false };
+  renderEditor('概览条目', OV_EXTRA_FIELDS, e, false);
+}
 
-    const copy = event.target.closest("[data-copy-comment]");
-    if (copy) {
-      const item = COMMENTS.find((c) => String(c["序号"]) === String(copy.dataset.copyComment));
-      if (item) copyText(item["评论内容"], "评论已复制");
-    }
+async function saveEditor(fd) {
+  if (!editing) return;
+  const prev = snapshot();
+  const get = (k) => String(fd.get(k) ?? '').trim();
+  const kind = editing.kind;
+  const isNew = editing.isNew;
 
-    const result = event.target.closest("[data-result-type]");
-    if (result) {
-      if (result.dataset.resultType === "industry") openIndustry(result.dataset.resultValue);
-      if (result.dataset.resultType === "comment") openComment(result.dataset.resultValue);
-      if (result.dataset.resultType === "delivery") openDelivery(result.dataset.resultValue);
-    }
-
-    const drawerAction = event.target.closest("[data-drawer-action]");
-    if (drawerAction) handleDrawerAction(drawerAction.dataset.drawerAction, drawerAction.dataset.drawerValue);
-  });
-
-  $("#drawer-close").addEventListener("click", closeDrawer);
-  $("#drawer-backdrop").addEventListener("click", closeDrawer);
-  document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawer(); });
-
-  $("#theme-toggle").addEventListener("click", () => {
-    const root = document.documentElement;
-    root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
-  });
-
-  $("#global-search").addEventListener("input", (event) => {
-    $("#cross-search").value = event.target.value;
-    if (state.view === "search") renderSearch();
-  });
-  $("#global-search").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") { setView("search"); renderSearch(); }
-  });
-
-  $("#cross-search").addEventListener("input", renderSearch);
-  $("#search-tabs").addEventListener("click", (event) => {
-    const chip = event.target.closest(".chip");
-    if (!chip) return;
-    state.searchType = chip.dataset.type;
-    renderSearch();
-  });
-
-  $("#copy-keywords").addEventListener("click", () => {
-    const text = filteredKeywords().map((k) => `${k["行业"]}｜${k["关键词"]}｜${k["关键词类型"]}`).join("\n");
-    copyText(text, `已复制 ${filteredKeywords().length} 条关键词`);
-  });
-  $("#copy-comments").addEventListener("click", () => {
-    const start = (state.commentPage - 1) * 40;
-    const text = filteredComments().slice(start, start + 40).map((c) => c["评论内容"]).join("\n");
-    copyText(text, "当前页评论已复制");
-  });
-
-  $("#export-industry").addEventListener("change", updateExportPreview);
-  $$("[data-module]").forEach((input) => input.addEventListener("change", updateExportPreview));
-  $("#export-md").addEventListener("click", () => {
-    const name = $("#export-industry").value;
-    if (!name) return toast("请先选择行业");
-    downloadFile(`${name}_获客包.md`, buildPackage(name, currentModules()), "text/markdown;charset=utf-8");
-  });
-  $("#export-json").addEventListener("click", () => {
-    const name = $("#export-industry").value;
-    if (!name) return toast("请先选择行业");
-    const payload = {
-      industry: INDUSTRIES.find((i) => i["行业"] === name),
-      keywords: KEYWORDS.filter((k) => k["行业"] === name),
-      comments: COMMENTS.filter((c) => c["行业"] === name),
-      delivery: DELIVERY.find((d) => d["行业"] === name),
-      compliance: COMPLIANCE
+  if (kind === 'industry') {
+    const name = get('name');
+    if (!name) return toast('请填写行业名称');
+    if (DB.industries.some((x) => x !== editing.ind && x.name === name)) return toast('已存在同名行业');
+    const data = {
+      name,
+      priority: get('priority') || 'C',
+      segment: get('segment'),
+      target: get('target'),
+      need: get('need'),
+      pain: get('pain'),
+      kwHeadline: get('kwHeadline'),
+      hook: get('hook'),
+      opener: get('opener'),
+      qualify: get('qualify'),
+      avoid: get('avoid'),
+      note: get('note'),
     };
-    downloadFile(`${name}_获客包.json`, JSON.stringify(payload, null, 2), "application/json;charset=utf-8");
-  });
-}
-
-function handleDrawerAction(action, value) {
-  if (action === "set-persona") { setIndustryAsPersona(value); return; }
-  if (action === "install") { installIndustry(value); return; }
-  if (action === "keywords") {
-    closeDrawer();
-    $('[data-filter="keyword-industry"]').value = value;
-    state.keywordPage = 1;
-    renderKeywords();
-    setView("keywords");
-  }
-  if (action === "comments") {
-    closeDrawer();
-    $('[data-filter="comment-industry"]').value = value;
-    state.commentPage = 1;
-    renderComments();
-    setView("comments");
-  }
-  if (action === "delivery") {
-    closeDrawer();
-    $('[data-filter="delivery-industry"]').value = value;
-    renderDelivery();
-    setView("delivery");
-  }
-  if (action === "copy-comment") copyText(value, "评论已复制");
-  if (action === "export-industry") {
-    closeDrawer();
-    $("#export-industry").value = value;
-    updateExportPreview();
-    setView("export");
-  }
-}
-
-function init() {
-  $("#data-status").textContent = `${INDUSTRIES.length} 行业 / ${COMMENTS.length} 评论`;
-  initFilters();
-  initEvents();
-  const syncBtn = $("#sync-playbook");
-  if (syncBtn) syncBtn.addEventListener("click", () => syncPlaybook(true));
-  renderOverview();
-  renderIndustries();
-  renderKeywords();
-  renderComments();
-  renderDelivery();
-  renderCompliance();
-  renderSearch();
-  updateExportPreview();
-  observeReveals();
-  updateSourceBadge();
-}
-
-// 先连系统后端取数并幂等接入话术库，再一次性初始化，避免重复绑定事件。
-// 后端未启动 / 独立演示（file://）时自动回退到静态 data.js，页面仍完整可用。
-async function bootstrap() {
-  if (CAN_IPC) {
-    try {
-      const lib = await ipc("get-playbook-library", {});
-      if (!applyData(lib, "系统数据库")) DATA_SOURCE = "本地静态数据";
-      await refreshStatus();
-      // 首次打开自动接入（后端带版本标记，已是最新则跳过写库）
-      try { await ipc("sync-playbook-library", {}); } catch (e) { /* 只读展示仍可用 */ }
-      await refreshStatus();
-    } catch (e) {
-      DATA_SOURCE = "本地静态数据（未连接系统）";
+    if (isNew) {
+      DB.industries.push(Object.assign({ keywords: [], comments: [], delivery: null, extra: [] }, data));
+      state.selected = name;
+    } else {
+      const old = editing.ind.name;
+      Object.assign(editing.ind, data);
+      if (state.selected === old) state.selected = name;
+      if (state.exIndustry === old) state.exIndustry = name;
     }
+  } else if (kind === 'keyword') {
+    const text = get('text');
+    if (!text) return toast('请填写关键词');
+    const item = Object.assign({}, editing.isNew ? {} : (editing.ind.keywords[editing.idx] || {}), { text, type: get('type'), level: get('level'), place: get('place') });
+    const target = findInd(get('industry')) || editing.ind;
+    if (isNew) target.keywords = (target.keywords || []).concat([item]);
+    else if (target === editing.ind) editing.ind.keywords[editing.idx] = item;
+    else { editing.ind.keywords.splice(editing.idx, 1); target.keywords = (target.keywords || []).concat([item]); }
+  } else if (kind === 'comment') {
+    const text = get('text');
+    if (!text) return toast('请填写评论内容');
+    const item = Object.assign({}, isNew ? {} : (editing.ind.comments[editing.idx] || {}), { type: get('type') || '未分类', text, kw: get('kw') });
+    const target = findInd(get('industry')) || editing.ind;
+    if (isNew) target.comments = (target.comments || []).concat([item]);
+    else if (target === editing.ind) editing.ind.comments[editing.idx] = item;
+    else { editing.ind.comments.splice(editing.idx, 1); target.comments = (target.comments || []).concat([item]); }
+  } else if (kind === 'delivery') {
+    editing.ind.delivery = Object.assign({}, editing.ind.delivery || {}, {
+      buyer: get('buyer'), selling: get('selling'), pitch: get('pitch'), demo: get('demo'),
+      plan: get('plan'), checklist: get('checklist'), kpi: get('kpi'), risk: get('risk'), sample: get('sample'),
+    });
+  } else if (kind === 'compliance') {
+    const type = get('type');
+    if (!type) return toast('请填写风险类型');
+    const item = Object.assign({}, isNew ? {} : (DB.compliance[editing.idx] || {}), { type, bad: get('bad'), good: get('good') });
+    if (isNew) DB.compliance.push(item);
+    else DB.compliance[editing.idx] = item;
+  } else if (kind === 'overview') {
+    editing.ind[editing.key] = get('value');
+  } else if (kind === 'ovextra') {
+    const label = get('label');
+    const text = get('text');
+    if (!label) return toast('请填写条目标题');
+    if (!text) return toast('请填写条目内容');
+    if (!Array.isArray(editing.ind.extra)) editing.ind.extra = [];
+    if (isNew) editing.ind.extra.push({ label, text });
+    else editing.ind.extra[editing.idx] = { label, text };
   }
-  init();
+  editing = null;
+  closeDrawer();
+  await commit(prev, '已保存');
+}
+
+async function performEditorDelete() {
+  if (!editing) return;
+  const prev = snapshot();
+  const kind = editing.kind;
+  if (kind === 'industry') {
+    const idx = DB.industries.indexOf(editing.ind);
+    if (idx >= 0) DB.industries.splice(idx, 1);
+    if (state.selected === editing.ind.name) state.selected = DB.industries[0] ? DB.industries[0].name : '';
+    if (state.exIndustry === editing.ind.name) state.exIndustry = '';
+  } else if (kind === 'keyword') editing.ind.keywords.splice(editing.idx, 1);
+  else if (kind === 'comment') editing.ind.comments.splice(editing.idx, 1);
+  else if (kind === 'delivery') editing.ind.delivery = null;
+  else if (kind === 'compliance') DB.compliance.splice(editing.idx, 1);
+  else if (kind === 'ovextra') { if (!editing.isNew && Array.isArray(editing.ind.extra)) editing.ind.extra.splice(editing.idx, 1); }
+  editing = null;
+  closeDrawer();
+  await commit(prev, '已删除');
+}
+
+async function doDelete(kind, name, idx) {
+  const prev = snapshot();
+  if (kind === 'industry') {
+    const i = DB.industries.findIndex((x) => x.name === name);
+    if (i < 0) return;
+    const removed = DB.industries.splice(i, 1)[0];
+    if (state.selected === removed.name) state.selected = DB.industries[0] ? DB.industries[0].name : '';
+    if (state.exIndustry === removed.name) state.exIndustry = '';
+  } else if (kind === 'keyword') { const ind = findInd(name); if (ind) ind.keywords.splice(idx, 1); }
+  else if (kind === 'comment') { const ind = findInd(name); if (ind) ind.comments.splice(idx, 1); }
+  else if (kind === 'delivery') { const ind = findInd(name); if (ind) ind.delivery = null; }
+  else if (kind === 'compliance') { if (idx >= 0) DB.compliance.splice(idx, 1); }
+  await commit(prev, '已删除');
+}
+
+/* ---------- 选项刷新 ---------- */
+function refreshOptions() {
+  const segEl = $('#indSegment');
+  const prev = segEl.value;
+  fillSelect(segEl, uniq(DB.industries.map((i) => i.segment)), '全部赛道');
+  if (prev && Array.from(segEl.options).some((o) => o.value === prev)) segEl.value = prev;
+  state.indSegment = segEl.value;
+}
+
+function renderAll() {
+  rebuildFlat();
+  if (!DB.industries.some((i) => i.name === state.selected)) state.selected = DB.industries[0] ? DB.industries[0].name : '';
+  if (state.exIndustry && !DB.industries.some((i) => i.name === state.exIndustry)) state.exIndustry = '';
+  refreshOptions();
+  renderStats(); renderIndList(); renderDetail();
+  updateStatusText();
+}
+
+/* ---------- 事件 ---------- */
+document.addEventListener('click', (e) => {
+  const cancel = e.target.closest('[data-cancel-edit]');
+  if (cancel) { closeDrawer(); return; }
+
+  const del = e.target.closest('[data-del]');
+  if (del) {
+    if (del.dataset.armed === '1') doDelete(del.dataset.del, del.dataset.name, Number(del.dataset.idx));
+    else armDelete(del);
+    return;
+  }
+
+  const oved = e.target.closest('[data-ovedit]');
+  if (oved) {
+    const key = oved.dataset.ovedit;
+    if (key === 'extra') openOvExtraEdit(Number(oved.dataset.idx));
+    else openOvFieldEdit(key);
+    return;
+  }
+
+  const ovadd = e.target.closest('[data-ovadd]');
+  if (ovadd) { openOvExtraAdd(); return; }
+
+  const ovdel = e.target.closest('[data-ovdel]');
+  if (ovdel) {
+    if (ovdel.dataset.armed === '1') {
+      const ind = cur();
+      if (ind && Array.isArray(ind.extra)) {
+        const prev = snapshot();
+        ind.extra.splice(Number(ovdel.dataset.ovdel), 1);
+        commit(prev, '已删除');
+      }
+    } else armDelete(ovdel);
+    return;
+  }
+
+  const ed = e.target.closest('[data-edit]');
+  if (ed) {
+    openEditor(ed.dataset.edit, { name: ed.dataset.name, idx: ed.dataset.idx !== undefined ? Number(ed.dataset.idx) : undefined });
+    return;
+  }
+
+  const add = e.target.closest('[data-add]');
+  if (add) {
+    const kind = add.dataset.add;
+    // 新建行业没有 data-name，不能回落到当前选中行业（否则会变成编辑现有行业）
+    openEditor(kind, { name: kind === 'industry' ? '' : (add.dataset.name || state.selected) });
+    return;
+  }
+
+  const ind = e.target.closest('[data-ind]');
+  if (ind) {
+    state.selected = ind.dataset.ind;
+    if (!IND_DTABS.includes(state.dtab)) state.dtab = 'overview';
+    state.dcmType = '';
+    renderIndList(); renderDetail();
+    return;
+  }
+
+  const dtab = e.target.closest('[data-dtab]');
+  if (dtab) {
+    state.dtab = dtab.dataset.dtab;
+    state.dcmType = '';
+    renderDetail();
+    const body = $('#detailBody');
+    if (body) body.scrollTop = 0;
+    return;
+  }
+
+  const dcm = e.target.closest('[data-dcm]');
+  if (dcm) { state.dcmType = dcm.dataset.dcm; renderDetail(); return; }
+
+  const cpy = e.target.closest('[data-copy]');
+  if (cpy) { copy(cpy.dataset.copy, '已复制到剪贴板'); return; }
+
+  const act = e.target.closest('[data-act]');
+  if (act) {
+    const i = cur();
+    if (!i) return;
+    if (act.dataset.act === 'persona') setIndustryAsPersona(i.name);
+    if (act.dataset.act === 'install') installIndustry(i.name);
+    return;
+  }
+
+  if (e.target.closest('#exMd')) {
+    const sel = $('#exIndustry'); if (!sel) return;
+    const ind = findInd(sel.value);
+    downloadFile(`知识库-${ind ? ind.name.replace(/[\\/:*?"<>|]/g, '_') : '导出'}-获客包.md`, buildMd(sel.value, state.exMods), 'text/markdown;charset=utf-8');
+    return;
+  }
+  if (e.target.closest('#exJson')) {
+    const sel = $('#exIndustry'); if (!sel) return;
+    const ind = findInd(sel.value);
+    downloadFile(`知识库-${ind ? ind.name.replace(/[\\/:*?"<>|]/g, '_') : '导出'}-获客包.json`, JSON.stringify(ind ? { industry: ind } : {}, null, 2), 'application/json;charset=utf-8');
+    return;
+  }
+});
+
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.id === 'exIndustry') { state.exIndustry = t.value; updateExport(); return; }
+  if (t.matches && t.matches('[data-module]')) {
+    state.exMods[t.dataset.module] = t.checked;
+    updateExport();
+  }
+});
+
+$('#indSearch').addEventListener('input', (e) => { state.indQuery = e.target.value; renderIndList(); });
+$('#indPriority').addEventListener('click', (e) => {
+  const c = e.target.closest('.chip'); if (!c) return;
+  state.indPriority = c.dataset.p;
+  $$('#indPriority .chip').forEach((x) => x.classList.toggle('active', x === c));
+  renderIndList();
+});
+$('#indSegment').addEventListener('change', (e) => { state.indSegment = e.target.value; renderIndList(); });
+
+$('#syncPlaybook').addEventListener('click', () => syncPlaybook(true));
+
+$('#resetDb').addEventListener('click', async () => {
+  const btn = $('#resetDb');
+  if (btn.dataset.armed !== '1') {
+    btn.dataset.armed = '1';
+    btn.textContent = '再次点击确认恢复';
+    clearTimeout(btn._t);
+    btn._t = setTimeout(() => { btn.dataset.armed = ''; btn.textContent = '恢复初始数据'; }, 2600);
+    return;
+  }
+  btn.dataset.armed = '';
+  btn.textContent = '恢复初始数据';
+  if (!CAN_IPC) { toast('未连接系统，无法恢复初始数据'); return; }
+  btn.disabled = true;
+  try {
+    const res = await ipc('reset-knowledge-base', {});
+    DB = res.db && Array.isArray(res.db.industries) ? res.db : { industries: [], compliance: [] };
+    META = res.meta || META;
+    state.selected = DB.industries[0] ? DB.industries[0].name : '';
+    state.dtab = 'overview'; state.dcmType = '';
+    state.exIndustry = '';
+    state.exMods = { industry: true, keywords: true, comments: true, delivery: true, compliance: true };
+    renderAll();
+    await refreshStatus();
+    toast('已恢复初始数据');
+  } catch (err) {
+    toast('恢复失败：' + (err.message || err));
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#drawerClose').addEventListener('click', closeDrawer);
+$('#drawerBackdrop').addEventListener('click', closeDrawer);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
+
+/* ---------- 启动 ---------- */
+async function bootstrap() {
+  if (!CAN_IPC) {
+    READY = true;
+    $('#kbBody').innerHTML = '<div class="kb-loading">未连接系统后端：请从「红豆铺 AI获客」侧边栏进入「知识库」。</div>';
+    updateStatusText();
+    return;
+  }
+  try {
+    const res = await ipc('get-knowledge-base', {});
+    DB = res.db && Array.isArray(res.db.industries) ? res.db : { industries: [], compliance: [] };
+    META = res.meta || META;
+    READY = true;
+    renderAll();
+  } catch (err) {
+    $('#kbBody').innerHTML = `<div class="kb-loading">知识库加载失败：${esc(err.message || err)}</div>`;
+    updateStatusText();
+    return;
+  }
+  await refreshStatus();
+  // 打开时幂等同步一次系统话术库：知识库有改动（修订号变化）会自动重新接入
+  try { await ipc('sync-playbook-library', {}); } catch (e) { /* 只读展示仍可用 */ }
+  await refreshStatus();
 }
 
 bootstrap();

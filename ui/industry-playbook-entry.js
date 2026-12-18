@@ -1,13 +1,13 @@
 /**
- * industry-playbook-entry.js —— 「行业获客方案库」侧栏入口
+ * industry-playbook-entry.js —— 「知识库」（原行业获客方案库）侧栏入口
  *
  * 沿用 coze-runner-entry.js / history-entry.js 的注入模式：
  * 不改编译 bundle、不覆盖任何已有节点。克隆侧栏「线索库」的 nav-item，
- * 插入到「线索库」下方，命名为「行业获客方案库」；点击后把方案库
+ * 插入到「评论获客」上方，命名为「知识库」；点击后把知识库
  * 作为嵌入面板放进主内容区（.main-content），与侧栏/顶栏共存。
  *
  * iframe 用相对路径 ./industry-playbook/index.html?embedded=1
- * （宿主页在 /ui/ 下，绝对路径会 404；?embedded=1 让方案库收起自身导航，
+ * （宿主页在 /ui/ 下，绝对路径会 404；?embedded=1 让知识库页面收起自身导航，
  *  避免出现双层侧栏与重复顶栏）。
  * Vue 重渲染若移除注入节点，由 MutationObserver 自动补回。
  */
@@ -100,7 +100,7 @@
     var h = headerTitle();
     if (on) {
       if (savedTitle === null && h) savedTitle = h.textContent;
-      if (h) h.textContent = "行业获客方案库";
+      if (h) h.textContent = "知识库";
     } else if (h && savedTitle !== null) {
       h.textContent = savedTitle;
       savedTitle = null;
@@ -126,7 +126,7 @@
     runnerUrl.searchParams.set("embedded", "1");
     runnerUrl.searchParams.set("theme", currentTheme());
     frame.src = runnerUrl.href;
-    frame.setAttribute("title", "行业获客方案库");
+    frame.setAttribute("title", "知识库");
     frame.setAttribute("allow", "clipboard-read; clipboard-write");
     frame.addEventListener("load", function () { applyFrameTheme(frame); });
     watchTheme();
@@ -158,10 +158,10 @@
     var item = anchor.cloneNode(true);
     item.id = NAV_ID;
     item.removeAttribute("title");
-    item.setAttribute("title", "行业获客方案库 · 33 行业 / 关键词 / 1200 评论 / 交付方案");
+    item.setAttribute("title", "知识库 · 行业话术与交付方案（可编辑、可添加）");
     item.classList.remove("active");
     var lab = item.querySelector(".nav-item-label");
-    if (lab) lab.textContent = "行业获客方案库";
+    if (lab) lab.textContent = "知识库";
     var badge = item.querySelector(".nav-message-badge, .nav-locked-badge");
     if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
     return item;

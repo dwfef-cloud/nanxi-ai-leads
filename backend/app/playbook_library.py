@@ -33,11 +33,22 @@ _UI_FALLBACK = (Path(__file__).resolve().parents[2] / "ui" / "industry-playbook"
 
 _LIBRARY_CACHE: dict | None = None
 _PRESETS_CACHE: dict | None = None
+_SEED_CACHE: dict | None = None
 
 _SCRIPT_SOURCE = "playbook"
 _PRESET_SOURCE = "playbook_preset"
 _SETTINGS_CATEGORY = "playbook"
 _SETTINGS_KEY = "asset_version"
+# 知识库工作副本的修订号（整数，存字符串）：改过知识库内容后修订号 +1，
+# sync_all 发现已接入修订号与当前修订号不一致时会重新同步话术库。
+_SETTINGS_REV_KEY = "kb_revision"
+_KB_SCHEMA = 1
+_KB_MAX_INDUSTRIES = 500
+_KB_MAX_COMPLIANCE = 500
+_KB_MAX_KEYWORDS = 2000
+_KB_MAX_COMMENTS = 5000
+_KB_MAX_EXTRA = 100
+_KB_TEXT_LIMIT = 8000
 
 
 def _now() -> str:
@@ -55,10 +66,16 @@ def _read_json(path: Path, fallback: Path | None = None) -> dict:
 
 
 def load_library() -> dict:
-    """全量话术库（33/198/1200/33/7/20）。带进程内缓存。"""
+    """全量话术库（34/204/1236/34/7/20）。带进程内缓存。
+
+    若存在用户编辑过的工作副本（knowledge_base.json），优先由它派生——
+    这样知识库里的增删改会同步影响评论生成参照、话术接入与预置。
+    """
     global _LIBRARY_CACHE
     if _LIBRARY_CACHE is None:
-        _LIBRARY_CACHE = _read_json(_LIBRARY_FILE, _UI_FALLBACK)
+        base = _read_json(_LIBRARY_FILE, _UI_FALLBACK)
+        store = _read_store()
+        _LIBRARY_CACHE = _store_to_raw(store, base) if store else base
     return _LIBRARY_CACHE
 
 
@@ -72,9 +89,10 @@ def load_presets() -> dict:
 
 def reset_cache() -> None:
     """测试或重建资产后清缓存。"""
-    global _LIBRARY_CACHE, _PRESETS_CACHE
+    global _LIBRARY_CACHE, _PRESETS_CACHE, _SEED_CACHE
     _LIBRARY_CACHE = None
     _PRESETS_CACHE = None
+    _SEED_CACHE = None
 
 
 # --------------------------------------------------------------------------
@@ -298,14 +316,22 @@ def installed_stats(db_path: str | Path) -> dict:
             ver = con.execute(
                 "SELECT value FROM system_settings WHERE category=? AND key=?",
                 (_SETTINGS_CATEGORY, _SETTINGS_KEY)).fetchone()
+            rev = con.execute(
+                "SELECT value FROM system_settings WHERE category=? AND key=?",
+                (_SETTINGS_CATEGORY, _SETTINGS_REV_KEY)).fetchone()
         finally:
             con.close()
     except sqlite3.Error as exc:
         return {"success": False, "error": str(exc), "industries": [], "variants": 0}
+    try:
+        installed_rev = int(rev[0]) if rev and rev[0] not in (None, "") else 0
+    except (TypeError, ValueError):
+        installed_rev = 0
     return {"success": True, "industries": [r[0] for r in rows],
             "industryCount": len(rows), "variants": int(variant_count or 0),
             "presetScripts": int(preset_rows or 0),
-            "assetVersion": (ver[0] if ver else ""), "currentVersion": ASSET_VERSION}
+            "assetVersion": (ver[0] if ver else ""), "currentVersion": ASSET_VERSION,
+            "kbRevision": installed_rev, "kbDataRevision": _kb_data_revision()}
 
 
 # --------------------------------------------------------------------------
@@ -384,9 +410,11 @@ def sync_all(db_path: str | Path, force: bool = False) -> dict:
     """
     current = installed_stats(db_path)
     expected = stats()["industries"]
+    rev_now = _kb_data_revision()
     if (not force and current.get("assetVersion") == ASSET_VERSION
             and current.get("industryCount", 0) >= expected
-            and current.get("presetScripts", 0) >= 3):
+            and current.get("presetScripts", 0) >= 3
+            and int(current.get("kbRevision") or 0) == rev_now):
         return {"success": True, "skipped": True, "reason": "已是最新版本",
                 **current}
     result = install_industries(db_path)
@@ -402,10 +430,457 @@ def sync_all(db_path: str | Path, force: bool = False) -> dict:
                 "ON CONFLICT(category,key) DO UPDATE SET value=excluded.value, "
                 "updated_at=CURRENT_TIMESTAMP",
                 (_SETTINGS_CATEGORY, _SETTINGS_KEY, ASSET_VERSION))
+            con.execute(
+                "INSERT INTO system_settings(category,key,value) VALUES (?,?,?) "
+                "ON CONFLICT(category,key) DO UPDATE SET value=excluded.value, "
+                "updated_at=CURRENT_TIMESTAMP",
+                (_SETTINGS_CATEGORY, _SETTINGS_REV_KEY, str(rev_now)))
     finally:
         con.close()
     return {"success": True, "skipped": False, **result,
             "installed": installed_stats(db_path)}
+
+
+# --------------------------------------------------------------------------
+# 知识库 · 可编辑工作副本（knowledge_base.json）
+# --------------------------------------------------------------------------
+# 资产文件 playbook.json 随包分发、只读；用户在「知识库」页面里的所有新增 /
+# 编辑 / 删除都落到 DATA_DIR/knowledge_base.json（归一化结构，英文键，与前端
+# 一致）。load_library() 优先由工作副本派生原始结构，所以话术检索、自动评论
+# 参照、话术接入都会用到用户改过的内容；删除工作副本即恢复初始数据。
+_IND_UI_FIELDS = (
+    ("segment", "赛道"), ("priority", "优先级"), ("target", "目标客户"),
+    ("need", "核心需求"), ("pain", "主要痛点"), ("kwHeadline", "高意向关键词"),
+    ("hook", "评论截流话术"), ("opener", "私信/评论开场"),
+    ("qualify", "资格摸底问题"), ("avoid", "禁用表述"), ("note", "备注"),
+)
+_KW_UI_FIELDS = (("text", "关键词"), ("type", "关键词类型"),
+                 ("level", "意向层级"), ("place", "建议布局位置"))
+_CM_UI_FIELDS = (("type", "话术类型"), ("text", "评论内容"), ("kw", "对应关键词"))
+_DEL_UI_FIELDS = (
+    ("buyer", "买家画像"), ("selling", "核心卖点"), ("pitch", "30秒介绍话术"),
+    ("demo", "演示流程"), ("plan", "建议套餐"), ("checklist", "交付清单"),
+    ("kpi", "客户成功指标"), ("risk", "风险提示"), ("sample", "首批样板建议"),
+)
+_CMP_UI_FIELDS = (("type", "风险类型"), ("bad", "高风险示例"), ("good", "合规替代做法"))
+
+
+def _txt(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _clip(value: Any, limit: int = _KB_TEXT_LIMIT) -> str:
+    return _txt(value)[:limit]
+
+
+def _store_path() -> Path:
+    """工作副本路径：KB_STORE_FILE 可覆盖（测试用），默认 DATA_DIR/knowledge_base.json。"""
+    override = _txt(os.getenv("KB_STORE_FILE"))
+    if override:
+        return Path(override)
+    from app import paths
+    return Path(paths.DATA_DIR) / "knowledge_base.json"
+
+
+def _read_store() -> dict | None:
+    path = _store_path()
+    try:
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("industries"), list):
+        return None
+    if not isinstance(data.get("compliance"), list):
+        data["compliance"] = []
+    return data
+
+
+def _kb_data_revision() -> int:
+    store = _read_store()
+    try:
+        return int((store or {}).get("revision") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _seq_of(row: dict, fallback: int) -> int:
+    seq = row.get("序号") if isinstance(row, dict) else None
+    return seq if isinstance(seq, int) else fallback
+
+
+def _residual(raw: dict, used_zh: set[str]) -> dict:
+    """原始记录里归一化字段之外的附加列（如 适用场景 / 使用提醒），改回时无损带上。"""
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k in used_zh or k in ("行业", "赛道", "序号"):
+            continue
+        if v in (None, ""):
+            continue
+        if isinstance(v, str):
+            out[str(k)] = v[:500]
+        elif isinstance(v, (int, float, bool)):
+            out[str(k)] = v
+    return out
+
+
+def _clean_raw(raw: Any) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or k.startswith("_"):
+            continue
+        if isinstance(v, str):
+            out[k[:40]] = v[:500]
+        elif isinstance(v, (int, float, bool)):
+            out[k[:40]] = v
+    return out
+
+
+def _seed_db() -> dict:
+    """由只读资产 playbook.json 生成初始的归一化知识库（深拷贝返回）。"""
+    global _SEED_CACHE
+    if _SEED_CACHE is None:
+        lib = _read_json(_LIBRARY_FILE, _UI_FALLBACK)
+        kw_by: dict[str, list[tuple[int, dict]]] = {}
+        for idx, k in enumerate(lib.get("keywords") or [], 1):
+            kw_by.setdefault(_txt(k.get("行业")), []).append((idx, k))
+        cm_by: dict[str, list[tuple[int, dict]]] = {}
+        for idx, c in enumerate(lib.get("comments") or [], 1):
+            cm_by.setdefault(_txt(c.get("行业")), []).append((idx, c))
+        delivery_by = {_txt(d.get("行业")): d for d in (lib.get("delivery") or [])}
+        industries: list[dict] = []
+        for idx, i in enumerate(lib.get("industries") or [], 1):
+            name = _txt(i.get("行业"))
+            if not name:
+                continue
+            seq = i.get("序号")
+            item: dict[str, Any] = {"name": name, "seq": seq if isinstance(seq, int) else idx}
+            for en, zh in _IND_UI_FIELDS:
+                item[en] = _txt(i.get(zh))
+            item["priority"] = item["priority"] or "C"
+            kws = []
+            for idx, k in kw_by.get(name, []):
+                it = {en: _txt(k.get(zh)) for en, zh in _KW_UI_FIELDS}
+                res = _residual(k, {"关键词", "关键词类型", "意向层级", "建议布局位置"})
+                it["_raw"] = {"序号": _seq_of(k, idx), **res}
+                kws.append(it)
+            item["keywords"] = kws
+            cms = []
+            for idx, c in cm_by.get(name, []):
+                it = {en: _txt(c.get(zh)) for en, zh in _CM_UI_FIELDS}
+                res = _residual(c, {"话术类型", "评论内容", "对应关键词"})
+                it["_raw"] = {"序号": _seq_of(c, idx), **res}
+                cms.append(it)
+            item["comments"] = cms
+            d = delivery_by.get(name)
+            if d:
+                dv: dict[str, Any] = {en: _txt(d.get(zh)) for en, zh in _DEL_UI_FIELDS}
+                res = _residual(d, {"买家画像", "核心卖点", "30秒介绍话术", "演示流程",
+                                    "建议套餐", "交付清单", "客户成功指标", "风险提示", "首批样板建议"})
+                dv["_raw"] = {"序号": _seq_of(d, len(industries) + 1), **res}
+                item["delivery"] = dv
+            else:
+                item["delivery"] = None
+            item["extra"] = []
+            industries.append(item)
+        compliance = []
+        for idx, c in enumerate(lib.get("compliance") or [], 1):
+            it = {en: _txt(c.get(zh)) for en, zh in _CMP_UI_FIELDS}
+            res = _residual(c, {"风险类型", "高风险示例", "合规替代做法"})
+            it["_raw"] = {"序号": _seq_of(c, idx), **res}
+            compliance.append(it)
+        _SEED_CACHE = {"industries": industries, "compliance": compliance}
+    return json.loads(json.dumps(_SEED_CACHE, ensure_ascii=False))
+
+
+def _ui_db_from_store(store: dict | None) -> dict:
+    if not store:
+        return _seed_db()
+    return {
+        "industries": json.loads(json.dumps(store.get("industries") or [], ensure_ascii=False)),
+        "compliance": json.loads(json.dumps(store.get("compliance") or [], ensure_ascii=False)),
+    }
+
+
+def _max_seq(rows: list) -> int:
+    best = 0
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            best = max(best, int(r.get("序号") or 0))
+        except (TypeError, ValueError):
+            continue
+    return best
+
+
+def _store_to_raw(store: dict, base: dict) -> dict:
+    """工作副本 → 原始话术库结构（中文键），供统计 / 检索 / 接入 / few-shot 使用。"""
+    lib: dict[str, Any] = {
+        "version": base.get("version", ""),
+        "source": base.get("source", ""),
+        "industries": [], "keywords": [], "comments": [], "delivery": [],
+        "compliance": [], "sources": base.get("sources") or [],
+    }
+    kw_seq = _max_seq(base.get("keywords") or [])
+    cm_seq = _max_seq(base.get("comments") or [])
+    del_seq = _max_seq(base.get("delivery") or [])
+    cmp_seq = _max_seq(base.get("compliance") or [])
+
+    for pos, ind in enumerate(store.get("industries") or [], 1):
+        if not isinstance(ind, dict):
+            continue
+        name = _txt(ind.get("name"))
+        if not name:
+            continue
+        seg = _txt(ind.get("segment"))
+        prio = _txt(ind.get("priority")) or "C"
+        seq = ind.get("seq")
+        row: dict[str, Any] = {"序号": seq if isinstance(seq, int) else pos,
+                               "行业": name, "赛道": seg, "优先级": prio}
+        for en, zh in _IND_UI_FIELDS:
+            if zh == "赛道":
+                continue
+            if zh == "优先级":
+                continue
+            row[zh] = _txt(ind.get(en))
+        lib["industries"].append(row)
+
+        for k in ind.get("keywords") or []:
+            if not isinstance(k, dict):
+                continue
+            text = _txt(k.get("text"))
+            if not text:
+                continue
+            raw = _clean_raw(k.get("_raw"))
+            seq_no = raw.pop("序号", None)
+            if not seq_no:
+                kw_seq += 1
+                seq_no = kw_seq
+            item = {"序号": seq_no, "行业": name, "赛道": seg,
+                    "关键词": text, "关键词类型": _txt(k.get("type")),
+                    "意向层级": _txt(k.get("level")), "建议布局位置": _txt(k.get("place"))}
+            item.update({ek: ev for ek, ev in raw.items() if ek not in item})
+            lib["keywords"].append(item)
+
+        for c in ind.get("comments") or []:
+            if not isinstance(c, dict):
+                continue
+            text = _txt(c.get("text"))
+            if not text:
+                continue
+            raw = _clean_raw(c.get("_raw"))
+            seq_no = raw.pop("序号", None)
+            if not seq_no:
+                cm_seq += 1
+                seq_no = cm_seq
+            item = {"序号": seq_no, "行业": name, "赛道": seg,
+                    "话术类型": _txt(c.get("type")) or "未分类",
+                    "对应关键词": _txt(c.get("kw")), "评论内容": text}
+            item.update({ek: ev for ek, ev in raw.items() if ek not in item})
+            lib["comments"].append(item)
+
+        d = ind.get("delivery")
+        if isinstance(d, dict):
+            raw = _clean_raw(d.get("_raw"))
+            seq_no = raw.pop("序号", None)
+            if not seq_no:
+                del_seq += 1
+                seq_no = del_seq
+            item = {"序号": seq_no, "行业": name, "赛道": seg, "优先级": prio}
+            for en, zh in _DEL_UI_FIELDS:
+                item[zh] = _txt(d.get(en))
+            item.update({ek: ev for ek, ev in raw.items() if ek not in item})
+            lib["delivery"].append(item)
+
+    for c in store.get("compliance") or []:
+        if not isinstance(c, dict):
+            continue
+        typ = _txt(c.get("type"))
+        if not typ:
+            continue
+        raw = _clean_raw(c.get("_raw"))
+        seq_no = raw.pop("序号", None)
+        if not seq_no:
+            cmp_seq += 1
+            seq_no = cmp_seq
+        item = {"序号": seq_no, "风险类型": typ,
+                "高风险示例": _txt(c.get("bad")), "合规替代做法": _txt(c.get("good"))}
+        item.update({ek: ev for ek, ev in raw.items() if ek not in item})
+        lib["compliance"].append(item)
+    return lib
+
+
+def kb_meta() -> dict:
+    store = _read_store()
+    if not store:
+        base = _read_json(_LIBRARY_FILE, _UI_FALLBACK)
+        return {"customized": False, "revision": 0, "updatedAt": "",
+                "version": base.get("version", "")}
+    try:
+        rev = int(store.get("revision") or 0)
+    except (TypeError, ValueError):
+        rev = 0
+    return {"customized": True, "revision": rev,
+            "updatedAt": _txt(store.get("updatedAt")),
+            "version": _txt(store.get("version")) or ASSET_VERSION}
+
+
+def knowledge_base_payload() -> dict:
+    """知识库页面全量数据（归一化结构）+ 元信息。"""
+    store = _read_store()
+    return {"db": _ui_db_from_store(store), "meta": kb_meta(), "dataOrigin": "system"}
+
+
+def _sanitize_db(db: dict) -> dict:
+    if not isinstance(db, dict):
+        raise ValueError("数据格式异常")
+    inds = db.get("industries")
+    cmps = db.get("compliance")
+    if not isinstance(inds, list) or not isinstance(cmps, list):
+        raise ValueError("缺少行业或合规数据")
+    if len(inds) > _KB_MAX_INDUSTRIES:
+        raise ValueError("行业数量超出上限")
+    if len(cmps) > _KB_MAX_COMPLIANCE:
+        raise ValueError("合规红线数量超出上限")
+
+    out_ind: list[dict] = []
+    seen: set[str] = set()
+    for raw in inds:
+        if not isinstance(raw, dict):
+            raise ValueError("行业数据格式异常")
+        name = _clip(raw.get("name"), 80)
+        if not name:
+            raise ValueError("行业名称不能为空")
+        if name in seen:
+            raise ValueError(f"存在同名行业：{name}")
+        seen.add(name)
+        seq = raw.get("seq")
+        item: dict[str, Any] = {"name": name,
+                                "seq": seq if isinstance(seq, int) else len(out_ind) + 1}
+        for en, _zh in _IND_UI_FIELDS:
+            item[en] = _clip(raw.get(en))
+        if item["priority"] not in ("A", "B", "C"):
+            item["priority"] = "C"
+
+        kws_raw = raw.get("keywords") if isinstance(raw.get("keywords"), list) else []
+        if len(kws_raw) > _KB_MAX_KEYWORDS:
+            raise ValueError(f"「{name}」关键词数量超出上限")
+        kws: list[dict] = []
+        for rk in kws_raw:
+            if not isinstance(rk, dict):
+                continue
+            text = _clip(rk.get("text"), 300)
+            if not text:
+                raise ValueError(f"「{name}」里有空关键词，请填写内容或删除该行")
+            it: dict[str, Any] = {"text": text, "type": _clip(rk.get("type"), 60),
+                                  "level": _clip(rk.get("level"), 40),
+                                  "place": _clip(rk.get("place"), 600)}
+            res = _clean_raw(rk.get("_raw"))
+            if res:
+                it["_raw"] = res
+            kws.append(it)
+        item["keywords"] = kws
+
+        cms_raw = raw.get("comments") if isinstance(raw.get("comments"), list) else []
+        if len(cms_raw) > _KB_MAX_COMMENTS:
+            raise ValueError(f"「{name}」评论话术数量超出上限")
+        cms: list[dict] = []
+        for rc in cms_raw:
+            if not isinstance(rc, dict):
+                continue
+            text = _clip(rc.get("text"), 1000)
+            if not text:
+                raise ValueError(f"「{name}」里有空评论话术，请填写内容或删除该条")
+            it = {"type": _clip(rc.get("type"), 40) or "未分类", "text": text,
+                  "kw": _clip(rc.get("kw"), 300)}
+            res = _clean_raw(rc.get("_raw"))
+            if res:
+                it["_raw"] = res
+            cms.append(it)
+        item["comments"] = cms
+
+        d_raw = raw.get("delivery")
+        if isinstance(d_raw, dict):
+            dv: dict[str, Any] = {en: _clip(d_raw.get(en)) for en, _zh in _DEL_UI_FIELDS}
+            res = _clean_raw(d_raw.get("_raw"))
+            if res:
+                dv["_raw"] = res
+            item["delivery"] = dv
+        else:
+            item["delivery"] = None
+
+        extras_raw = raw.get("extra") if isinstance(raw.get("extra"), list) else []
+        extras: list[dict] = []
+        for re_ in extras_raw[:_KB_MAX_EXTRA]:
+            if not isinstance(re_, dict):
+                continue
+            text = _clip(re_.get("text"))
+            if not text:
+                continue
+            extras.append({"label": _clip(re_.get("label"), 40) or "未命名条目", "text": text})
+        item["extra"] = extras
+        out_ind.append(item)
+
+    out_cmp: list[dict] = []
+    for rc in cmps:
+        if not isinstance(rc, dict):
+            continue
+        typ = _clip(rc.get("type"), 80)
+        if not typ:
+            raise ValueError("合规红线的风险类型不能为空")
+        it = {"type": typ, "bad": _clip(rc.get("bad")), "good": _clip(rc.get("good"))}
+        res = _clean_raw(rc.get("_raw"))
+        if res:
+            it["_raw"] = res
+        out_cmp.append(it)
+    return {"industries": out_ind, "compliance": out_cmp}
+
+
+def save_knowledge_base(db: dict) -> dict:
+    """保存知识库工作副本（整库原子替换，自动留一份 .bak 备份）。"""
+    global _LIBRARY_CACHE
+    clean = _sanitize_db(db)
+    path = _store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prev_rev = 0
+    if path.exists():
+        try:
+            prev_rev = int((json.loads(path.read_text(encoding="utf-8")) or {}).get("revision") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            prev_rev = 0
+        try:
+            (path.parent / (path.name + ".bak")).write_bytes(path.read_bytes())
+        except OSError:
+            pass
+    base = _read_json(_LIBRARY_FILE, _UI_FALLBACK)
+    record = {"schema": _KB_SCHEMA, "version": base.get("version", ""),
+              "revision": prev_rev + 1, "updatedAt": _now(), **clean}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp, path)
+    _LIBRARY_CACHE = None
+    return {"success": True, "db": {"industries": record["industries"], "compliance": record["compliance"]},
+            "meta": kb_meta()}
+
+
+def reset_knowledge_base() -> dict:
+    """删除工作副本，知识库回到随包资产初始状态。"""
+    global _LIBRARY_CACHE
+    path = _store_path()
+    removed = False
+    for target in (path, path.with_name(path.name + ".tmp")):
+        try:
+            if target.exists():
+                target.unlink()
+                removed = True
+        except OSError as exc:
+            raise ValueError(f"无法删除工作副本：{exc}") from exc
+    _LIBRARY_CACHE = None
+    return {"success": True, "reset": removed, **knowledge_base_payload()}
 
 
 # ── 生成链路参照：按评论意图取话术库样例 ──────────────────────────
