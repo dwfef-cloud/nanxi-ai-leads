@@ -26,6 +26,8 @@ const { spawn, execFileSync } = require("child_process");
 const { classifyWindowUrl, blockNonWebNavigation, installProtocolGuard } = require("./external-url");
 const { applyViewBounds, cssToViewBounds, setAutomationLayout } = require("./live-preview");
 const { observeEmbeddedPage, initializeLoginPage } = require("./worker-surface");
+// 作品发布「作品素材」：读取熊猫AI「我的作品」并把勾选的成片下载到本机作品库。
+const ggaiWorks = require("./ggai-works");
 // 系统设置（缩放 / 静音 / 系统代理 / 硬件加速 / 实况自动收起 / 链接打开方式）。
 // 硬件加速必须在 app ready 之前决定，所以这里立刻按设置文件应用一次。
 const systemSettings = require("./system-settings");
@@ -77,6 +79,8 @@ const BACKEND_DIR = process.env.BRIDGE_BACKEND_DIR || path.resolve(__dirname, ".
 const BRIDGE_BASE = "http://127.0.0.1:8899";
 const BRIDGE_BIND_HOST = process.env.LEADS_BRIDGE_HOST || "127.0.0.1";
 const UI_URL = BRIDGE_BASE + "/ui/";
+// 作品发布「我的作品」读登录态时，需要在隐藏窗口里加载本机宿主页（同站点分区），地址在这里补上
+ggaiWorks.configure({ uiBase: UI_URL });
 const APP_DATA_DIR = process.env.DATA_DIR || (app.isPackaged
   ? path.join(app.getPath("userData"), "data")
   : path.resolve(BACKEND_DIR, "..", "data"));
@@ -1611,6 +1615,13 @@ ipcMain.handle("desktop:view-invoke", (_event, channel, argsJson) => {
       success: false,
       error: String((error && error.message) || error).slice(0, 160),
     }));
+  }
+  if(channel === 'ggai-my-works' || channel === 'ggai-download-work') {
+    if(!uiSourceOk(_event, channel))
+      return {success:false,error:'请从桌面客户端的作品发布页面操作'};
+    const payload = parseArgs(argsJson) || {};
+    if (channel === 'ggai-my-works') return ggaiWorks.listWorks(win, payload);
+    return ggaiWorks.downloadWork(win, payload);
   }
   return handleViewChannel(String(channel || ""), argsJson);
 });

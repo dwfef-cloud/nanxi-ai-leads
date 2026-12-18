@@ -33,18 +33,25 @@
     "#" + ROOT_ID + "{flex:1 1 auto;min-height:0;display:none;flex-direction:column;overflow:auto;scrollbar-width:thin}",
     "body.wpcal-cal #" + ROOT_ID + "{display:flex}",
     "body.wpcal-cal .work-publish-view > .table-container{display:none!important}",
+    /* 列表视图下的「日历 / 列表」切换条：日历根节点被隐藏后，仍要能切回日历 */
+    "#" + ROOT_ID + "," + "#wpcal-listbar{scrollbar-width:thin}",
+    "#wpcal-listbar{display:none;flex:none;align-items:center;justify-content:flex-end;gap:10px;padding:0 2px 10px}",
+    "body.wpcal-list #wpcal-listbar{display:flex}",
+    ".wpcal-listbar-tip{font-size:11.5px;color:var(--wpc-muted);white-space:nowrap}",
+    "#wpcal-listbar .wpcal-view-toggle{padding:3px;border-radius:10px}",
+    "#wpcal-listbar .wpcal-view-toggle button{padding:6px 14px;font-size:12.5px;border-radius:7px}",
     "#" + ROOT_ID + " ::-webkit-scrollbar{width:8px;height:8px}",
     "#" + ROOT_ID + " ::-webkit-scrollbar-thumb{background:rgba(120,180,255,.18);border-radius:8px}",
     "#" + ROOT_ID + " *{box-sizing:border-box}",
 
     /* 令牌（取自设计稿，页面本身就是深海军蓝主题） */
-    "#wpcal-root,.wpcal-dmask,.wpcal-drawer,.wpcal-mask,.wpcal-toast{",
+    "#wpcal-root,#wpcal-listbar,.wpcal-dmask,.wpcal-drawer,.wpcal-mask,.wpcal-toast{",
     "--wpc-primary:#2e7dff;--wpc-primary-soft:rgba(46,125,255,.16);",
     "--wpc-text:#ffffff;--wpc-text2:#d6e7fa;--wpc-dim:#9fc0e8;--wpc-muted:#7798bf;",
     "--wpc-line1:rgba(120,180,255,.10);--wpc-line2:rgba(120,180,255,.16);--wpc-line3:rgba(120,180,255,.24);",
     "--wpc-ov04:rgba(120,180,255,.05);--wpc-ov07:rgba(120,180,255,.07);--wpc-ov12:rgba(120,180,255,.12);--wpc-ov16:rgba(120,180,255,.16);",
     "}",
-    "#wpcal-root,.wpcal-drawer,.wpcal-mask,.wpcal-toast{font-family:inherit;color:var(--wpc-text2);font-size:13px}",
+    "#wpcal-root,#wpcal-listbar,.wpcal-drawer,.wpcal-mask,.wpcal-toast{font-family:inherit;color:var(--wpc-text2);font-size:13px}",
 
     /* 卡片 */
     ".wpcal-card{display:flex;flex-direction:column;flex:1;min-height:600px;overflow:hidden;",
@@ -269,6 +276,7 @@
   LEGEND.forEach(function (l) { state.legend[l.grp] = true; });
 
   var rootEl = null;
+  var listBarEl = null;
   var overlayEl = null;
   var lastActive = false;
   var repairTimer = null;
@@ -526,6 +534,7 @@
       if (!b) return;
       setView(b.getAttribute("data-view"));
     });
+    /* 列表视图下的切换条（#wpcal-listbar）由 ensureListBar 创建时单独绑事件 */
 
     /* 抽屉 */
     $("wpcal-dwClose").onclick = closeDrawer;
@@ -873,16 +882,44 @@
   }
   function setView(v) {
     state.view = v === "list" ? "list" : "cal";
-    Array.prototype.forEach.call(document.querySelectorAll("#wpcal-viewToggle button"), function (b) {
+    Array.prototype.forEach.call(document.querySelectorAll(".wpcal-view-toggle button[data-view]"), function (b) {
       b.classList.toggle("on", b.getAttribute("data-view") === state.view);
     });
     if (state.view === "cal") {
+      document.body.classList.remove("wpcal-list");
       if (lastActive) document.body.classList.add("wpcal-cal");
     } else {
       document.body.classList.remove("wpcal-cal");
+      if (lastActive) document.body.classList.add("wpcal-list");
       closeDrawer();
     }
     if (lastActive) ensure();
+  }
+
+  /* 列表视图（原生表格）下，日历根节点整体隐藏，这里在原生工具栏下方放一条常驻切换条 */
+  function ensureListBar(view, toolbar) {
+    if (!listBarEl || !listBarEl.isConnected || listBarEl.parentNode !== view) {
+      if (listBarEl && listBarEl.parentNode) listBarEl.parentNode.removeChild(listBarEl);
+      listBarEl = document.createElement("div");
+      listBarEl.id = "wpcal-listbar";
+      listBarEl.innerHTML =
+        '<span class="wpcal-listbar-tip">列表视图 · 切回日历可按 账号 × 日期 查看排期</span>' +
+        '<div class="wpcal-view-toggle" id="wpcal-listToggle">' +
+          '<button type="button" data-view="cal">日历</button>' +
+          '<button type="button" data-view="list">列表</button>' +
+        '</div>';
+      if (toolbar.nextSibling) view.insertBefore(listBarEl, toolbar.nextSibling);
+      else view.appendChild(listBarEl);
+      listBarEl.addEventListener("click", function (e) {
+        var b = e.target.closest && e.target.closest("button[data-view]");
+        if (!b) return;
+        setView(b.getAttribute("data-view"));
+      });
+    }
+    Array.prototype.forEach.call(listBarEl.querySelectorAll("button[data-view]"), function (b) {
+      b.classList.toggle("on", b.getAttribute("data-view") === state.view);
+    });
+    return listBarEl;
   }
 
   /* ============================== 批量删除弹窗 ============================== */
@@ -976,6 +1013,7 @@
 
     if (!active) {
       if (document.body.classList.contains("wpcal-cal")) document.body.classList.remove("wpcal-cal");
+      if (document.body.classList.contains("wpcal-list")) document.body.classList.remove("wpcal-list");
       if (lastActive) {
         lastActive = false;
         closeDrawer();
@@ -994,13 +1032,17 @@
     if (!bound && rootEl.isConnected) {
       try { bindEvents(); } catch (e) { /* 单次绑定失败不影响下一次自愈 */ }
     }
+    /* 列表视图切换条：无论日历/列表都保持挂载，仅列表视图由 body.wpcal-list 显示 */
+    ensureListBar(view, toolbar);
     /* 日历视图下，原生「批量删除」因无勾选被禁用：去掉 disabled，点击由捕获监听接管 */
     if (state.view === "cal") {
+      if (document.body.classList.contains("wpcal-list")) document.body.classList.remove("wpcal-list");
       document.body.classList.add("wpcal-cal");
       var bd = findToolbarBtn("批量删除");
       if (bd && bd.disabled) { bd.removeAttribute("disabled"); bd.dataset.wpcalUnlocked = "1"; }
     } else {
       if (document.body.classList.contains("wpcal-cal")) document.body.classList.remove("wpcal-cal");
+      document.body.classList.add("wpcal-list");
       /* 切回列表（原生表格）时，把被日历解锁的「批量删除」恢复禁用，避免无勾选也能点 */
       var bd2 = findToolbarBtn("批量删除");
       if (bd2 && bd2.dataset && bd2.dataset.wpcalUnlocked) {

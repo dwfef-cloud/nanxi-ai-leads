@@ -70,15 +70,48 @@ def patch(path, repl):
     files = walk(hdr)
     assert not [1 for _, m in files if m.get("unpacked")], "asar 含 unpacked 条目，需单独处理"
     ordered = sorted(files, key=lambda x: int(x[1]["offset"]))
-    fb, changed = [], []
+    fb, changed, added = [], [], []
+    names = set()
     for name, meta in ordered:
         off, size = int(meta["offset"]), meta["size"]
         content = raw[ds + off : ds + off + size]
         assert len(content) == size, (name, "size mismatch")
+        names.add(name)
         if name in repl and repl[name] != content:
             changed.append((name, size, len(repl[name])))
             content = repl[name]
         fb.append((name, meta, content))
+    # desktop/ 下新增的 .js（asar 里原本没有的）：只补主进程真正 require 到的模块，
+    # 不把开发/构建脚本（_probe_ui.js、prepare-python-runtime.js 等）一股脑塞进去。
+    import re as _re
+    needed = set()
+    for _data in repl.values():
+        for _m in _re.finditer(rb"""require\(\s*["']\./([^"']+)["']\s*\)""", _data):
+            _p = _m.group(1).decode("utf-8", "ignore")
+            if not _p.endswith(".js"):
+                _p += ".js"
+            needed.add(_p)
+    for name in sorted(repl):
+        if name in names or name not in needed:
+            continue
+        content = repl[name]
+        block = 4194304
+        meta = {
+            "size": len(content),
+            "offset": "0",
+            "integrity": {
+                "algorithm": "SHA256",
+                "hash": hashlib.sha256(content).hexdigest(),
+                "blockSize": block,
+                "blocks": [hashlib.sha256(content[i : i + block]).hexdigest()
+                           for i in range(0, len(content), block)]
+                          or [hashlib.sha256(content).hexdigest()],
+            },
+        }
+        hdr.setdefault("files", {})[name] = meta
+        fb.append((name, meta, content))
+        added.append((name, len(content)))
+        changed.append((name, 0, len(content)))
     if not changed:
         print(f"  {p.name}: 无差异，跳过")
         return
@@ -96,7 +129,10 @@ def patch(path, repl):
         if "integrity" in mm:
             assert hashlib.sha256(got).hexdigest() == mm["integrity"]["hash"], ("哈希不一致", name)
     for name, a, b in changed:
-        print(f"  替换 {name}: {a} -> {b} bytes")
+        if a == 0:
+            print(f"  新增 {name}: {b} bytes")
+        else:
+            print(f"  替换 {name}: {a} -> {b} bytes")
     print(f"  {p.name}: {len(raw)} -> {len(out)} bytes，校验通过，备份 {bak.name}")
 
 

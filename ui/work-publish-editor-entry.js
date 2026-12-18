@@ -28,9 +28,13 @@
   --L1:rgba(120,180,255,.10);--L2:rgba(120,180,255,.16);--L3:rgba(120,180,255,.24);
   --O4:rgba(120,180,255,.05);--O7:rgba(120,180,255,.07);--O12:rgba(120,180,255,.12);--O16:rgba(120,180,255,.16);
   position:relative;display:flex;flex-direction:column;gap:14px;
-  width:100%;max-width:1128px;margin:0 auto;padding:4px 2px 34px;
+  width:100%;max-width:none;margin:0;padding:2px 0 34px;
   color:var(--T2);font-size:13px;
 }
+/* 桌面壳里编辑页要尽量吃满主区：去掉外层三圈留白（原来 12+16+4 每侧白白吃掉 32px） */
+.content-scroll-area:has(.publish-edit-page){padding:8px 10px!important}
+.work-publish-view:has(.publish-edit-page){padding:8px 12px!important}
+.publish-edit-page{padding:0!important}
 .wp-editor.wped *{box-sizing:border-box}
 .wp-editor.wped > *{order:10}
 .wp-editor.wped > .wp-overview{order:1}
@@ -146,7 +150,30 @@
   border:1px dashed var(--L3);color:#8ec0ff;font-size:12px;flex:none;white-space:nowrap;transition:.15s;margin-left:0;
 }
 .wp-editor.wped [data-wped="acct"] .ant-select-multiple:hover .ant-select-selector::after{border-color:rgba(46,125,255,.55);background:rgba(46,125,255,.10)}
-.wp-editor.wped [data-wped="acct"] .ant-select:not(:has(.ant-select-selection-item)) .ant-select-selector::before{content:"还没有选择账号，点右侧「＋ 添加账号」开始";font-size:12px;color:var(--MUT);padding:4px 2px;white-space:nowrap;flex:none}
+/* 未选账号时：原生下拉（只有一行小灰字，太隐蔽）透明化，由紧随其后的真实引导条 .wped-acct-cta 顶在同一个位置；
+   引导条 pointer-events:none，点击仍然落到下面的原生下拉上，直接展开账号列表。选中账号后引导条自动隐藏 */
+.wp-editor.wped [data-wped="acct"] .ant-select-multiple:not(:has(.ant-select-selection-item)){opacity:0!important;cursor:pointer}
+.wp-editor.wped [data-wped="acct"] .ant-select-multiple:not(:has(.ant-select-selection-item)) .ant-select-selector{min-height:48px!important;border:0!important;background:transparent!important}
+.wp-editor.wped [data-wped="acct"] .ant-select-multiple:not(:has(.ant-select-selection-item)) .ant-select-selector::before,
+.wp-editor.wped [data-wped="acct"] .ant-select-multiple:not(:has(.ant-select-selection-item)) .ant-select-selector::after{display:none!important}
+.wp-editor.wped .wped-acct-cta{
+  display:none;align-items:center;gap:10px;width:100%;height:48px;margin-top:-48px;padding:7px 8px 7px 12px;position:relative;z-index:2;
+  border:1px dashed rgba(92,160,255,.62);border-radius:11px;
+  background:linear-gradient(90deg,rgba(46,125,255,.17),rgba(46,125,255,.04));
+  box-shadow:inset 0 0 0 1px rgba(46,125,255,.06);
+  color:#eaf3ff;font-family:inherit;font-size:13px;font-weight:700;letter-spacing:.01em;text-align:left;
+  pointer-events:none;transition:border-color .15s,background .15s;
+}
+.wp-editor.wped [data-wped="acct"] > .ant-select-multiple:not(:has(.ant-select-selection-item)) + .wped-acct-cta{display:flex}
+.wp-editor.wped [data-wped="acct"] > .ant-select-multiple:not(:has(.ant-select-selection-item)):hover + .wped-acct-cta{
+  border-color:#4b93ff;background:linear-gradient(90deg,rgba(46,125,255,.26),rgba(46,125,255,.06));
+}
+.wp-editor.wped .wped-acct-cta .t{flex:1 1 auto;min-width:0;line-height:1.4}
+.wp-editor.wped .wped-acct-cta .b{
+  flex:none;display:inline-flex;align-items:center;justify-content:center;height:32px;padding:0 15px;border-radius:999px;
+  background:var(--P);color:#fff;font-size:12.5px;font-weight:700;white-space:nowrap;box-shadow:0 4px 14px rgba(46,125,255,.42);
+}
+.wp-editor.wped [data-wped="acct"] > .ant-select-multiple:not(:has(.ant-select-selection-item)):hover + .wped-acct-cta .b{background:#4b93ff}
 
 /* 分配方式卡 */
 .wp-editor.wped .wp-assignment{display:grid!important;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
@@ -192,13 +219,13 @@
 }
 .wp-editor.wped [data-wped="media"] > .wp-media-bar > button:first-child:hover{border-color:rgba(46,125,255,.6)!important;background:rgba(46,125,255,.10)!important}
 .wp-editor.wped [data-wped="media"] > .wp-media-bar > button:first-child::before{content:"＋ ";color:#8ec0ff;font-weight:600;font-size:13px}
-.wp-editor.wped [data-wped="media"] > .wp-media-bar > button:first-child::after{content:"或把文件拖到这里";color:var(--MUT);font-size:11px;margin-left:8px;font-weight:400}
+.wp-editor.wped [data-wped="media"] > .wp-media-bar > button:first-child::after{content:"从本地选择文件";color:var(--MUT);font-size:11px;margin-left:8px;font-weight:400}
 .wp-editor.wped [data-wped="media"] > .wp-media-bar > button:nth-of-type(2){height:28px!important;padding:4px 6px!important;border:0!important;background:transparent!important;box-shadow:none!important;color:var(--MUT)!important;font-size:11.5px!important;border-radius:6px!important;flex:none}
 .wp-editor.wped [data-wped="media"] > .wp-media-bar > button:nth-of-type(2):hover{color:#ff9d9d!important;background:rgba(255,107,107,.8)!important}
 .wp-editor.wped [data-wped="media"] > .wp-media-bar > .wp-hint{display:none!important}
 .wp-editor.wped [data-wped="media"] > p.wp-hint{grid-column:1/-1;margin:10px 0 0!important;font-size:11px!important;color:var(--MUT)!important;line-height:1.6}
 .wp-editor.wped [data-wped="media"] > .wp-media-list{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;margin-top:10px}
-.wp-editor.wped [data-wped="media"]:not(:has(.wp-media-list))::after{content:"还没有添加素材，点上方按钮选择文件";grid-column:1/-1;padding:18px 4px 4px;text-align:center;font-size:12px;color:var(--MUT)}
+.wp-editor.wped [data-wped="media"]:not(:has(.wp-media-list))::after{content:"还没有添加素材：从上方作品库勾选，或点「添加视频」从本地选择";grid-column:1/-1;padding:18px 4px 4px;text-align:center;font-size:12px;color:var(--MUT)}
 .wp-editor.wped .wp-media-list > div > .wp-media-row{display:flex;align-items:center;gap:8px;height:36px;padding:0 6px 0 9px;border-radius:9px;background:var(--O4);border:1px solid var(--L1)}
 .wp-editor.wped .wp-media-list > div > .wp-media-row:hover{background:var(--O7)}
 .wp-editor.wped .wp-media-list .ant-tag{margin:0!important;font-size:10px!important;line-height:16px!important;padding:0 6px!important;border-radius:5px!important;flex:none;border:1px solid rgba(46,125,255,.28)!important;background:rgba(46,125,255,.18)!important;color:#8ec0ff!important}
@@ -423,8 +450,51 @@
 .wped-linkbtn{border:0;background:transparent;color:#9cc7ff;font-size:12.5px;display:inline-flex;align-items:center;gap:5px;padding:6px 8px;border-radius:8px;cursor:pointer;font-family:inherit;line-height:1.4}
 .wped-linkbtn:hover{background:rgba(46,125,255,.12);color:#c4ddff}
 
-/* 窄屏兜底 */
-@media (max-width:1040px){
+/* ---------- 第 1 步：视频创作 · 我的作品（自动收录，勾选即下载入库） ---------- */
+.wp-editor.wped [data-wped="media"] > .wped-lib{grid-column:1/-1;grid-row:3;margin-top:12px;padding:10px 10px 9px;border:1px solid var(--L1);border-radius:12px;background:rgba(4,16,31,.34)}
+.wped-lib-head{display:flex;align-items:center;gap:8px;min-height:24px}
+.wped-lib-head .ttl{display:inline-flex;align-items:center;gap:7px;font-size:12px;font-weight:600;color:#dcebff;letter-spacing:.01em;white-space:nowrap;flex:none}
+.wped-lib-head .ttl .dot{width:6px;height:6px;border-radius:50%;background:#49e0a0;box-shadow:0 0 0 3px rgba(73,224,160,.16);flex:none}
+.wped-lib-head .cnt{font-size:11px;color:var(--MUT);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.wped-lib-head .grow{flex:1 1 auto}
+.wped-lib-head .src{font-size:10px;color:#8ec0ff;background:rgba(46,125,255,.14);border:1px solid rgba(46,125,255,.24);border-radius:999px;padding:1px 7px;line-height:16px;white-space:nowrap;flex:none}
+.wped-lib-refresh{flex:none;height:24px;padding:0 9px;border-radius:7px;border:1px solid var(--L2);background:var(--O7);color:var(--T2);font-size:11.5px;font-family:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:4px;line-height:1}
+.wped-lib-refresh:hover{background:var(--O12);border-color:var(--L3);color:#fff}
+.wped-lib-refresh[disabled]{opacity:.55;cursor:default}
+.wped-lib-refresh.spin::before{content:"";width:10px;height:10px;border-radius:50%;border:1.5px solid rgba(142,192,255,.35);border-top-color:#8ec0ff;animation:wped-spin .8s linear infinite}
+@keyframes wped-spin{to{transform:rotate(360deg)}}
+.wped-lib-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:7px;margin-top:9px;max-height:230px;overflow:auto;padding-right:2px}
+.wped-lib-grid::-webkit-scrollbar{width:6px}
+.wped-lib-grid::-webkit-scrollbar-thumb{background:var(--L2);border-radius:3px}
+.wped-work{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px 6px 6px;border-radius:9px;border:1px solid var(--L1);background:rgba(10,37,66,.5);color:var(--T2);text-align:left;font-family:inherit;cursor:pointer;transition:border-color .15s,background .15s;position:relative}
+.wped-work:hover{border-color:var(--L3);background:rgba(16,48,86,.62)}
+.wped-work .thumb{position:relative;width:64px;height:46px;border-radius:7px;overflow:hidden;flex:none;background:linear-gradient(135deg,#123a63,#0a2340);display:flex;align-items:center;justify-content:center}
+.wped-work .thumb video{width:100%;height:100%;object-fit:cover;display:block;background:#04101f;pointer-events:none}
+.wped-work .thumb .ph{position:absolute;inset:0;display:none;align-items:center;justify-content:center;color:rgba(142,192,255,.8);font-size:14px;background:linear-gradient(135deg,rgba(46,125,255,.16),rgba(4,16,31,.1))}
+.wped-work .thumb.noimg video{display:none}
+.wped-work .thumb.noimg .ph{display:flex}
+.wped-work .info{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:3px;padding-right:20px}
+.wped-work .info b{font-size:12px;font-weight:600;color:#eaf3ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3}
+.wped-work .info em{font-style:normal;font-size:10.5px;color:var(--MUT);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.35}
+.wped-work .info em i{font-style:normal;color:#7be8b6}
+.wped-work .ck{position:absolute;right:7px;top:50%;transform:translateY(-50%);width:18px;height:18px;border-radius:50%;border:1px solid var(--L3);background:rgba(4,16,31,.5);display:inline-flex;align-items:center;justify-content:center;font-size:10px;line-height:1;color:transparent;box-sizing:border-box}
+.wped-work.on{border-color:rgba(46,125,255,.62);background:rgba(46,125,255,.13)}
+.wped-work.added{border-color:rgba(54,190,130,.55);background:rgba(47,158,110,.12)}
+.wped-work.added .ck{background:#2f9e6e;border-color:#54d39c;color:#fff}
+.wped-work.dling{cursor:progress}
+.wped-work.dling .ck{border-color:rgba(142,192,255,.28);border-top-color:#8ec0ff;animation:wped-spin .8s linear infinite}
+.wped-work.err{border-color:rgba(255,107,107,.5);background:rgba(255,107,107,.06)}
+.wped-work.err .info em{color:#ff9d9d}
+.wped-lib-state{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px;padding:11px 10px;border-radius:9px;background:rgba(4,16,31,.4);border:1px dashed var(--L1);font-size:11.5px;color:var(--MUT);line-height:1.6}
+.wped-lib-state.err{color:#ffb3b3;border-color:rgba(255,107,107,.32);background:rgba(255,107,107,.06)}
+.wped-lib-state button{height:24px;padding:0 9px;border-radius:7px;border:1px solid var(--L2);background:var(--O7);color:var(--T2);font-size:11px;font-family:inherit;cursor:pointer;line-height:1}
+.wped-lib-state button:hover{background:var(--O12);color:#fff}
+.wped-lib-state .go{color:#8ec0ff;background:transparent;border:0;padding:0 2px;height:auto;font-size:11.5px}
+.wped-lib-foot{margin-top:8px;font-size:10.5px;color:var(--MUT);line-height:1.55;display:flex;align-items:flex-start;gap:5px}
+.wped-lib-foot::before{content:"ⓘ";color:#8ec0ff;font-size:11px;flex:none;line-height:1.5}
+
+/* 窄屏兜底（主区 < 约 700px 时才拆两列，之前 1040 就拆，桌面小窗两侧一列会显得又窄又高） */
+@media (max-width:980px){
   .wp-editor.wped.wped-step-1 .wp-setup-grid{grid-template-columns:minmax(0,1fr)}
   .wp-editor.wped .wped-plan-modes > .ant-radio-group{grid-template-columns:1fr}
   .wp-editor.wped .wp-assignment{grid-template-columns:1fr}
@@ -442,6 +512,21 @@
   /* ============================== 状态与小工具 ============================== */
   var S = { step: 1, sim: 30, lastNativeSim: null, root: null, simBound: false };
   var HUE = [194, 38, 258, 158, 356, 214, 276, 48, 120, 320];
+
+  /* 「视频创作 · 我的作品」作品库：只在桌面壳里可用（window.__desktopShell.viewInvoke） */
+  var LIB = {
+    available: !!(window.__desktopShell && typeof window.__desktopShell.viewInvoke === "function"),
+    items: null,       // null = 还没加载过
+    loaded: false,
+    loading: false,
+    error: "",
+    needLogin: false,
+    lastLoadAt: 0,
+    rev: 0,            // 列表数据版本；变了才重建卡片
+    renderedRev: -1,
+    state: {},         // workId -> { phase: idle|downloading|adding|added|error, file, fileName, error }
+    pendingFiles: [],  // 等原生 pick-work-publish-media 来取的已下载文件
+  };
 
   function $(sel, r) { return (r || document).querySelector(sel); }
   function $$(sel, r) { return Array.prototype.slice.call((r || document).querySelectorAll(sel)); }
@@ -509,6 +594,20 @@
       sp.className = "wped-sub";
       title.appendChild(sp);
     }
+    /* 未选账号时的引导条：紧贴原生下拉后面、用负 margin 顶在它同一位置；
+       自身 pointer-events:none，点击仍然落到下面的原生下拉上，直接展开账号列表 */
+    var sel = $(":scope > .ant-select-multiple", sec);
+    if (sel && !(sel.nextElementSibling && sel.nextElementSibling.classList.contains("wped-acct-cta"))) {
+      var old = $(":scope > .wped-acct-cta", sec);
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      var cta = document.createElement("button");
+      cta.type = "button";
+      cta.className = "wped-acct-cta";
+      cta.tabIndex = -1;
+      cta.setAttribute("aria-hidden", "true");
+      cta.innerHTML = '<span class="t">还没选发布账号，点这里添加</span><span class="b">＋ 添加账号</span>';
+      sel.parentNode.insertBefore(cta, sel.nextSibling);
+    }
   }
   function decorateMedia(root) {
     var sec = $('[data-wped="media"]', root);
@@ -519,7 +618,288 @@
       sp.className = "wped-sub";
       title.appendChild(sp);
     }
+    ensureLib(root);
   }
+
+  /* ============================== 作品库：视频创作 · 我的作品 ============================== */
+  function libViewInvoke(channel, payload) {
+    try {
+      var ds = window.__desktopShell;
+      if (!ds || typeof ds.viewInvoke !== "function") return Promise.resolve({ success: false, error: "仅桌面端可用" });
+      return Promise.resolve(ds.viewInvoke(channel, JSON.stringify(payload || {}))).then(function (r) {
+        if (typeof r === "string") { try { return JSON.parse(r); } catch (e) { return { success: false, error: r }; } }
+        return r || { success: false, error: "桌面端没有返回数据" };
+      }, function (e) { return { success: false, error: String((e && e.message) || e || "桌面端调用失败") }; });
+    } catch (e) {
+      return Promise.resolve({ success: false, error: String((e && e.message) || e) });
+    }
+  }
+
+  function fmtWorkTime(s) {
+    var d = new Date(s || "");
+    if (isNaN(d.getTime())) return "";
+    function p(n) { return n < 10 ? "0" + n : "" + n; }
+    return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+
+  function nativeMediaRows(root) {
+    return $$('[data-wped="media"] .wp-media-list > div', root || document);
+  }
+  function nativeMediaRowByName(root, fileName) {
+    if (!fileName) return null;
+    var rows = nativeMediaRows(root);
+    for (var i = 0; i < rows.length; i++) {
+      var nm = $(".wp-media-name", rows[i]);
+      if (nm && String(nm.textContent || "").indexOf(fileName) >= 0) return rows[i];
+    }
+    return null;
+  }
+
+  function loadWorks(manual) {
+    if (!LIB.available || LIB.loading) return;
+    LIB.loading = true;
+    if (manual) { LIB.error = ""; LIB.needLogin = false; }
+    updateLib();
+    libViewInvoke("ggai-my-works", {}).then(function (res) {
+      LIB.loading = false;
+      LIB.lastLoadAt = Date.now();
+      if (res && res.success) {
+        LIB.items = Array.isArray(res.items) ? res.items : [];
+        LIB.loaded = true;
+        LIB.error = "";
+        LIB.needLogin = false;
+        LIB.items.forEach(function (w) {
+          if (w.downloaded && w.file) {
+            var st = LIB.state[w.id] || (LIB.state[w.id] = { phase: "idle" });
+            st.file = w.file;
+            st.fileName = w.file.fileName;
+          }
+        });
+      } else {
+        LIB.error = (res && res.error) || "读取作品失败，请稍后重试";
+        LIB.needLogin = !!(res && res.needLogin);
+        if (!LIB.loaded) LIB.items = [];
+      }
+      LIB.rev++;
+      updateLib();
+    });
+  }
+
+  function workCardHtml(w) {
+    var hasUrl = !!w.url;
+    var src = hasUrl ? (w.url + (w.url.indexOf("#") >= 0 ? "" : "#t=0.5")) : "";
+    return '<button type="button" class="wped-work" data-wped-work="' + esc(w.id) + '">' +
+      '<span class="thumb' + (hasUrl ? "" : " noimg") + '">' +
+      (hasUrl ? '<video src="' + esc(src) + '" preload="metadata" muted playsinline></video>' : "") +
+      '<span class="ph">▶</span></span>' +
+      '<span class="info"><b>' + esc(w.title || "视频作品") + '</b><em></em></span>' +
+      '<span class="ck">✓</span></button>';
+  }
+
+  function ensureLib(root) {
+    if (!LIB.available) return;
+    var sec = $('[data-wped="media"]', root);
+    if (!sec) return;
+    var el = $(":scope > .wped-lib", sec);
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "wped-lib";
+      el.innerHTML =
+        '<div class="wped-lib-head"><span class="ttl"><i class="dot"></i>视频创作 · 我的作品</span>' +
+        '<span class="cnt" data-wped-lib-cnt></span><span class="grow"></span>' +
+        '<span class="src">自动同步</span>' +
+        '<button type="button" class="wped-lib-refresh" data-wped-lib-act="refresh">刷新</button></div>' +
+        '<div class="wped-lib-body" data-wped-lib-body></div>' +
+        '<div class="wped-lib-foot">勾选后自动下载到本地作品库并加入下方素材；云端作品仅保留 7 天，建议及时保存</div>';
+      var bar = $(":scope > .wp-media-bar", sec);
+      if (bar && bar.parentNode === sec) sec.insertBefore(el, bar.nextSibling);
+      else sec.appendChild(el);
+      el.addEventListener("click", function (e) {
+        var t = e.target;
+        if (!t || !t.closest) return;
+        var act = t.closest("[data-wped-lib-act]");
+        if (act) {
+          var a = act.getAttribute("data-wped-lib-act");
+          if (a === "refresh" || a === "retry") loadWorks(true);
+          return;
+        }
+        var card = t.closest("[data-wped-work]");
+        if (card) pickWork(S.root, card.getAttribute("data-wped-work"));
+      });
+      /* 预览视频加载失败（跨域/链接过期）就退回占位图标，不影响勾选 */
+      el.addEventListener("error", function (e) {
+        var v = e.target;
+        if (v && v.tagName === "VIDEO") {
+          var th = v.parentNode;
+          if (th && th.classList) th.classList.add("noimg");
+        }
+      }, true);
+      LIB.renderedRev = -1;
+    }
+    if (!LIB.loading && ((!LIB.loaded && !LIB.error) || (LIB.loaded && Date.now() - LIB.lastLoadAt > 60000))) {
+      loadWorks(false);
+    }
+    updateLib();
+  }
+
+  function pickWork(root, id) {
+    if (!root || !LIB.available) return;
+    var w = null;
+    for (var i = 0; i < (LIB.items || []).length; i++) if (LIB.items[i].id === id) { w = LIB.items[i]; break; }
+    if (!w) return;
+    var st = LIB.state[id] || (LIB.state[id] = { phase: "idle" });
+    var fname = st.fileName || (st.file && st.file.fileName) || "";
+    var row = nativeMediaRowByName(root, fname);
+    if (st.phase === "added" || row) {
+      /* 再点一次 = 取消：从原生「素材列表」里把这一行移除 */
+      row = row || nativeMediaRowByName(root, fname);
+      if (!row) {
+        var guess = String(w.title || "视频作品") + "_" + String(w.id || "").replace(/[^\w]/g, "").slice(-6);
+        row = nativeMediaRowByName(root, guess);
+      }
+      if (row) {
+        var rm = $(".ant-btn", row);
+        if (rm) rm.click();
+      }
+      st.phase = "idle";
+      window.setTimeout(function () { syncUI(); }, 60);
+      updateLib();
+      return;
+    }
+    if (st.phase === "downloading" || st.phase === "adding") return;
+    if (!w.url && !w.id) { st.phase = "error"; st.error = "这个作品没有可下载的成片地址"; updateLib(); return; }
+    st.phase = "downloading";
+    st.error = "";
+    updateLib();
+    libViewInvoke("ggai-download-work", { task: { id: w.id, url: w.url, title: w.title, modelName: w.modelName, createdAt: w.createdAt } }).then(function (res) {
+      if (!(res && res.success && res.file && res.file.filePath)) {
+        st.phase = "error";
+        st.error = (res && res.error) || "下载失败，点此重试";
+        if (res && res.needLogin) { LIB.needLogin = true; LIB.error = res.error || "熊猫AI 未登录"; LIB.rev++; }
+        updateLib();
+        return;
+      }
+      st.file = res.file;
+      st.fileName = res.file.fileName;
+      /* 交给原生的 pick-work-publish-media：点原生「添加视频」按钮，包装器会把排队文件直接返回给 Vue push 进 mediaList */
+      LIB.pendingFiles.push(res.file);
+      var btn = $('[data-wped="media"] > .wp-media-bar > button', S.root || root);
+      if (!btn || btn.disabled) {
+        var idx = LIB.pendingFiles.indexOf(res.file);
+        if (idx >= 0) LIB.pendingFiles.splice(idx, 1);
+        st.phase = "error";
+        st.error = "当前不能添加素材（账号或任务已锁定）";
+        updateLib();
+        return;
+      }
+      st.phase = "adding";
+      btn.click();
+      window.setTimeout(function () {
+        var i2 = LIB.pendingFiles.indexOf(res.file);
+        if (i2 >= 0) LIB.pendingFiles.splice(i2, 1);
+      }, 1500);
+      updateLib();
+      var tries = 0;
+      (function tick() {
+        tries++;
+        var cur = S.root;
+        if (cur && nativeMediaRowByName(cur, st.fileName)) { st.phase = "added"; updateLib(); return; }
+        if (tries < 40) { window.setTimeout(tick, 80); return; }
+        st.phase = "error";
+        st.error = "没有加入素材列表，请点「添加视频」重试";
+        updateLib();
+      })();
+    });
+  }
+
+  function updateLib() {
+    var root = S.root;
+    if (!root || !LIB.available) return;
+    var sec = $('[data-wped="media"]', root);
+    if (!sec) return;
+    var el = $(":scope > .wped-lib", sec);
+    if (!el) return;
+    var body = $("[data-wped-lib-body]", el);
+    if (!body) return;
+
+    var hasItems = !!(LIB.items && LIB.items.length);
+    var showState = (LIB.loading && !LIB.loaded) || (!hasItems && (LIB.error || LIB.loaded || LIB.loading));
+    if (LIB.renderedRev !== LIB.rev || (showState && !$(".wped-lib-state", body))) {
+      LIB.renderedRev = LIB.rev;
+      if (LIB.loading && !LIB.loaded) {
+        body.innerHTML = '<div class="wped-lib-state">正在读取熊猫AI「视频创作 · 我的作品」…</div>';
+      } else if (!hasItems && LIB.error) {
+        body.innerHTML = '<div class="wped-lib-state err"><span>' + esc(LIB.error) + '</span>' +
+          '<button type="button" data-wped-lib-act="retry">重试</button></div>';
+      } else if (!hasItems && LIB.loaded) {
+        body.innerHTML = '<div class="wped-lib-state"><span>视频创作里还没有已完成的视频作品；生成完成后会自动出现在这里，也可以直接从本地添加素材。</span>' +
+          '<button type="button" data-wped-lib-act="retry">刷新</button></div>';
+      } else if (hasItems) {
+        body.innerHTML = '<div class="wped-lib-grid">' + LIB.items.map(workCardHtml).join("") + '</div>';
+      } else {
+        body.innerHTML = "";
+      }
+    } else if (hasItems && !$(".wped-lib-grid", body)) {
+      body.innerHTML = '<div class="wped-lib-grid">' + LIB.items.map(workCardHtml).join("") + '</div>';
+    }
+
+    var addedCount = 0;
+    var cards = $$(".wped-work", body);
+    if (hasItems) {
+      LIB.items.forEach(function (w, i) {
+        var st = LIB.state[w.id] || (LIB.state[w.id] = { phase: "idle" });
+        var fname = st.fileName || (st.file && st.file.fileName) || "";
+        var row = nativeMediaRowByName(root, fname);
+        if (row) {
+          if (st.phase !== "added") st.phase = "added";
+        } else if (st.phase === "added") {
+          st.phase = "idle"; /* 用户在原生素材列表里点「移除」了 */
+        }
+        if (st.phase === "added") addedCount++;
+        var card = cards[i];
+        if (!card) return;
+        var cls = "wped-work" +
+          ((st.phase === "downloading" || st.phase === "adding") ? " dling" : "") +
+          (st.phase === "added" ? " added on" : "") +
+          (st.phase === "error" ? " err" : "");
+        if (card.className !== cls) card.className = cls;
+        var timeText = fmtWorkTime(w.createdAt || w.completedAt);
+        var emHtml;
+        if (st.phase === "downloading") emHtml = (timeText ? timeText + " · " : "") + "下载中…";
+        else if (st.phase === "adding") emHtml = (timeText ? timeText + " · " : "") + "正在加入素材…";
+        else if (st.phase === "added") emHtml = (timeText ? timeText + " · " : "") + "<i>已加入下方素材</i>";
+        else if (st.phase === "error") emHtml = esc(st.error || "下载失败，点此重试");
+        else if (w.downloaded || st.file) emHtml = (timeText ? timeText + " · " : "") + "已下载到本地 · 点击加入";
+        else emHtml = (timeText ? timeText + " · " : "") + "点击下载并加入";
+        if (card.__wpedEm !== emHtml) {
+          var em = $(".info em", card);
+          if (em) em.innerHTML = emHtml;
+          card.__wpedEm = emHtml;
+        }
+        var b = $(".info b", card);
+        var titleText = w.title || "视频作品";
+        if (b && b.textContent !== titleText) b.textContent = titleText;
+      });
+    }
+
+    var cnt = $("[data-wped-lib-cnt]", el);
+    var cntText;
+    if (LIB.loading) cntText = LIB.loaded ? "正在刷新…" : "正在同步…";
+    else if (LIB.error && hasItems) cntText = "刷新失败，显示上次结果";
+    else if (hasItems) cntText = "共 " + LIB.items.length + " 个已完成作品 · 已加入 " + addedCount + " 个";
+    else cntText = "";
+    setText(cnt, cntText);
+
+    var rb = $(".wped-lib-refresh", el);
+    if (rb) {
+      var dis = LIB.loading;
+      if (rb.disabled !== dis) rb.disabled = dis;
+      if (rb.classList.contains("spin") !== dis) rb.classList.toggle("spin", dis);
+    }
+  }
+
+  /* 原生效果：把下载好的作品直接塞进原生的 pick-work-publish-media 返回结果。
+     Vue 的 _e() 拿到 {success, files} 后会 origin push 进 model.mediaList，素材行、排期、保存都沿用原生逻辑。 */
 
   function ensureCopyShell(root) {
     var sec = $('[data-wped="copy"]', root);
@@ -774,11 +1154,14 @@
       root.dataset.wpedReady = "";
       return;
     }
+    decorateAcct(root);
+    decorateMedia(root);
     ensureCopyShell(root);
     ensurePlanShell(root);
     ensureBulkShell(root);
     ensureSplitSlot(root);
     decorateTree(root);
+    updateLib();
 
     var info = readInfo(root);
     var willGen = info.accts ? info.media * (info.modeAll ? info.accts : 1) : 0;
@@ -1043,6 +1426,11 @@
       if (!ipc || typeof ipc.invoke !== "function" || ipc.invoke.__wpedWrapped) return;
       var orig = ipc.invoke;
       var wrapped = function (channel, payload) {
+        /* 作品库勾选后已下载好的本地文件：原生「添加视频」来取素材时直接返回，不再弹系统文件框 */
+        if (channel === "pick-work-publish-media" && LIB.pendingFiles.length) {
+          var files = LIB.pendingFiles.splice(0);
+          return Promise.resolve({ success: true, files: files });
+        }
         if (payload && typeof payload === "object") {
           if (channel === "work-publish-generate") {
             payload = Object.assign({}, payload, { variation: S.sim });
