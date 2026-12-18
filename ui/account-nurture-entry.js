@@ -115,7 +115,7 @@
     out.sharePercent = clampInt(c.sharePercent, 0, 100, 20);
     return out;
   }
-  function splitKw(s) { return String(s || "").split(/[,，、\s\n]+/).map(function (x) { return x.trim(); }).filter(Boolean); }
+  function splitKw(s) { var out = [], seen = {}; String(s || "").split(/[,，、\s\n]+/).forEach(function (x) { x = x.trim(); if (x && !seen[x]) { seen[x] = 1; out.push(x); } }); return out; }
   function personaById(id) {
     for (var i = 0; i < S.personas.length; i++) if (S.personas[i].id === id) return S.personas[i];
     return null;
@@ -179,6 +179,7 @@
     if (!st) return;
     try {
       st.nurtureConfig = st.nurtureConfig || {};
+      ["success", "config", "msg", "error", "keys"].forEach(function (dk) { try { delete st.nurtureConfig[dk]; } catch (e0) {} });
       for (var k in cfg) if (Object.prototype.hasOwnProperty.call(cfg, k)) st.nurtureConfig[k] = Array.isArray(cfg[k]) ? clone(cfg[k]) : (typeof cfg[k] === "object" ? clone(cfg[k]) : cfg[k]);
     } catch (e) { /* ignore */ }
   }
@@ -467,8 +468,9 @@
     clearTimeout(saveTimer);
     saveTimer = setTimeout(function () { saveCfgNow(); }, 450);
   }
-  function saveCfgNow() {
-    if (savingCfg) return Promise.resolve({ success: true });
+  var saveChain = Promise.resolve();
+  function doSaveCfg() {
+    clearTimeout(saveTimer);
     savingCfg = true;
     S.cfg = normalizeCfg(S.cfg);
     var payload = clone(S.cfg);
@@ -487,6 +489,11 @@
       if (el) { el.textContent = "保存失败，点击重试"; el.style.color = "#ffb3b3"; }
       return { success: false };
     }).then(function (r) { savingCfg = false; return r; });
+  }
+  /* 串行化：上一次还在写时再点启动/保存，会等它写完后再用最新 S.cfg 写一次，保证启动拿到的就是已保存值 */
+  function saveCfgNow() {
+    saveChain = saveChain.catch(function () {}).then(doSaveCfg);
+    return saveChain;
   }
 
   /* ================= 运行面板 ================= */
@@ -869,11 +876,15 @@
     });
     return chain.then(function () {
       if (started === 0) { toast(lastErr || "没有可启动的账号，请检查是否与其他任务冲突"); return; }
-      var f = new Date(), nowStr = f.toLocaleString("zh-CN", { hour: false, hour12: false });
-      var endStr = new Date(f.getTime() + e * 60000).toLocaleString("zh-CN", { hour12: false });
-      try { if (typeof st.addNurtureRecord === "function") st.addNurtureRecord({ time: nowStr, endTime: endStr, accounts: startedNames.join("、"), durationMin: n, durationMax: e, startedCount: started }); } catch (e4) { /* ignore */ }
+      try {
+        var f = new Date();
+        var nowStr = f.toLocaleString("zh-CN", { hour12: false });
+        var endStr = new Date(f.getTime() + e * 60000).toLocaleString("zh-CN", { hour12: false });
+        if (typeof st.addNurtureRecord === "function") st.addNurtureRecord({ time: nowStr, endTime: endStr, accounts: startedNames.join("、"), durationMin: n, durationMax: e, startedCount: started });
+      } catch (e4) { /* 记录写不进去不影响已经启动的任务 */ }
       try { if (window.ipcRenderer && typeof window.ipcRenderer.send === "function") window.ipcRenderer.send("set-views-visible", false); } catch (e5) { /* ignore */ }
       try { if (typeof st.setNurtureStatus === "function") st.setNurtureStatus("running"); } catch (e6) { /* ignore */ }
+      try { refreshRuntime(); } catch (e7) { /* ignore */ }
       toast("已启动 " + started + " 个账号养号，可在「实况大屏」查看进度");
     });
   }
@@ -986,7 +997,8 @@
       el.addEventListener("input", function () {
         if (this.value === "") return;
         var v = Number(this.value); if (!isFinite(v)) return;
-        S.cfg[key] = Math.max(min, Math.min(max, v));
+        // 和后端/任务保持一致：一律整数（小数会四舍五入，避免「已保存 12.5 / 启动传 13」被判不一致）
+        S.cfg[key] = Math.max(min, Math.min(max, Math.round(v)));
         syncBars(); syncPresets(); syncLocked(); scheduleSave();
       });
       el.addEventListener("blur", function () {
@@ -1149,7 +1161,8 @@
     sync();
     setInterval(sync, 350);
     setInterval(tick, 1200);
-    recTimer = setInterval(function () { if (active && loaded) { refreshRecords(); refreshPool(); } }, 6000);
+    recTimer = setInterval(function () { if (active && loaded) refreshRecords(); }, 6000);
+    setInterval(function () { if (active && loaded) refreshPool(); }, 2000);
     window.addEventListener("resize", function () { if (root) positionRoot(root); });
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
