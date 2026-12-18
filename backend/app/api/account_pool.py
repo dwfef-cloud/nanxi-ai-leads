@@ -20,6 +20,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from app.api import avatar_store
+
 # 前端 online/offline <-> 库里 active/idle
 _STATUS_TO_DB = {"online": "active", "offline": "idle"}
 _STATUS_FROM_DB = {"active": "online", "idle": "offline"}
@@ -56,10 +58,13 @@ def list_pool(db_path: Path | str, keyword: str = "", only: str = "") -> dict:
     """账号列表。only: all | duplicate（重名）| test（测试账号）| nologin（无登录态）。"""
     con = _connect(db_path)
     try:
+        cols = {str(c[1]) for c in con.execute("PRAGMA table_info(accounts)").fetchall()}
+        has_avatar = "avatar" in cols
         rows = con.execute(
             "SELECT id, name, nickname, platform, status, limit_status, health_score, "
-            "daily_outreach, daily_limit, notes, profile_dir, created_at, updated_at "
-            "FROM accounts ORDER BY created_at DESC").fetchall()
+            "daily_outreach, daily_limit, notes, profile_dir, created_at, updated_at"
+            + (", avatar" if has_avatar else "") +
+            " FROM accounts ORDER BY created_at DESC").fetchall()
         by_lead = _lead_counts(con)
         by_name_lead = {}
         if _table_exists(con, "leads"):
@@ -84,6 +89,7 @@ def list_pool(db_path: Path | str, keyword: str = "", only: str = "") -> dict:
                 "healthScore": r["health_score"],
                 "dailyOutreach": r["daily_outreach"], "dailyLimit": r["daily_limit"],
                 "notes": r["notes"] or "", "profileDir": r["profile_dir"] or "",
+                "avatar": avatar_store.avatar_public(r["id"], r["avatar"] if has_avatar else ""),
                 "createdAt": r["created_at"],
                 "leadCount": by_lead.get(r["id"], 0) + by_name_lead.get(name, 0),
             })

@@ -25,7 +25,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Body
+from fastapi.responses import JSONResponse, Response
 
+from app.api import avatar_store
 from app.api.ipc_bridge import DB_PATH
 
 router = APIRouter()
@@ -83,6 +85,7 @@ def profile_sync(payload: dict = Body(default={})) -> dict:
 
     nickname = _clean(payload.get("nickname"))
     douyin_id = _clean(payload.get("douyinId"), 64)
+    avatar_url = str(payload.get("avatar") or "").strip()[:900]
     stats = {
         "following": _int(payload.get("following")),
         "followers": _int(payload.get("followers")),
@@ -104,6 +107,15 @@ def profile_sync(payload: dict = Body(default={})) -> dict:
                 "UPDATE accounts SET nickname = ?, updated_at = ? WHERE id = ?",
                 (nickname, _now(), account_id),
             )
+        # 1.5) 头像：创作者中心读到的地址 → 下载落盘（防签名过期）/ 失败退回远端 URL
+        avatar_store.ensure_column(conn)
+        if avatar_url:
+            stored_avatar = avatar_store.save_avatar(DB_PATH, account_id, avatar_url)
+            if stored_avatar:
+                conn.execute(
+                    "UPDATE accounts SET avatar = ?, updated_at = ? WHERE id = ?",
+                    (stored_avatar, _now(), account_id),
+                )
         # 2) 当日快照 upsert（同一天反复打开创作者中心 → 刷新为最新值）
         conn.execute(
             "INSERT INTO account_stats_daily "
@@ -117,15 +129,33 @@ def profile_sync(payload: dict = Body(default={})) -> dict:
              stats["following"], stats["followers"], stats["works"], stats["likes"], _now()),
         )
         conn.commit()
+        try:
+            avatar_row = conn.execute(
+                "SELECT avatar FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            avatar_raw = str(avatar_row[0] or "") if avatar_row else ""
+        except sqlite3.Error:
+            avatar_raw = ""
 
     return {
         "success": True,
         "accountId": account_id,
         "nickname": nickname,
         "douyinId": douyin_id,
+        "avatar": avatar_store.avatar_public(account_id, avatar_raw),
         "snapshotDay": _today_local(),
         **stats,
     }
+
+
+@router.get("/api/accounts/avatar/{account_id}")
+def avatar_image(account_id: str) -> Response:
+    """账号头像（本地落盘那份）。列表里 avatar 字段指向这里；没同步过头像返回 404。"""
+    got = avatar_store.read_avatar(DB_PATH, account_id)
+    if not got:
+        return JSONResponse({"error": "头像不存在"}, status_code=404)
+    data, ctype = got
+    return Response(content=data, media_type=ctype,
+                    headers={"Cache-Control": "private, max-age=86400"})
 
 
 @router.get("/api/accounts/profile-stats")

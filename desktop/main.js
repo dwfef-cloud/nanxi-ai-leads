@@ -772,7 +772,42 @@ const PROFILE_SCRAPE_JS = `(() => {
       nickname = s; break;
     }
     nickname = (nickname || "").replace(/[▾▼▽▸>]+$/, "").trim();
-    return { nickname, douyinId, following, followers, likes };
+    // 本人头像：只读页头（top<200）已展示的那张图（img 或 avatar 元素的背景图），不额外发请求
+    let avatar = "";
+    try {
+      const cands = [];
+      const pushUrl = (raw, score, w, top) => {
+        let u = String(raw || "").trim();
+        if (!u || u.startsWith("data:") || u.startsWith("blob:")) return;
+        if (u.startsWith("//")) u = "https:" + u;
+        else if (u.startsWith("http://")) u = "https://" + u.slice(7);
+        if (u.slice(0, 8).toLowerCase() !== "https://") return;
+        cands.push({ u: u.slice(0, 800), score, w, top });
+      };
+      for (const img of document.querySelectorAll("img")) {
+        const r = img.getBoundingClientRect();
+        if (!r || r.width < 20 || r.width > 120 || r.height < 20 || r.height > 120 || r.top < 0 || r.top > 200) continue;
+        const cs = getComputedStyle(img);
+        if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) < 0.1) continue;
+        const src = img.currentSrc || img.src || "";
+        const ctx = String(img.className || "") + " " + String(img.getAttribute("alt") || "") + " " +
+          String(img.id || "") + " " + String((img.parentElement && img.parentElement.className) || "");
+        let score = 0;
+        if (/douyinpic|byteimg|aweme|douyin[.]com/i.test(src)) score += 2;
+        if (/avatar|头像/i.test(ctx)) score += 3;
+        if (score > 0) pushUrl(src, score, r.width, r.top);
+      }
+      for (const el of document.querySelectorAll('[class*="avatar" i], [id*="avatar" i]')) {
+        const r = el.getBoundingClientRect();
+        if (!r || r.width < 20 || r.width > 120 || r.top < 0 || r.top > 200) continue;
+        const bg = getComputedStyle(el).backgroundImage || "";
+        const m = bg.match(/url[(]["']?([^"')]+)["']?[)]/);
+        if (m) pushUrl(m[1], 4, r.width, r.top);
+      }
+      cands.sort((a, b) => (b.score - a.score) || (b.w - a.w) || (a.top - b.top));
+      if (cands.length) avatar = cands[0].u;
+    } catch (e) {}
+    return { nickname, douyinId, following, followers, likes, avatar };
   } catch (e) { return null; }
 })()`;
 
@@ -836,6 +871,7 @@ async function syncAllAccountProfiles(missingOnly = false, accountIds = null) {
       if (!accountId || account.platform !== "douyin" ||
           (accountFilter && !accountFilter.has(accountId)) ||
           (missingOnly && String(account.nickname || "").trim() &&
+            String(account.avatar || "").trim() &&
             !profileBatchRetryIds.has(accountId))) continue;
 
       let view = null;
@@ -868,7 +904,8 @@ async function syncAllAccountProfiles(missingOnly = false, accountIds = null) {
         ]).finally(() => clearTimeout(loadTimer));
 
         let profile = null;
-        for (let attempt = 0; attempt < 8 && !profile?.nickname; attempt += 1) {
+        // 昵称和头像都拿到才收手（老账号已经同步过昵称、只缺头像，也能借批量同步补齐）
+        for (let attempt = 0; attempt < 8 && !(profile && profile.nickname && profile.avatar); attempt += 1) {
           await new Promise((resolve) => setTimeout(resolve, 1500));
           if (view.webContents.isDestroyed() ||
               !/creator\.douyin\.com/.test(view.webContents.getURL())) break;

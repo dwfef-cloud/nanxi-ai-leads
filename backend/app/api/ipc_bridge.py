@@ -44,7 +44,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app import (ai_personas, collector, comment_likes, digital_human, export_files, leadgen_pools,
                  nurture_config, playbook_library, scheduler, schedules, webhook_test)
-from app.api import (account_data, account_pool, aggregate, app_settings, cookie_session,
+from app.api import (account_data, account_pool, aggregate, app_settings, avatar_store, cookie_session,
                      desktop_commands, event_bus, faq_content, faq_feedback, license_local,
                      live_dashboard, task_logs, task_runner, task_store, self_warmup,
                      self_warmup_engine)
@@ -428,13 +428,20 @@ def _performance(_: dict) -> dict:
 def _accounts(_: dict) -> list[dict]:
     if not _table_exists("accounts"):
         return []
-    rows = _rows("SELECT id, name, nickname, platform, status, notes, created_at FROM accounts ORDER BY created_at")
+    try:
+        rows = _rows("SELECT id, name, nickname, platform, status, notes, created_at, avatar "
+                     "FROM accounts ORDER BY created_at")
+    except sqlite3.Error:
+        # 老库还没补 avatar 列（壳资料同步第一次写头像时会 ALTER TABLE）
+        rows = _rows("SELECT id, name, nickname, platform, status, notes, created_at "
+                     "FROM accounts ORDER BY created_at")
     result = [{
         "id": r["id"], "platform": r.get("platform") or "douyin",
         "name": r.get("name") or "", "nickname": r.get("nickname") or "",
         "status": "online" if str(r.get("status")) == "active" else "offline",
         "loginState": "logged_in" if str(r.get("status")) == "active" else "logged_out",
         "remark": r.get("notes") or "",
+        "avatar": avatar_store.avatar_public(r["id"], r.get("avatar")),
         "createdAt": _iso(r.get("created_at")),
     } for r in rows]
     assert_public_safe(result)
