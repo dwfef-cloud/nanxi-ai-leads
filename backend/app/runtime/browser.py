@@ -147,7 +147,20 @@ def _via_shell(cmd: dict, *, timeout: float,
         if detail:
             label += f"（{str(detail)[:60]}）"
         log(label + "，等待壳回传…", "normal")
-    res = desktop_commands.wait_result(cmd_id, timeout=timeout, stop_check=stop_check)
+    # 养号轮次启用「进度心跳续期」：壳每确认一屏就回心跳，慢轮次（多账号并发时
+    # 单轮可从 344s 拖到 520s+）只要心跳还在推进就不该被固定 timeout 掐断。
+    # 宽限取 ~3-4 个心跳间隔（心跳停滞这么久才算真卡死），硬截止取任务总预算
+    # deadlineMs（绝不越界；预算一到任务自身也会退出）。
+    wait_kwargs = {}
+    if cmd_type == "warmup-watch":
+        try:
+            dwell_s = float(cmd.get("dwellMs") or 1800) / 1000.0
+        except (TypeError, ValueError):
+            dwell_s = 1.8
+        wait_kwargs["heartbeat_slack"] = max(90.0, (dwell_s + 9.0) * 3.0)
+        wait_kwargs["hard_deadline_ms"] = cmd.get("deadlineMs")
+    res = desktop_commands.wait_result(cmd_id, timeout=timeout, stop_check=stop_check,
+                                       **wait_kwargs)
     if res is None:
         if stop_check and stop_check():
             return {"ok": False, "error": "已手动停止", "engine": "shell", "stopped": True}

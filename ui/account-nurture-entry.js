@@ -668,10 +668,14 @@
     var sum = { videos: 0, likes: 0, collects: 0, links: 0 };
     all.forEach(function (x) {
       var s = x.s || {};
+      // 后端把养号互动数写进 accountStats[id].nurtureActions.{likes,collections,linksCopied}，
+      // 顶层 s.likes/s.collections/s.linksCopied 是旧口径，很多路径并不写，导致汇总恒为 0。
+      // 优先读 nurtureActions（真机现场数据），再退回旧字段，兼容历史/模拟数据。
+      var na = s.nurtureActions || {};
       sum.videos += num(s.videos, 0);
-      sum.likes += num(s.likes != null ? s.likes : s.liked, 0);
-      sum.collects += num(s.collections != null ? s.collections : (s.collects != null ? s.collects : s.collects), 0);
-      sum.links += num(s.linksCopied != null ? s.linksCopied : (s.shares != null ? s.shares : s.profileShares), 0);
+      sum.likes += num(na.likes != null ? na.likes : (s.likes != null ? s.likes : s.liked), 0);
+      sum.collects += num(na.collections != null ? na.collections : (s.collections != null ? s.collections : s.collects), 0);
+      sum.links += num(na.linksCopied != null ? na.linksCopied : (s.linksCopied != null ? s.linksCopied : (s.shares != null ? s.shares : s.profileShares)), 0);
     });
     return { st: st, running: running, all: all, live: live, paused: paused, sum: sum };
   }
@@ -702,7 +706,7 @@
     var endRemain = maxEnd > now ? fmtRemain(maxEnd - now) : "不到 1 分钟";
     var subRun = $("heroSubRun");
     if (subRun) {
-      var html = "已运行 <b class=\"num\" style=\"color:#d6e7fa;font-weight:600\">" + esc(fmtDur(now - minStart)) + "</b> · 预计 <b class=\"num\" style=\"color:#d6e7fa;font-weight:600\">" + esc(endClock) + "</b>（约 " + esc(endRemain) + "后）全部结束";
+      var html = "已运行 <b class=\"num\" style=\"color:#d6e7fa;font-weight:600\">" + esc(fmtDur(now - minStart)) + "</b> · 预计 <b class=\"num\" style=\"color:#d6e7fa;font-weight:600\">" + esc(endRemain) + "后</b>全部结束（结束时刻 " + esc(endClock) + "）";
       if (subRun.innerHTML !== html) subRun.innerHTML = html;
     }
     setText("hsLive", snap.live.length);
@@ -712,10 +716,12 @@
     setText("hsVideos", snap.sum.videos);
     setText("hsInter", snap.sum.likes + snap.sum.collects + snap.sum.links);
     setText("hsLike", snap.sum.likes); setText("hsCollect", snap.sum.collects); setText("hsLink", snap.sum.links);
-    setText("hsEnd", endClock);
+    // 大字突出「还要多久」——这才是用户一眼想知道的，也避免把 02:30 误读成 2 分 30 秒；
+    // 具体结束时刻放到副标题并明确标注「结束时刻」，两个信息不再挤在一起产生歧义。
+    setText("hsEnd", endRemain.replace(/\s+/g, "") + "后");
     var endEl = $("hsEnd");
-    if (endEl) { var tt = "全部账号预计在 " + endClock + " 结束（约 " + endRemain + "后）"; if (endEl.title !== tt) endEl.title = tt; }
-    setText("hsDurSub", "约 " + endRemain + "后结束 · 随机时长 " + S.cfg.durationMin + " ~ " + S.cfg.durationMax + " 分钟");
+    if (endEl) { var tt = "还有约 " + endRemain + "，预计结束时刻 " + endClock; if (endEl.title !== tt) endEl.title = tt; }
+    setText("hsDurSub", "结束时刻 " + endClock + " · 随机时长 " + S.cfg.durationMin + " ~ " + S.cfg.durationMax + " 分钟");
     // 今天累计浏览：服务器记录今日 watched + 当前运行浏览
     var todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
     var todayWatched = 0;

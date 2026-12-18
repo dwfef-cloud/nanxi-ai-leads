@@ -23,6 +23,11 @@ _LOCK = threading.Lock()
 _QUEUE: list[dict] = []
 _RESULTS: dict[str, dict] = {}
 _CANCELLED: dict[str, str] = {}
+# 养号进度心跳：壳每确认看了一屏就 POST /desktop/warmup-progress。
+# wait_result 用它区分「壳还在正常浏览、只是单轮变慢」与「壳真的卡死/被关闭」。
+# 真机 2026-12-19 教训：8 账号并发时单轮耗时翻倍，壳一直在回心跳，后端却按固定
+# timeout 把指令 cancel 并误报「等待壳回传超时」，整批养号在第 2 轮全军覆没。
+_LAST_PROGRESS: dict[str, float] = {}
 _EVENT = threading.Condition(_LOCK)
 _LAST_POLL = 0.0  # 壳最近一次取指令的时间，用于判断「执行器是否在线」
 _POLLS = 0        # 累计轮询次数（诊断用：判断壳到底在不在取指令）
@@ -198,6 +203,7 @@ def submit_result(cmd_id: str, result: dict) -> bool:
         _RUNNING.pop(str(cmd_id), None)
         _RUNNING_AT.pop(str(cmd_id), None)
         _TAKEN.pop(str(cmd_id), None)
+        _LAST_PROGRESS.pop(str(cmd_id), None)
         if str(cmd_id) in _CANCELLED:
             return True  # A late receipt cannot turn a stopped command into success.
         _RESULTS[str(cmd_id)] = result if isinstance(result, dict) else {"ok": False}
@@ -227,12 +233,28 @@ def requeue_command(cmd_id: str) -> bool:
 
 
 def wait_result(cmd_id: str, timeout: float = 180.0,
-                stop_check=None) -> dict | None:
-    """等指令结果。stop_check 为回调，返回 True 时提前放弃（支持手动停止）。"""
+                stop_check=None, *, heartbeat_slack: float = 0.0,
+                hard_deadline_ms: float | None = None) -> dict | None:
+    """等指令结果。stop_check 为回调，返回 True 时提前放弃（支持手动停止）。
+
+    heartbeat_slack > 0 时启用「进度心跳续期」：壳每确认一屏就回传一次进度心跳，
+    只要心跳还在推进，就把软超时往后顺延，直到 hard_deadline_ms（任务总预算截止）。
+    用于区分「壳在正常浏览、只是单轮比预估慢」与「壳真的卡死/被关闭」——前者
+    绝不能被固定 timeout 掐断（真机 2026-12-19：8 账号并发，单轮 344s→519s，
+    整批在第 2 轮被误判「等待壳回传超时」）。心跳一旦停滞超过 slack 仍会超时。
+    """
     global _LAST_POLL
-    deadline = time.time() + timeout
+    now = time.time()
+    deadline = now + timeout
+    if hard_deadline_ms is not None:
+        try:
+            deadline = min(deadline, float(hard_deadline_ms) / 1000.0)
+        except (TypeError, ValueError):
+            pass
+    last_seen_progress = _LAST_PROGRESS.get(str(cmd_id), 0.0)
     with _EVENT:
         while True:
+            now = time.time()
             if stop_check is not None and stop_check():
                 _cancel_locked(cmd_id, "manual_stop")
                 return None
@@ -242,9 +264,22 @@ def wait_result(cmd_id: str, timeout: float = 180.0,
                 # （真机复现：读会话 36 秒 → 回来马上要发私信，被判不在线）。
                 # 这里不调 mark_alive()：它会再拿一次同一把锁（_EVENT 底层就是 _LOCK），
                 # 在持有条件变量锁时再取会直接死锁。
-                _LAST_POLL = time.time()
+                _LAST_POLL = now
                 return _RESULTS.pop(cmd_id)
-            remain = deadline - time.time()
+            # 进度心跳续期：收到比上次更新的心跳 → 壳还在浏览，把软截止顺延一个 slack，
+            # 但绝不越过任务总预算硬截止。心跳彻底停了（壳崩溃/页面冻结）则照常超时。
+            if heartbeat_slack > 0:
+                hb = _LAST_PROGRESS.get(str(cmd_id), 0.0)
+                if hb > last_seen_progress:
+                    last_seen_progress = hb
+                    soft = now + heartbeat_slack
+                    if hard_deadline_ms is not None:
+                        try:
+                            soft = min(soft, float(hard_deadline_ms) / 1000.0)
+                        except (TypeError, ValueError):
+                            pass
+                    deadline = max(deadline, soft)
+            remain = deadline - now
             if remain <= 0:
                 _cancel_locked(cmd_id, "timeout")
                 return None
@@ -258,6 +293,7 @@ def _cancel_locked(cmd_id: str, reason: str) -> None:
     _RUNNING_AT.pop(str(cmd_id), None)
     _TAKEN.pop(str(cmd_id), None)
     _RESULTS.pop(str(cmd_id), None)
+    _LAST_PROGRESS.pop(str(cmd_id), None)
     _QUEUE[:] = [cmd for cmd in _QUEUE if cmd.get("id") != cmd_id]
     _CANCELLED[str(cmd_id)] = reason
     while len(_CANCELLED) > _MAX_RESULTS:
@@ -291,6 +327,8 @@ def record_warmup_progress(cmd_id: str) -> dict:
             return {}
         count = int(cmd.get("_warmupProgressCount") or 0) + 1
         cmd["_warmupProgressCount"] = count
+        # 推进心跳时间戳：wait_result 据此把软超时顺延，避免慢轮次被误判超时。
+        _LAST_PROGRESS[str(cmd_id)] = time.time()
         return {
             "accountId": str(cmd.get("accountId") or ""),
             "taskId": str(cmd.get("taskId") or ""),
@@ -333,6 +371,7 @@ def reset_for_tests() -> None:
         _RUNNING.clear()
         _RUNNING_AT.clear()
         _TAKEN.clear()
+        _LAST_PROGRESS.clear()
         _LAST_POLL = 0.0
         _POLLS = 0
         _LAST_CMD = None

@@ -80,6 +80,28 @@ def _fail(ctx: Ctx, message: str) -> None:
     ctx.stats["lastError"] = message[:200]
 
 
+# 单轮「切屏没成功」类错误：抖音偶发切不动屏、撞上直播、卡片加载不完整。
+# 这类错误不该让一整个 60 分钟养号在第 1 屏就终止（真机 2026-12-19 实锤：
+# 浏览 1 屏后切屏失败一次，browseError 直接 _fail+break，任务 failed）。
+# 登录墙、人工验证、脚本注入失败等属于致命错误，必须停，不进这个白名单。
+_RECOVERABLE_BROWSE_HINTS = (
+    "切换后未检测到新视频",
+    "仍未确认新视频",
+    "仍未确认切换",
+    "连续遇到直播内容",
+    "无法恢复视频流",
+    "连续 3 屏无法核实",
+    "连续 3 屏都没确认",
+)
+# 连续这么多轮「0 浏览 + 可恢复切屏错误」才判死；中途有任何一轮正常浏览就清零。
+BROWSE_FAIL_LIMIT = 3
+
+
+def _recoverable_browse_error(message: str) -> bool:
+    text = str(message or "")
+    return any(hint in text for hint in _RECOVERABLE_BROWSE_HINTS)
+
+
 def _evt(ctx: Ctx, kind: str, **payload: Any) -> None:
     channel = EVENT_CHANNEL.get(ctx.kind)
     if not channel:
@@ -1617,6 +1639,7 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
     # 重复点会变成「赞→取消赞」的来回操作，既不像真人也会伤账号。
     liked_urls: set[str] = set()
     warned_no_like = False
+    browse_fail_streak = 0  # 连续「0 浏览 + 可恢复切屏错误」轮数；正常浏览一轮即清零
     i = 0
     while not ctx.stop.is_set():
         if rounds_cap and i >= rounds_cap:
@@ -1657,11 +1680,24 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
                 store.cycle_end(db_path, cid, "stopped", "手动停止", {})
                 break
             err = str(res.get("error") or "未知原因")
+            # 可恢复的切屏错误（页面脚本报错：切换后未检测到新视频…）不该一次就
+            # 掐断整个养号。连续 N 轮都切不动才判死；中间正常浏览一轮就清零。
+            if _recoverable_browse_error(err):
+                browse_fail_streak += 1
+                store.cycle_end(db_path, cid, "retried", err, {})
+                if browse_fail_streak < BROWSE_FAIL_LIMIT:
+                    log(ctx, f"第 {i} 轮切屏未成功（{err}），本轮未计入浏览，"
+                             f"继续下一轮（连续 {browse_fail_streak}/{BROWSE_FAIL_LIMIT}）", "warning")
+                    continue
+                _fail(ctx, f"连续 {browse_fail_streak} 轮切屏失败：{err}")
+                break
             _fail(ctx, f"第 {i} 轮浏览失败：{err}")
             store.cycle_end(db_path, cid, "failed", err, {})
             # 执行器没有回执时继续下一轮只会再空等一个超时，造成时长失控。
             break
         acts = res.get("actions") or []
+        if acts:
+            browse_fail_streak = 0  # 本轮真的浏览到了视频，清掉连续失败计数
         liked = int(res.get("liked") or 0)
         if liked and start_url:
             liked_urls.add(start_url)
@@ -1792,7 +1828,22 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
                        actions={"likes": liked_all, "collections": collected_all,
                                 "linksCopied": copied_all, "videoShares": 0})
         if res.get("browseError"):
-            _fail(ctx, str(res["browseError"]))
+            browse_err = str(res["browseError"])
+            if acts:
+                # 本轮已经真实浏览到视频，这个报错只是「末尾没切成下一条」。
+                # 真机上切到最后一条/偶发切不动都会这样，绝不能掐断整个养号。
+                log(ctx, f"第 {i} 轮末尾切屏未成功（{browse_err}），本轮已浏览 "
+                         f"{len(acts)} 屏照常计入，继续下一轮", "warning")
+                continue
+            if _recoverable_browse_error(browse_err):
+                browse_fail_streak += 1
+                if browse_fail_streak < BROWSE_FAIL_LIMIT:
+                    log(ctx, f"第 {i} 轮切屏未成功（{browse_err}），本轮未计入浏览，"
+                             f"继续下一轮（连续 {browse_fail_streak}/{BROWSE_FAIL_LIMIT}）", "warning")
+                    continue
+                _fail(ctx, f"连续 {browse_fail_streak} 轮切屏失败：{browse_err}")
+                break
+            _fail(ctx, browse_err)
             break
 
     if not rounds_cap and not ctx.stop.is_set() and not ctx.stats.get("failed"):

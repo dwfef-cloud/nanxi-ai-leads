@@ -1258,7 +1258,9 @@ const WARMUP_JS = `(async () => {
     }
     const strategies = startedLive
       ? ['exit-live', 'next-arrow', 'next-arrow', 'down', 'wheel', 'page-down']
-      : ['wheel', 'wheel'];
+      // 推荐流偶发滚轮切不动（真机 2026-12-19：连续 wheel 都没切成，被判失败）；
+      // 补方向键兜底。宿主 recoverSwitch 已支持 down/page-down 发键。
+      : ['wheel', 'wheel', 'down', 'wheel', 'page-down'];
     for (let attempt = 0; attempt < strategies.length; attempt++) {
       checkStopped();
       if (deadlineMs && Date.now() >= deadlineMs) return {deadline:true};

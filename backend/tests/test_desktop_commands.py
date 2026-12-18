@@ -214,3 +214,64 @@ def test_stale_running_command_is_reaped():
     assert dc.stats()["running"] == 0
     again = dc.publish({"type": "read-comments", "accountId": "a"})
     assert dc.next_command("shell")["id"] == again, "超时占位要回收，否则该账号永远派不出指令"
+
+
+# ------------------------------------------------ 养号进度心跳续期
+# 真机 2026-12-19：8 账号并发，单轮从 344s 拖到 519s，壳一直在回进度心跳，
+# 后端却按固定 timeout 把指令 cancel 并误报「等待壳回传超时」，整批失败。
+def _taken_warmup(dwell_ms=30000, deadline_s=600):
+    cid = dc.publish({"type": "warmup-watch", "accountId": "a", "scrolls": 6,
+                      "dwellMs": dwell_ms, "deadlineMs": int(time.time() * 1000) + deadline_s * 1000})
+    assert dc.next_command("shell")["id"] == cid  # 壳取走，进入 _RUNNING/_TAKEN
+    return cid
+
+
+import threading as _threading
+
+
+def test_progress_heartbeat_renews_wait_until_result():
+    """心跳持续推进时，超过初始 timeout 仍继续等，直到结果回来。"""
+    cid = _taken_warmup()
+
+    def feed():
+        # 每 0.08s 一次心跳，喂到超过初始 timeout=0.15s，然后回传成功。
+        # 若没有续期，wait_result 会在 0.15s 就 cancel 并返回 None。
+        for _ in range(5):
+            _threading.Event().wait(0.08)
+            dc.record_warmup_progress(cid)
+        dc.submit_result(cid, {"ok": True, "actions": [{"round": 1}]})
+
+    t = _threading.Thread(target=feed)
+    t.start()
+    res = dc.wait_result(cid, timeout=0.15, heartbeat_slack=0.5)
+    t.join()
+    assert res and res.get("ok"), "心跳持续推进时不能超时，应该等到结果"
+    assert cid not in dc._CANCELLED  # noqa: SLF001 没被误判超时
+
+
+def test_progress_heartbeat_stops_then_times_out():
+    """心跳彻底停了（壳卡死）仍要在 slack 后超时，不能无限等。"""
+    cid = _taken_warmup()
+    dc.record_warmup_progress(cid)  # 一次心跳后停住
+
+    res = dc.wait_result(cid, timeout=0.15, heartbeat_slack=0.3)
+    assert res is None, "心跳停滞超过 slack 必须超时"
+    assert dc._CANCELLED.get(cid) == "timeout"  # noqa: SLF001
+
+
+def test_heartbeat_never_exceeds_hard_deadline():
+    """任务预算截止是硬上限：心跳再密也不能越过 deadlineMs。"""
+    cid = _taken_warmup(deadline_s=1)
+    hard_ms = (time.time() + 0.35) * 1000
+
+    def feed():
+        for _ in range(20):
+            _threading.Event().wait(0.04)
+            dc.record_warmup_progress(cid)
+
+    t = _threading.Thread(target=feed)
+    t.start()
+    res = dc.wait_result(cid, timeout=1.0, heartbeat_slack=2.0, hard_deadline_ms=hard_ms)
+    t.join()
+    assert res is None, "心跳也不能越过任务总预算硬截止"
+    assert dc._CANCELLED.get(cid) == "timeout"  # noqa: SLF001
