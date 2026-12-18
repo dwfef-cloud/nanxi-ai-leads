@@ -1281,6 +1281,9 @@ const WARMUP_JS = `(async () => {
   for (let i = 1; i <= scrolls; i++) {
     checkStopped();
     if (deadlineMs && Date.now() + (filtered ? 600 : dwell + 600) > deadlineMs) break;
+    // 2026-12-19：研判服务不可用（模型欠费等）时本屏走「普通浏览、不互动」兜底，
+    // 不计入筛掉数、也不误点赞，避免账号空转 0 浏览。每屏重置。
+    let judgeDegraded = false;
     const entry = await waitForVideo();
     if (entry.deadline) break;
     if (entry.error) return {actions:acts,liked:0,...entry};
@@ -1337,12 +1340,15 @@ const WARMUP_JS = `(async () => {
           while (!judge.done && readyVideo() && !blocker() && Date.now() < until) {
             await sleep(Math.min(100, until - Date.now()));
           }
+          judgeDegraded = judge.degraded === true;
           matched = judge.matched === true;
-          if (typeof judge.matched !== 'boolean') judgeUnavailable++;
+          if (typeof judge.matched !== 'boolean' && !judgeDegraded) judgeUnavailable++;
         } finally {
           window.__warmupJudgeRequest = null;
         }
       }
+      // 研判服务不可用时，不把视频筛掉；当作普通视频浏览，只是不做互动。
+      if (judgeDegraded) matched = true;
       if (!matched || !readyVideo() || watchedIds.has(videoId)) {
         if (!matched) filteredOut++;
         const result = await advanceFeed(videoId, {incomplete:true});
@@ -1403,15 +1409,19 @@ const WARMUP_JS = `(async () => {
     }
     unconfirmed = 0;
     watchedIds.add(videoId);
-    const like = needDetail < likeCap && (likeProb === 0 || Math.random() * 100 < likeProb);
+    // 研判服务不可用时只浏览不互动：没有 AI 确认人设匹配，就不冒险点赞/收藏/转发。
+    // 视频照样计入浏览数、时长照样推进，账号不再空转。
+    const canInteract = !judgeDegraded;
+    const like = canInteract && needDetail < likeCap && (likeProb === 0 || Math.random() * 100 < likeProb);
     if (like) needDetail++;
-    const likeNote = like ? 'unconfirmed' : likeCap === 0 ? 'not-attempted' :
-      needDetail >= likeCap ? 'cap-reached' : 'skip-by-probability';
+    const likeNote = judgeDegraded ? 'judge-unavailable' :
+      like ? 'unconfirmed' : likeCap === 0 ? 'not-attempted' :
+        needDetail >= likeCap ? 'cap-reached' : 'skip-by-probability';
     const action = { round: i, videoId, dwellMs: Date.now() - began, like: likeNote,
       watchComplete, caption: title.slice(0, 50) };
     acts.push(action);
-    const collect = collectProb > 0 && Math.random() * 100 < collectProb;
-    const copy = shareProb > 0 && Math.random() * 100 < shareProb;
+    const collect = canInteract && collectProb > 0 && Math.random() * 100 < collectProb;
+    const copy = canInteract && shareProb > 0 && Math.random() * 100 < shareProb;
     if ((like || collect || copy) && !blocker()) {
       const until = Math.min(Date.now() + 6500, deadlineMs || Infinity);
       const request = {videoId, like, collect, copy, until};
@@ -4714,6 +4724,7 @@ async function warmupWatch(cmd) {
     const { createCommandControl } = require("./command-control");
     const commandId = String(cmd.id || "offline-warmup");
     const commandTag = JSON.stringify(commandId);
+    let judgeSvcLogged = false;  // 研判服务不可用原因只记一次，避免刷屏
     let reportedVideo = "";
     let watching = false;
     let judging = false;
@@ -4735,11 +4746,20 @@ async function warmupWatch(cmd) {
         const { videoId, title, until } = pending;
         const verdict = await request("POST", "/desktop/warmup-judge", {id:commandId, videoId, title});
         if (!watching || control.stopped) return;
+        // 2026-12-19：研判服务不可用（模型欠费/密钥失效等）单独标记，让页面走
+        // 「无研判兜底」而不是把每条视频都跳过；首次原因写日志，避免静默空转。
+        const svcUnavailable = !!(verdict && verdict.serviceUnavailable);
+        if (svcUnavailable && !judgeSvcLogged) {
+          judgeSvcLogged = true;
+          trace("研判服务不可用：", String(verdict.reason || "未知原因").slice(0, 200),
+                "——养号将按「普通浏览、不互动」兜底，请到模型设置检查余额/密钥");
+        }
         await evaluate(view, `(() => {
           const req = window.__warmupJudgeRequest;
           if (window.__warmupCommandId === ${commandTag} && req?.videoId === ${JSON.stringify(videoId)} &&
               req.until === ${until} && Date.now() < req.until) {
             req.matched = ${JSON.stringify(typeof verdict?.matched === "boolean" ? verdict.matched : null)};
+            req.degraded = ${svcUnavailable ? "true" : "false"};
             req.done = true;
           }
         })()`, 900).catch(() => null);

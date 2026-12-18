@@ -43,6 +43,33 @@ _RETRY_CODES = {403, 408, 425, 429, 500, 502, 503, 504}
 _RETRY_ATTEMPTS = 3
 _RETRY_BACKOFF = 1.5
 
+# 永久错误：余额不足、密钥无效、模型名不对等，重试再多次也不会变好。
+# 只有这些错误才真正需要用户去改配置；把它们识别出来快速失败，既省时间，
+# 也让上层（研判/评论）不再把「欠费」误记成「超时」（2026-12-19 真机教训）。
+_PERMANENT_BODY_CODES = ("INSUFFICIENT_BALANCE", "INSUFFICIENT_QUOTA", "INVALID_API_KEY",
+                         "INVALID_API_KEY_PROVIDED", "AUTHENTICATION_ERROR", "INVALID_MODEL",
+                         "MODEL_NOT_FOUND", "INVALID_MODEL_NAME", "NO_BALANCE")
+_PERMANENT_HTTP_CODES = {401, 404}
+
+
+def _read_error_body(exc: error.HTTPError) -> str:
+    """HTTPError 的 body 只能读一次，集中在这里读，避免各调用点重复读成空串。"""
+    try:
+        return exc.read().decode("utf-8", "replace")[:500]
+    except Exception:
+        return ""
+
+
+def _is_permanent_llm_error(code: int, body: str) -> bool:
+    """判断一次 HTTP 错误是否属于「重试也没用」的永久配置错误。"""
+    if code in _PERMANENT_HTTP_CODES:
+        return True
+    if code == 403:
+        # 403 常见两种：Cloudflare/WAF 拦机器人（可换服务/可重试），
+        # 以及中转返回余额不足/密钥无效（永久）。只有 body 明确带永久码才算。
+        return any(marker in body.upper() for marker in _PERMANENT_BODY_CODES)
+    return False
+
 
 # --------------------------------------------------------------------------
 # 底层 KV
@@ -486,20 +513,26 @@ def _build_prompt(payload: dict) -> str:
 
 
 def _http_error_message(exc: error.HTTPError) -> str:
-    """把 HTTP 错误翻成人能看懂、且能据此动手的提示。
+    """把 HTTP 错误翻成人能看懂、且能据此动手的提示（body 由本函数读取）。"""
+    return _http_error_message_with_body(exc, _read_error_body(exc))
+
+
+def _http_error_message_with_body(exc: error.HTTPError, body: str) -> str:
+    """HTTP 错误的文案生成。body 由调用方读好传入，避免重复读成空串。
 
     Cloudflare 的 1010 是「按浏览器特征拦机器人」，不是密钥问题；如果这里
     跟着 prompt 写「核对密钥」，用户会白折腾一轮。
     """
-    try:
-        body = exc.read().decode("utf-8", "replace")[:400]
-    except Exception:
-        body = ""
     server = str(exc.headers.get("Server") or "") if exc.headers else ""
     if "1010" in body and ("cloudflare" in server.lower() or not server):
         return ("AI 模型接口被 Cloudflare 拦截（error code 1010：请求被判定为非浏览器访问）："
                 "服务方在拦程序直连，不是密钥或模型名的问题。请换一个未开此类 WAF 的服务地址，"
                 "或让服务商把本机出口 IP 加入放行；未发表评论")
+    if "INSUFFICIENT_BALANCE" in body.upper() or "INSUFFICIENT_QUOTA" in body.upper() or "NO_BALANCE" in body.upper():
+        return "AI 模型账户余额不足（INSUFFICIENT_BALANCE）：请到模型服务商充值后再试，重试不会成功；未发表评论"
+    if _is_permanent_llm_error(exc.code, body):
+        return (f"AI 模型凭据或模型名无效（HTTP {exc.code}）：请核对服务地址、模型名称和密钥，"
+                "重试不会成功；未发表评论")
     if exc.code in (401, 403):
         return (f"模型返回 HTTP {exc.code}：请核对服务地址、模型名称和凭据权限；未发表评论")
     return f"模型返回 HTTP {exc.code}：请核对服务地址、模型名称和凭据权限；未发表评论"
@@ -540,9 +573,12 @@ def _call_chat(cfg: dict, prompt: str, *, attempts: int = _RETRY_ATTEMPTS) -> st
             break
         except error.HTTPError as exc:
             last = exc
-            if exc.code not in _RETRY_CODES or attempt == attempts:
-                err = RuntimeError(_http_error_message(exc))
+            body = _read_error_body(exc)
+            permanent = _is_permanent_llm_error(exc.code, body)
+            if permanent or exc.code not in _RETRY_CODES or attempt == attempts:
+                err = RuntimeError(_http_error_message_with_body(exc, body))
                 err.safe_reason = str(err)  # 供 generation_error() 直接透出
+                err.permanent = permanent  # 供 classify_intent 立即停止遍历模型链
                 raise err from exc
             exc.close()  # 会重试的错误：先释放这条连接，别把 socket 挂到循环结束
             time.sleep(_RETRY_BACKOFF * attempt)

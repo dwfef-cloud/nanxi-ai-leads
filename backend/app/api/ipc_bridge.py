@@ -5491,8 +5491,12 @@ def desktop_warmup_judge(payload: dict = Body(default={})) -> dict:
     from app.execution.live_leadgen import GenerationError, classify_intent
     try:
         result = classify_intent(DB_PATH, persona, {"title": title}, video_only=True, quick=True)
-    except GenerationError:
-        return {"matched": None}
+    except GenerationError as exc:
+        # 2026-12-19：把「研判服务不可用」和「判定不符合人设」区分开。
+        # 欠费/密钥失效等永久错误不要让养号空转——壳侧见到 serviceUnavailable
+        # 会按「普通浏览但不互动」兜底，而不是把每条视频都跳过。
+        reason = str(exc)[:200]
+        return {"matched": None, "serviceUnavailable": True, "reason": reason}
     return {"matched": result.get("matched")}
 
 

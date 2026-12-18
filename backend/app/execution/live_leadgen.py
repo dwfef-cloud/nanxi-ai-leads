@@ -490,14 +490,30 @@ def classify_intent(db_path, payload, candidate, *, video_only=False, quick=Fals
                         "failedModels": [label for label, _ in failures]}
             except Exception as exc:
                 last_error = exc
+                # 永久错误（欠费/密钥无效/模型名不对）：重试再多次、换再多模型都不会好，
+                # 只会把研判拖过壳侧 3.5s 窗口、伪装成「超时」。立即停止，让真实原因透传。
+                if getattr(exc, "permanent", False):
+                    break
                 if attempt < 3:
                     time.sleep(float(attempt))
         if last_error is not None:
             failures.append((model_label, last_error))
+            # 永久错误（欠费/密钥无效）：换下一个模型也没用，立即停止遍历。
+            if getattr(last_error, "permanent", False):
+                break
 
     last_error = failures[-1][1] if failures else RuntimeError("未配置模型凭据")
-    attempts_summary = "、".join(f"{label}连续失败3次" for label, _ in failures)
-    message = f"{attempts_summary}；所有配置的意向判断模型均失败；最后错误：{generation_error(last_error)}"
+    permanent = bool(failures) and getattr(failures[-1][1], "permanent", False)
+    if permanent:
+        # 欠费等永久错误：一句话说清根因，别用「连续失败3次」误导成超时。
+        # _call_chat 抛的 permanent 异常消息本身已是脱敏安全文案（safe_reason 同款），
+        # 优先用它，避免 generation_error() 回退成「评论生成失败」这种无信息量的话。
+        safe = getattr(last_error, "safe_reason", None)
+        root = str(safe) if isinstance(safe, str) and safe else str(last_error)
+        message = root + "（研判服务不可用，养号将按无研判兜底继续）"
+    else:
+        attempts_summary = "、".join(f"{label}连续失败3次" for label, _ in failures)
+        message = f"{attempts_summary}；所有配置的意向判断模型均失败；最后错误：{generation_error(last_error)}"
     raise GenerationError(message, recoverable=False, terminal=True) from last_error
 
 
