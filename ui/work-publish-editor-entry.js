@@ -35,6 +35,10 @@
 .content-scroll-area:has(.publish-edit-page){padding:8px 10px!important}
 .work-publish-view:has(.publish-edit-page){padding:8px 12px!important}
 .publish-edit-page{padding:0!important}
+/* 顶部栏：返回任务 + 任务名称靠左并排，保存/保存并启动仍靠最右（原来 space-between 把输入框悬在正中间） */
+.publish-edit-header{justify-content:flex-start!important;gap:10px!important}
+.publish-edit-header > .ant-input{flex:0 1 420px!important;width:420px!important;min-width:180px;margin-right:auto!important}
+.publish-edit-header > .ant-input-affix-wrapper{margin-right:auto!important}
 .wp-editor.wped *{box-sizing:border-box}
 .wp-editor.wped > *{order:10}
 .wp-editor.wped > .wp-overview{order:1}
