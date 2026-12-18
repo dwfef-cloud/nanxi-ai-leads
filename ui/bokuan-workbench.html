@@ -48,8 +48,8 @@ button{cursor:pointer}
 
 /* ---------- layout ---------- */
 .wrap{max-width:1720px;margin:0 auto;padding:16px 20px 60px}
-.layout{display:grid;grid-template-columns:204px minmax(0,1fr);gap:14px;align-items:start}
-.side{position:sticky;top:82px;display:flex;flex-direction:column;gap:7px}
+.layout{display:grid;grid-template-columns:252px minmax(0,1fr);gap:14px;align-items:start}
+.side{position:sticky;top:14px;display:flex;flex-direction:column;gap:6px}
 /* 2026-11-27 用户定：左栏、右栏各自独立滚动——滚轮在竖线左边只滚功能列表，在右边只滚内容区。
    页面本身不再整体滚动：body 变成一列（顶栏不参与伸缩），.wrap 占满剩余高度且 overflow:hidden，
    .side / .main 各自 overflow:auto。（窄屏 <1081px 仍走原来的整页滚动 + 横排功能块） */
@@ -62,17 +62,19 @@ button{cursor:pointer}
   .side{position:static;overflow-y:auto;min-height:0;padding-right:6px;padding-bottom:52px;overscroll-behavior:contain}  /* 底部留白避开左下角悬浮的登录手机号胶囊（#authChip），最后一个功能卡的红字不被挡 */
   .main{height:100%;min-height:0;overflow:auto;padding-right:6px;overscroll-behavior:contain}
 }
-.fbtn{display:block;width:100%;text-align:left;border:1px solid var(--line);background:var(--panel);
-  border-radius:var(--radius);padding:10px 11px;box-shadow:0 1px 1px rgba(16,24,40,.02);transition:background .15s,border-color .15s}
-.fbtn .n{font-size:10px;letter-spacing:.5px;color:var(--faint)}
-.fbtn .t{display:block;font-size:12.5px;font-weight:650;margin:2px 0 3px;line-height:1.45}
-.fbtn .d{display:block;font-size:10.5px;line-height:1.5;color:var(--muted)}
-.fbtn .m{display:block;margin-top:5px;font-size:10px;line-height:1.4;letter-spacing:.5px;font-weight:700;color:#dc2626}
+/* 功能卡片：模仿「视频创作」页 —— 左缩略图 + 右(标题/描述) + 箭头 */
+.fbtn{display:flex;align-items:center;gap:9px;width:100%;text-align:left;border:1px solid var(--line);background:var(--panel);
+  border-radius:10px;padding:8px;box-shadow:0 1px 1px rgba(16,24,40,.02);transition:background .15s,border-color .15s}
+.fbtn .thumb{flex:none;width:56px;height:42px;object-fit:cover;border-radius:7px;background:var(--line-2)}
+.fbtn .meta{display:block;min-width:0;flex:1}
+.fbtn .t{display:block;font-size:12.5px;font-weight:650;margin:0 0 3px;line-height:1.35;color:var(--text)}
+.fbtn .d{display:block;font-size:10.5px;line-height:1.4;color:var(--muted)}
+.fbtn .go{flex:none;color:var(--faint);font-size:18px;line-height:1;margin-left:2px}
 .fbtn:hover{border-color:#c8cfd8;background:#fcfdfe}
 .fbtn[aria-selected="true"]{background:var(--accent-soft);border-color:#b9cdf7;box-shadow:inset 3px 0 0 var(--accent),0 1px 2px rgba(37,99,235,.08)}
-.fbtn[aria-selected="true"] .n{color:#1d4ed8}
 .fbtn[aria-selected="true"] .t{color:#1d4ed8}
 .fbtn[aria-selected="true"] .d{color:#3b5bab}
+.fbtn[aria-selected="true"] .go{color:#1d4ed8}
 .main{min-width:0}
 @media (max-width:1080px){
   .layout{grid-template-columns:1fr}
@@ -374,68 +376,41 @@ html::after{content:"";position:fixed;inset:0;z-index:2147483000;pointer-events:
 </head>
 <body>
 
-<div class="top">
-  <div class="top-in">
-    <div class="top-row">
-      <div class="brand">
-        <h1 id="appTitle">爆款复刻工作台</h1>
-        <div class="sub">
-          <span class="tag mode" id="modeTag">标准模式 L2</span>
-          <span class="tag" id="verTag">v0.1.0</span>
-          <span id="srcTag" hidden>参考视频 45.0s · 4:3 · 30fps</span>
-        </div>
-      </div>
-      <a class="tut-btn" id="tutorialBtn" href="https://youqukeji.feishu.cn/docx/HNJedKu6IoTaq5xsw05cWpcXnQd?from=from_copylink" target="_blank" rel="noopener noreferrer">使用教程</a>
-      <div class="metrics">
-        <div class="metric" hidden><b id="mDur">45.0</b><span>片长（秒）</span></div>
-        <div class="metric"><b id="mShots">25</b><span id="lShots">镜数</span></div>
-        <div class="metric"><b id="mChars">—</b><span id="lChars">口播字数</span></div>
-        <div class="metric"><b id="mEdit">0/25</b><span id="lEdit">已改镜</span></div>
-      </div>
-    </div>
-  </div>
-</div>
-
+<!-- 顶栏已按用户要求移除（标题/模式标签/教程按钮/统计块）。JS 里对旧 id 的引用统一做了空值保护。 -->
 <div class="wrap">
   <div class="layout">
 
-    <!-- 左侧功能块 -->
+    <!-- 左侧功能块：模仿「视频创作」页的 缩略图 + 标题 + 描述 分组列表 -->
     <aside class="side">
       <button class="fbtn" data-fn="fn1" aria-selected="true">
-        <span class="n">功能 1</span>
-        <span class="t">换人换背景</span>
-        <span class="d">换模特、换环境（没传对应参考图的部分一律原样保留）</span>
-        <span class="m">元素替换法</span>
+        <img class="thumb" src="./fn-thumbs/thumb-fn1.jpg" alt="">
+        <span class="meta"><span class="t">换人换背景</span><span class="d">换模特、换环境（没传对应参考图的部分一律原样保留）</span></span>
+        <span class="go">›</span>
       </button>
       <button class="fbtn" data-fn="fn2" aria-selected="false">
-        <span class="n">功能 2</span>
-        <span class="t">换人换背景换产品</span>
-        <span class="d">功能1 基础上再换产品，露出时机与位置不变</span>
-        <span class="m">元素替换法</span>
+        <img class="thumb" src="./fn-thumbs/thumb-fn2.jpg" alt="">
+        <span class="meta"><span class="t">换人换背景换产品</span><span class="d">功能1 基础上再换产品，露出时机与位置不变</span></span>
+        <span class="go">›</span>
       </button>
       <button class="fbtn" data-fn="fn3" aria-selected="false">
-        <span class="n">功能 3</span>
-        <span class="t">换人换背景换产品换文案换音色</span>
-        <span class="d">反推重写提示词，整段重新生成；可换音色换文案</span>
-        <span class="m">反推提示词法</span>
+        <img class="thumb" src="./fn-thumbs/thumb-fn3.jpg" alt="">
+        <span class="meta"><span class="t">换人换背景换产品换文案换音色</span><span class="d">反推重写提示词，整段重新生成；可换音色换文案</span></span>
+        <span class="go">›</span>
       </button>
       <button class="fbtn" data-fn="fn4" aria-selected="false">
-        <span class="n">功能 4</span>
-        <span class="t">批量复刻</span>
-        <span class="d">根据参考视频一次复刻裂变多条新视频</span>
-        <span class="m">反推提示词法</span>
+        <img class="thumb" src="./fn-thumbs/thumb-fn4.jpg" alt="">
+        <span class="meta"><span class="t">批量复刻</span><span class="d">根据参考视频一次复刻裂变多条新视频</span></span>
+        <span class="go">›</span>
       </button>
       <button class="fbtn" data-fn="fn5" aria-selected="false">
-        <span class="n">功能 5</span>
-        <span class="t">多人物/多宠物/短剧类视频复刻</span>
-        <span class="d">同时替换多个人物，支持换产品换文案换音色</span>
-        <span class="m">反推提示词法</span>
+        <img class="thumb" src="./fn-thumbs/thumb-fn5.jpg" alt="">
+        <span class="meta"><span class="t">多人物/多宠物/短剧类视频复刻</span><span class="d">同时替换多个人物，支持换产品换文案换音色</span></span>
+        <span class="go">›</span>
       </button>
       <button class="fbtn" data-fn="fn6" aria-selected="false">
-        <span class="n">功能 6</span>
-        <span class="t">自定义文案生成视频</span>
-        <span class="d">参考爆款视频风格，根据指定文案生成视频</span>
-        <span class="m">反推提示词法</span>
+        <img class="thumb" src="./fn-thumbs/thumb-fn6.jpg" alt="">
+        <span class="meta"><span class="t">自定义文案生成视频</span><span class="d">参考爆款视频风格，根据指定文案生成视频</span></span>
+        <span class="go">›</span>
       </button>
     </aside>
 
@@ -1173,17 +1148,18 @@ function render(){
   $("#segs").innerHTML = html || `<section class="seg"><div class="seg-h"><b>没有符合筛选条件的镜头</b></div></section>`;
   const nb = document.getElementById("sbNotice");
   if(nb) nb.hidden = PLANS.length > 0;
-  $("#mDur").textContent = S.source.duration.toFixed(1);
-  $("#mShots").textContent = totalShots;
-  $("#mChars").textContent = totalChars;
-  $("#mEdit").textContent = editedCount + "/" + totalShots;
+  /* 顶栏已移除：下面这些统计/模式节点不再存在，统一做空值保护，避免 renderPrompts 报错。 */
+  const setTxt = (sel, v) => { const e = $(sel); if(e) e.textContent = v; };
+  setTxt("#mDur", S.source.duration.toFixed(1));
+  setTxt("#mShots", totalShots);
+  setTxt("#mChars", totalChars);
+  setTxt("#mEdit", editedCount + "/" + totalShots);
 
-  // 顶栏：模式与源信息随数据走
   const MODE_CN = { L1:"快速模式 L1", L2:"标准模式 L2", L3:"精准模式 L3" };
-  $("#modeTag").textContent = MODE_CN[S.producedBy] || "标准模式 L2";
+  setTxt("#modeTag", MODE_CN[S.producedBy] || "标准模式 L2");
   if(S.source){
     const ratio = S.source.w && S.source.h ? ratioOf(S.source.w, S.source.h) : "";
-    $("#srcTag").textContent = `参考视频 ${S.source.duration}s${ratio ? " · " + ratio : ""} · ${S.source.fps || "?"}fps`;
+    setTxt("#srcTag", `参考视频 ${S.source.duration}s${ratio ? " · " + ratio : ""} · ${S.source.fps || "?"}fps`);
   }
 
   autosize();
@@ -6428,8 +6404,8 @@ if(F4.videos.length){
     : `已生成 ${F4.videos.length} 条视频的提示词，请在功能4 面板下方核对后点「脚本已确认，生成视频」（刷新后需重新选择素材文件）`;
 }
 
-$("#verTag").textContent = BUILD.version;
-$("#verTag").title = `构建 ${BUILD.version} · ${BUILD.date}`;
+const verTagEl = $("#verTag");
+if(verTagEl){ verTagEl.textContent = BUILD.version; verTagEl.title = `构建 ${BUILD.version} · ${BUILD.date}`; }
 console.log(`爆款复刻工作台 ${BUILD.version} (${BUILD.date})`);
 
 render();
