@@ -609,6 +609,26 @@
     return 0;
   }
   function fmtHM(ts) { if (!ts) return "—"; var d = new Date(ts); return pad2(d.getHours()) + ":" + pad2(d.getMinutes()); }
+  // 结束时刻：跨天时补「次日 / N 天后」，避免把 02:08 看成 2 分 08 秒或以为当天凌晨
+  function fmtEndClock(ts, now) {
+    if (!ts) return "—";
+    var d = new Date(ts), n = new Date(now || Date.now());
+    var d0 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    var n0 = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+    var diff = Math.round((d0 - n0) / 86400000);
+    var hm = fmtHM(ts);
+    if (diff === 1) return "次日 " + hm;
+    if (diff > 1) return diff + " 天后 " + hm;
+    return hm;
+  }
+  // 距结束还有多久：把「还有约 1 小时 15 分」写在数字旁边，和「02:08」区分开
+  function fmtRemain(ms) {
+    if (!(ms > 0)) return "不到 1 分钟";
+    var m = Math.ceil(ms / 60000);
+    var h = Math.floor(m / 60), mm = m % 60;
+    if (h > 0) return h + " 小时 " + mm + " 分";
+    return mm + " 分钟";
+  }
   function fmtMD(ts) { if (!ts) return "—"; var d = new Date(ts); return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()); }
   function dayLabel(ts) {
     if (!ts) return "";
@@ -678,9 +698,11 @@
     var minStart = starts.length ? Math.min.apply(null, starts) : 0;
     var ends = snap.all.map(function (x, i) { return starts[i] + num(x.t.durationMax, S.cfg.durationMax) * 60000; });
     var maxEnd = ends.length ? Math.max.apply(null, ends) : 0;
+    var endClock = fmtEndClock(maxEnd, now);
+    var endRemain = maxEnd > now ? fmtRemain(maxEnd - now) : "不到 1 分钟";
     var subRun = $("heroSubRun");
     if (subRun) {
-      var html = "已运行 <b class=\"num\" style=\"color:#d6e7fa;font-weight:600\">" + esc(fmtDur(now - minStart)) + "</b> · 预计 " + esc(fmtHM(maxEnd)) + " 全部结束";
+      var html = "已运行 <b class=\"num\" style=\"color:#d6e7fa;font-weight:600\">" + esc(fmtDur(now - minStart)) + "</b> · 预计 <b class=\"num\" style=\"color:#d6e7fa;font-weight:600\">" + esc(endClock) + "</b>（约 " + esc(endRemain) + "后）全部结束";
       if (subRun.innerHTML !== html) subRun.innerHTML = html;
     }
     setText("hsLive", snap.live.length);
@@ -690,8 +712,10 @@
     setText("hsVideos", snap.sum.videos);
     setText("hsInter", snap.sum.likes + snap.sum.collects + snap.sum.links);
     setText("hsLike", snap.sum.likes); setText("hsCollect", snap.sum.collects); setText("hsLink", snap.sum.links);
-    setText("hsEnd", fmtHM(maxEnd));
-    setText("hsDurSub", "随机总时长 " + S.cfg.durationMin + " ~ " + S.cfg.durationMax + " 分钟");
+    setText("hsEnd", endClock);
+    var endEl = $("hsEnd");
+    if (endEl) { var tt = "全部账号预计在 " + endClock + " 结束（约 " + endRemain + "后）"; if (endEl.title !== tt) endEl.title = tt; }
+    setText("hsDurSub", "约 " + endRemain + "后结束 · 随机时长 " + S.cfg.durationMin + " ~ " + S.cfg.durationMax + " 分钟");
     // 今天累计浏览：服务器记录今日 watched + 当前运行浏览
     var todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
     var todayWatched = 0;
@@ -830,9 +854,9 @@
       body.innerHTML = list.map(function (r) {
         var avs = r.accounts.slice(0, 3).map(function (a) { return '<span class="av" style="background:' + hueBg(hueOf(a.id || a.name)) + '">' + esc(String(a.name || "账").slice(0, 1)) + "</span>"; }).join("");
         var endHtml = "";
-        if (r.running) endHtml = '<div class="t2 act"><b>预计</b> ' + esc(fmtHM(r.expectEnd)) + "</div>";
+        if (r.running) endHtml = '<div class="t2 act"><b>预计</b> ' + esc(fmtEndClock(r.expectEnd)) + "</div>";
         else {
-          if (r.expectEnd) endHtml += '<div class="t2 act"><b>预计</b> ' + esc(fmtHM(r.expectEnd)) + "</div>";
+          if (r.expectEnd) endHtml += '<div class="t2 act"><b>预计</b> ' + esc(fmtEndClock(r.expectEnd)) + "</div>";
           if (r.end) endHtml += '<div class="t2 act"><b>实际</b> ' + esc(fmtHM(r.end)) + "</div>";
           if (!endHtml) endHtml = '<div class="t2">—</div>';
         }

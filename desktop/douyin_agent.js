@@ -1258,7 +1258,7 @@ const WARMUP_JS = `(async () => {
     }
     const strategies = startedLive
       ? ['exit-live', 'next-arrow', 'next-arrow', 'down', 'wheel', 'page-down']
-      : ['wheel'];
+      : ['wheel', 'wheel'];
     for (let attempt = 0; attempt < strategies.length; attempt++) {
       checkStopped();
       if (deadlineMs && Date.now() >= deadlineMs) return {deadline:true};
@@ -4715,6 +4715,7 @@ async function warmupWatch(cmd) {
     let reportedVideo = "";
     let watching = false;
     let judging = false;
+    let acting = false;
     const runJudgment = async () => {
       if (judging) return;
       judging = true;
@@ -4744,7 +4745,7 @@ async function warmupWatch(cmd) {
         judging = false;
       }
     };
-    const runActions = async () => {
+    const runActionsOnce = async () => {
       const pending = await evaluate(view, `(() => {
         const request = window.__warmupActionRequest;
         if (!request || request.sent || Date.now() >= request.until || window.__warmupStop ||
@@ -4834,6 +4835,13 @@ async function warmupWatch(cmd) {
         })()`, 950).catch(() => null);
       }
     };
+    // 互动核验（找点赞/收藏控件、等确认）可能要几秒；不能让它堵住控制循环——
+    // 页面切屏请求只等 2.6 秒，被堵住就会误判「切换后未检测到新视频」把号停掉。
+    const runActions = async () => {
+      if (acting) return;
+      acting = true;
+      try { await runActionsOnce(); } finally { acting = false; }
+    };
     const recoverSwitch = async () => {
       const point = await evaluate(view, `(() => {
         const pending = window.__warmupSwitchRequest;
@@ -4879,11 +4887,12 @@ async function warmupWatch(cmd) {
         if (status?.cancelled) return status;
         if (!/^https:\/\//.test(view.webContents.getURL()) || view.webContents.isLoadingMainFrame()) return status;
         if (watching && persona) void runJudgment().catch(() => {});
-        if (watching && (likeProb || likeMax || collectProb || shareProb)) await runActions().catch(error => {
-          trace("养号互动核验失败:", String(error?.message || error).slice(0, 100));
-        });
+        // 切屏优先：先把页面的滚动/方向键请求发出去，再并行处理互动核验
         if (watching) await recoverSwitch().catch(error => {
           trace("养号滚动恢复失败:", String(error?.message || error).slice(0, 100));
+        });
+        if (watching && (likeProb || likeMax || collectProb || shareProb)) void runActions().catch(error => {
+          trace("养号互动核验失败:", String(error?.message || error).slice(0, 100));
         });
         const progress = await evaluate(view, `(() => {
           const current = document.querySelector('[data-e2e="feed-active-video"]');
