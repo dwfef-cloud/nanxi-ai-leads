@@ -639,6 +639,18 @@ function hostRect(kind) {
       `(() => { const el = document.querySelector(${JSON.stringify(KIND_HOST[kind])});` +
       ` if (!el) return null; const r = el.getBoundingClientRect();` +
       ` if (r.width < 4 || r.height < 4) return null;` +
+      /* 宿主被保留在 DOM（组件 KeepAlive 缓存）但已被其它模块面板盖住时，
+         BrowserView 是原生图层会浮在 DOM 之上——单看 rect 会误判为宿主仍在。
+         用命中测试确认宿主确实在最上层可见：多点取样，任一命中落在宿主内即视为可见；
+         全部落在宿主外（被方案库/其它 pane 覆盖）则返回 null 让 syncBounds 收起视图。 */
+      ` var pts = [[0.5,0.5],[0.25,0.3],[0.75,0.3],[0.25,0.75],[0.75,0.75]];` +
+      ` var visible = false;` +
+      ` for (var i = 0; i < pts.length; i++) {` +
+      `   var px = r.x + r.width * pts[i][0], py = r.y + r.height * pts[i][1];` +
+      `   var hit = document.elementFromPoint(px, py);` +
+      `   if (hit && (hit === el || el.contains(hit))) { visible = true; break; }` +
+      ` }` +
+      ` if (!visible) return null;` +
       ` return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) }; })()`,
       true
     )
