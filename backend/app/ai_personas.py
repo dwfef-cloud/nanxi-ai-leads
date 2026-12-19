@@ -120,7 +120,100 @@ def load_task_config(db_path: str | Path) -> dict | None:
         cfg = json.loads(raw)
     except (TypeError, ValueError):
         return None
-    return cfg if isinstance(cfg, dict) else None
+    if not isinstance(cfg, dict):
+        return None
+    cfg, _removed = prune_account_personas(db_path, cfg)
+    return cfg
+
+
+def _existing_account_ids(db_path: str | Path) -> set[str] | None:
+    """accounts 表里现存的账号 id；表不存在/读不到返回 None（无从判断，跳过剪枝）。"""
+    try:
+        con = sqlite3.connect(str(db_path), timeout=10)
+        try:
+            has = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'"
+            ).fetchone()
+            if not has:
+                return None
+            return {str(r[0]) for r in con.execute("SELECT id FROM accounts")}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+
+def prune_account_personas(db_path: str | Path, cfg: Any) -> tuple[Any, int]:
+    """剪掉 accountPersonas 里指向已不存在账号的「幽灵绑定」。
+
+    账号池删号 / 账号重建（id 变了）后，旧账号 id 会永远留在
+    accountPersonas 里，IP 人设页就显示成一排「账号 1794…8966」的假账号，
+    还虚增「已绑定账号」计数。这里按 accounts 表现有 id 剪枝，有变化就写回库。
+    仅在 accounts 表存在且至少有一条账号时剪枝；返回 (清理后的 cfg, 剪掉条数)。
+    """
+    if not isinstance(cfg, dict):
+        return cfg, 0
+    bound = cfg.get("accountPersonas")
+    if not isinstance(bound, dict) or not bound:
+        return cfg, 0
+    existing = _existing_account_ids(db_path)
+    if not existing:
+        return cfg, 0
+    kept = {k: v for k, v in bound.items() if str(k) in existing}
+    if len(kept) == len(bound):
+        return cfg, 0
+    cfg = dict(cfg)
+    cfg["accountPersonas"] = kept
+    try:
+        con = _connect(db_path)
+        try:
+            raw = _kv_get(con, _CFG_CATEGORY, _CFG_KEY)
+            try:
+                full = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                full = {}
+            if isinstance(full, dict):
+                full["accountPersonas"] = kept
+                _kv_set(con, _CFG_CATEGORY, _CFG_KEY,
+                        json.dumps(full, ensure_ascii=False))
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+    return cfg, len(bound) - len(kept)
+
+
+def drop_account_bindings(db_path: str | Path, account_ids: Any) -> int:
+    """账号被删除后清掉它在 accountPersonas 里的绑定，避免旧 id 变幽灵绑定。"""
+    ids = {str(i) for i in (account_ids or []) if str(i).strip()}
+    if not ids:
+        return 0
+    try:
+        con = _connect(db_path)
+        try:
+            raw = _kv_get(con, _CFG_CATEGORY, _CFG_KEY)
+            if not raw:
+                return 0
+            try:
+                cfg = json.loads(raw)
+            except (TypeError, ValueError):
+                return 0
+            if not isinstance(cfg, dict):
+                return 0
+            bound = cfg.get("accountPersonas")
+            if not isinstance(bound, dict) or not bound:
+                return 0
+            kept = {k: v for k, v in bound.items() if str(k) not in ids}
+            if len(kept) == len(bound):
+                return 0
+            cfg["accountPersonas"] = kept
+            _kv_set(con, _CFG_CATEGORY, _CFG_KEY,
+                    json.dumps(cfg, ensure_ascii=False))
+            return len(bound) - len(kept)
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return 0
 
 
 def _merge_save(db_path: str | Path, patch: dict) -> bool:

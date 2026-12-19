@@ -1626,7 +1626,7 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
     start_url = str(_pick(cfg, "url", "startUrl", "videoUrl", default="") or "").strip()
     short = (ctx.run_id or "")[-6:]
     log(ctx, f"养号参数（运行 {short}）：时长 {dur_lo:g}-{dur_hi:g} 分钟（本次 "
-             f"{budget_s // 60} 分 {budget_s % 60} 秒），每屏停留 {stay_lo:g}-{stay_hi:g} 秒，"
+             f"{budget_s // 60} 分 {budget_s % 60} 秒），每条停留 {stay_lo:g}-{stay_hi:g} 秒，"
              f"点赞概率 {like_p:.0%}，收藏概率 {collect_p:.0%}，"
              f"复制分享链接概率 {share_p:.0%}，引擎 {ctx.engine or 'shell'}", "normal")
 
@@ -1743,26 +1743,28 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
                     db_path, account_id=ctx.account_id, action="copy_link",
                     detail=f"第{i}轮 复制链接 https://www.douyin.com/video/{video_id}", success=True)
         ctx.bump(watched=len(acts), liked=liked, collections=collections, linksCopied=links_copied)
+        # 精简口径：分母=本轮真实刷到的条数（看过的 + 被筛掉的），分子=确认对口的条数
+        # （排除「研判服务不可用」时强制放行、只浏览不互动的兜底条目）。
+        # 欠费时刷 6 条 0 对口 → 日志「对口 0/6」，一眼看出在空刷；正常时「对口 6/6」。
+        filtered_out = int(res.get("filteredOut") or 0)
+        judged_unavailable = sum(1 for a in acts if str(a.get("like") or "") == "judge-unavailable")
+        n_shown = len(acts) + filtered_out
+        n_match = len(acts) - judged_unavailable
+        browse_word = f"对口 {n_match}/{n_shown}" if filtered else f"浏览 {n_shown} 条"
         store.cycle_end(db_path, cid, "ok",
-                        f"浏览 {len(acts)} 屏，点赞 {liked} 次，收藏 {collections} 次，"
-                        f"复制链接 {links_copied} 次",
+                        f"{browse_word}，点赞 {liked}，收藏 {collections}，复制链接 {links_copied}",
                         {"watched": len(acts), "liked": liked, "collections": collections,
                          "linksCopied": links_copied})
-        # 每轮一条，能对上「10% 概率到底有没有生效」；不再是四条拆着刷屏。
-        bits = [f"浏览 {len(acts)} 屏", f"点赞 {liked} 次"]
-        if filtered:
-            bits.extend((f"完播 {sum(a.get('watchComplete') is True for a in acts)} 条",
-                         f"未命中跳过 {int(res.get('filteredOut') or 0)} 条"))
-            if res.get("judgeUnavailable"):
-                bits.append(f"人设研判未确认 {int(res['judgeUnavailable'])} 条")
+        # 每轮一条，精简为「对口 M/N」+ 几个关键动作数，不再一长串「完播/未命中/研判未确认」。
+        bits = [browse_word, f"点赞 {liked}"]
         if collect_p:
-            bits.append(f"收藏 {collections} 次")
+            bits.append(f"收藏 {collections}")
             already_collected = sum(a.get("collection") == "already" for a in acts)
             unconfirmed = sum(a.get("collection") in ("unconfirmed", "control_missing", "blocked") for a in acts)
             if already_collected or unconfirmed:
                 bits.append(f"已收藏 {already_collected}，收藏未确认 {unconfirmed}")
         if share_p:
-            bits.append(f"复制分享链接 {links_copied} 次")
+            bits.append(f"复制链接 {links_copied}")
             unconfirmed = sum(a.get("linkCopy") in ("unconfirmed", "blocked") for a in acts)
             if unconfirmed:
                 bits.append(f"复制未确认 {unconfirmed}")
@@ -1794,7 +1796,7 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
                 "detail-error": "打开视频详情页失败",
                 "engine-no-like": "当前执行引擎不支持点赞（独立引擎只浏览）",
             }.get(detail_like.split(":")[0], "信息流与详情页都没取到点赞控件")
-            log(ctx, f"本轮该点赞的屏没点成：{reason}。本轮只如实记录浏览，"
+            log(ctx, f"本轮该点赞的没点成：{reason}。本轮只如实记录浏览，"
                      f"不伪造点赞数；后续轮次会继续尝试，仍失败请把这条日志发我。",
                 "warning")
         probe = res.get("probe")
@@ -1821,8 +1823,8 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
         copied_all = int(ctx.stats.get("linksCopied", 0))
         _nurture_event(ctx, "nurture-progress", videosWatched=watched_all,
                        liked=liked_all, remainingMin=remain_min, totalMin=total_min,
-                       action=(f"养号中：已浏览 {watched_all} 屏、点赞 {liked_all} 次，"
-                               f"收藏 {collected_all} 次、复制链接 {copied_all} 次，"
+                       action=(f"养号中：已看 {watched_all} 条、点赞 {liked_all}，"
+                               f"收藏 {collected_all}、链接 {copied_all}，"
                                f"第 {i} 轮完成，剩余约 {remain_min} 分钟"))
         _nurture_event(ctx, "nurture-actions", taskId=ctx.task_id,
                        actions={"likes": liked_all, "collections": collected_all,
@@ -1832,8 +1834,8 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
             if acts:
                 # 本轮已经真实浏览到视频，这个报错只是「末尾没切成下一条」。
                 # 真机上切到最后一条/偶发切不动都会这样，绝不能掐断整个养号。
-                log(ctx, f"第 {i} 轮末尾切屏未成功（{browse_err}），本轮已浏览 "
-                         f"{len(acts)} 屏照常计入，继续下一轮", "warning")
+                log(ctx, f"第 {i} 轮末尾切屏未成功（{browse_err}），本轮已看 "
+                         f"{len(acts)} 条照常计入，继续下一轮", "warning")
                 continue
             if _recoverable_browse_error(browse_err):
                 browse_fail_streak += 1
@@ -1851,15 +1853,15 @@ def run_warmup(db_path, rec: dict, ctx: Ctx) -> None:
 
     if ctx.stop.is_set():
         # 停止不是失败：只说清停在哪儿，别让用户以为养号跑挂了。
-        log(ctx, f"已手动停止（运行 {short}）：跑了 {i} 轮、浏览 "
-                 f"{int(ctx.stats.get('watched', 0))} 屏，未满 {budget_s // 60} 分钟设定")
+        log(ctx, f"已手动停止（运行 {short}）：跑了 {i} 轮、已看 "
+                 f"{int(ctx.stats.get('watched', 0))} 条，未满 {budget_s // 60} 分钟设定")
         ctx.stats["stopped"] = 1
     elif ctx.stats.get("failed"):
-        log(ctx, f"养号未完成：{i} 轮、浏览 {int(ctx.stats.get('watched', 0))} 屏，"
+        log(ctx, f"养号未完成：{i} 轮、已看 {int(ctx.stats.get('watched', 0))} 条，"
                  f"用时 {int(time.time() - started)} 秒；"
                  f"原因：{ctx.stats.get('lastError', '浏览失败')}", "error")
     else:
-        log(ctx, f"养号已跑满设定时长：{i} 轮、浏览 {int(ctx.stats.get('watched', 0))} 屏，"
+        log(ctx, f"养号已跑满设定时长：{i} 轮、已看 {int(ctx.stats.get('watched', 0))} 条，"
                  f"用时 {int(time.time() - started)} 秒", "normal")
 
     _finish(ctx, "warmup")
@@ -1908,9 +1910,9 @@ def _finish(ctx: Ctx, kind: str) -> None:
                    f"用时 {cost}s")
     else:
         summary = (f"养号结束（运行 {(ctx.run_id or '')[-6:]}）：{ctx.cycles} 轮，"
-                   f"浏览 {ctx.stats.get('watched', 0)} 屏，"
-                   f"点赞 {ctx.stats.get('liked', 0)} 次，收藏 {ctx.stats.get('collections', 0)} 次，"
-                   f"复制链接 {ctx.stats.get('linksCopied', 0)} 次，用时 {cost}s")
+                   f"已看 {ctx.stats.get('watched', 0)} 条，"
+                   f"点赞 {ctx.stats.get('liked', 0)}，收藏 {ctx.stats.get('collections', 0)}，"
+                   f"链接 {ctx.stats.get('linksCopied', 0)}，用时 {cost}s")
         if stopped:
             summary += "（手动停止，未跑满设定时长）"
     if ctx.stats.get("reason") == "no-targets":

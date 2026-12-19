@@ -53,9 +53,14 @@ function scopeFile(command) {
  * 这里把两种口径分开：monitor 用采集页的「可见且真的渲染了一帧」等价核验（ensureActionable），
  * 其余一律保持原来的首帧要求，审核门槛不变。
  */
+function isIndependentCommentLike(scope) {
+  return !!(scope && !scope.mode && Array.isArray(scope.commentTargets) &&
+    scope.actions && scope.actions['like-comment']);
+}
+
 async function ensureActable(io, scope) {
   try {
-    if (scope && (scope.mode === 'monitor' || scope.mode === 'batch' || scope.mode === 'stream') && typeof io.ensureActionable === 'function')
+    if (scope && (scope.mode === 'monitor' || scope.mode === 'batch' || scope.mode === 'stream' || isIndependentCommentLike(scope)) && typeof io.ensureActionable === 'function')
       return (await io.ensureActionable()) === true;
     if (typeof io.ensureLivePreview !== 'function') return false;
     return (await io.ensureLivePreview()) === true;
@@ -71,7 +76,14 @@ function scopeFor(command, file = scopeFile(command)) {
     if (!file || !TYPES.has(command.type)) return null;
     if(!require('./live-comment-extras').validExtras(command))return null;
     if(command.saveProfileQr&&(command.type!=='share-profile'||command.saveProfileQr!=='1'||typeof command.profileQrRunKey!=='string'||!command.profileQrRunKey.trim()||command.profileQrRunKey.length>160||/[\x00-\x1f/\\]/.test(command.profileQrRunKey)))return null;
-    const scope = JSON.parse(fs.readFileSync(file, "utf8"));
+    let scope = JSON.parse(fs.readFileSync(file, "utf8"));
+    // 多账号评论点赞授权：文件里按账号存放切片，这里取出当前命令所属账号的切片。
+    if (scope && typeof scope === 'object' && scope.accounts && typeof scope.accounts === 'object') {
+      const part = scope.accounts[String(command.accountId || '')];
+      if (!part || typeof part !== 'object') return null;
+      const {accounts: _accounts, ...common} = scope;
+      scope = {...common, ...part, accountId: String(command.accountId)};
+    }
     if (typeof scope.secret !== 'string' || scope.secret.length < 32 ||
         typeof scope.expiresAt !== 'number' || !Number.isFinite(scope.expiresAt) || scope.expiresAt * 1000 <= Date.now() ||
         !Number.isSafeInteger(command.deadlineAt) || command.deadlineAt <= Date.now() || command.deadlineAt > Date.now()+110000 ||
@@ -106,9 +118,9 @@ function scopeFor(command, file = scopeFile(command)) {
         (scope.actions[command.type]!==1 && !(command.type==='like-comment'&&Array.isArray(scope.commentTargets))))return null;
     if(command.type==='like-comment' && Array.isArray(scope.commentTargets) &&
         (scope.commentTargets.length!==scope.actions[command.type] || scope.commentTargets.length>100 ||
-         scope.commentTargets.some(t=>!t||!/^\d{6,}$/.test(String(t.commentId||''))||!t.authorName||!t.content)))return null;
+         scope.commentTargets.some(t=>!t||(t.commentId&&!/^\d{6,}$/.test(String(t.commentId||'')))||!t.authorName||!t.content)))return null;
     if(command.type==='like-comment' && scope.mode!=='monitor' && scope.mode!=='stream' && (!Array.isArray(scope.commentTargets)||!scope.commentTargets.some(t=>
-      t && t.videoUrl===command.videoUrl && t.commentId===command.commentId &&
+      t && t.videoUrl===command.videoUrl && String(t.commentId||'')===String(command.commentId||'') &&
       t.authorName===command.commentAuthor && t.content===command.text)))return null;
     if(command.type==='post-comment' && Object.hasOwn(scope,'reviewedComments') &&
       (!Array.isArray(scope.reviewedComments)||!scope.reviewedComments.some(t=>
@@ -218,6 +230,21 @@ ${STAGE_ID_JS}
   return videoId;
 })()`;
 
+async function clearCommentEditor(io, active) {
+  if(!io.key)return false;
+  try{await io.key('A',['control']);await io.key('Backspace');}catch(_){}
+  let editor=await io.evaluate(EDITOR_JS).catch(()=>null);
+  if(editor?.focused && !editor.text)return true;
+  // Electron sendInputEvent 可能拒绝 Ctrl+A；逐键退格只清空本动作刚输入的草稿。
+  const length=Array.from(String(editor?.text||'')).length;
+  for(let i=0;i<length;i++){
+    if(!active())return false;
+    try{await io.key('Backspace');}catch(_){return false;}
+  }
+  editor=await io.evaluate(EDITOR_JS).catch(()=>null);
+  return !!editor?.focused && !editor.text;
+}
+
 async function typeCommentHuman(text, io, active) {
   const chars=Array.from(String(text||''));
   for(let i=0;i<chars.length;) {
@@ -277,7 +304,7 @@ function prepareEditor(commentId, expected = null) {
     };
     const editors = Array.from(document.querySelectorAll('.comment-input-inner-container [contenteditable="true"]'));
     if(editors.some(e=>(e.innerText||'').trim()) || Array.from(document.querySelectorAll('.comment-input-inner-container input[type="file"]')).some(e=>e.files?.length) || document.querySelector('.comment-input-inner-container [data-e2e="comment-image-preview"] img,.comment-input-inner-container [class*="upload-preview"] img,.comment-input-inner-container [data-e2e="comment-sticker-preview"]'))return {draft:true};
-    let target;
+    let target, nodes=null;
     if (id) {
       const more = document.getElementById('tooltip_' + id);
       const row = more && more.closest('[data-e2e="comment-item"]');
@@ -307,28 +334,30 @@ function prepareEditor(commentId, expected = null) {
       if (candidates.length !== 1) return {found:false};
       target = candidates[0];
     } else {
-      const nodes = Array.from(document.querySelectorAll('.comment-input-inner-container')).filter(visible);
-      if (nodes.length !== 1) return {found:false};
+      nodes = Array.from(document.querySelectorAll('.comment-input-inner-container')).filter(visible);
+      if (nodes.length !== 1) return {found:false,reason:'container_not_unique',containers:nodes.length};
       const inputs=editors.filter(visible);
       const placeholders=Array.from(nodes[0].querySelectorAll('[data-e2e="comment-placeholder"],[class*="comment-input-placeholder"]')).filter(visible);
-      target=inputs.length===1?inputs[0]:placeholders.length===1?placeholders[0]:null;
-      if(!target){
-        const inner=Array.from(nodes[0].querySelectorAll('.comment-mainContent')).filter(visible);
-        target=inner.length===1?inner[0]:null;
-      }
-      if(!target){
-        const prompts=Array.from(nodes[0].querySelectorAll('span,div,p')).filter(e=>
-          e.childElementCount===0 && visible(e) && !e.closest('.commentInput-right-ct') &&
-          /^(?:留下你的精彩评论吧|留下你的评论|留下评论|说点什么吧)$/.test((e.innerText||'').trim()));
-        target=prompts.length===1?prompts[0]:null;
-      }
-      // The container center may be an upload or send button after adding media.
-      if(!target)return {found:false};
+      const inner=Array.from(nodes[0].querySelectorAll('.comment-mainContent')).filter(visible);
+      const prompts=Array.from(nodes[0].querySelectorAll('span,div,p')).filter(e=>
+        e.childElementCount===0 && visible(e) && !e.closest('.commentInput-right-ct') &&
+        /^(?:留下你的精彩评论吧|留下你的评论|留下评论|说点什么吧|说点什么|发布你的精彩评论)$/.test((e.innerText||'').trim()));
+      target=inputs.length===1?inputs[0]:placeholders.length===1?placeholders[0]:
+        inner.length===1?inner[0]:prompts.length===1?prompts[0]:null;
+      if(!target)return {found:false,reason:'input_not_unique',inputs:inputs.length,
+        placeholders:placeholders.length,inner:inner.length,prompts:prompts.length};
     }
     target.scrollIntoView({block:'center'});
     const r=target.getBoundingClientRect();
     const x=r.left+r.width/2,y=r.top+r.height/2,hit=document.elementFromPoint(x,y);
-    return hit && (hit===target || target.contains(hit)) ? {found:true,x,y} : {found:false};
+    if(hit && (hit===target || target.contains(hit)))return {found:true,x,y};
+    // 新版输入层中心可能被透明提示/图标覆盖；只在唯一、空的评论容器内找安全落点，
+    // 明确排除右侧发送/上传区，不靠盲点整个容器中心。
+    if(!${JSON.stringify(String(commentId || ""))} && hit && nodes && nodes[0].contains(hit) &&
+       !hit.closest('.commentInput-right-ct'))return {found:true,x,y,fallback:true};
+    return {found:false,reason:'click_target_occluded',x,y,
+      hitTag:hit?.tagName||'',hitClass:String(hit?.className||'').slice(0,120),
+      targetTag:target?.tagName||'',targetClass:String(target?.className||'').slice(0,120)};
   })()`;
 }
 
@@ -484,15 +513,9 @@ async function executeLive(command, io) {
       !command.stickerId && !command.mentionTargets && existingDraft.editorCount === 1 &&
       existingDraft.text === command.text.trim() && !existingDraft.hasAttachment;
     if(existingDraft?.hasDraft && !resumeDraft)return skipped("existing_draft_preserved");
-    // 顺序获客已经打开目标视频并读取了评论。独立的点赞任务才需要从推荐流找视频。
+    // 顺序获客已经打开目标视频并读取了评论；独立评论点赞任务直接打开视频链接
+    // （以前强制在推荐流里滑最多 20 屏找视频，绝大多数目标根本刷不到）。
     const inPlaceCommentLike = command.type === "like-comment" && scope.mode === "stream";
-    if(command.type === "like-comment" && !inPlaceCommentLike) {
-      if(!await identityMatches(false))return skipped("page_or_account_not_verified");
-      if(typeof io.locateCommentLikeTarget !== "function")return skipped("immersive_feed_navigation_unavailable");
-      stage = "recommend_feed_navigation";
-      const located = await io.locateCommentLikeTarget(videoIdOf(command.videoUrl));
-      if(!located?.ok)return skipped(located?.code || "target_not_found_in_recommend_feed");
-    }
     // 已经在目标视频页就别再导航：点「下一个」进来、刚读完评论区时页面本来就是它，
     // 重新导航只会把同一个视频整页重刷一遍（用户看到的就是「同一个视频反复加载」）。
     // 后面 identityMatches() 仍会核对当前账号与当前视频，跳过导航不放宽任何门槛。
@@ -590,7 +613,8 @@ async function executeLive(command, io) {
           const why=await io.evaluate(`(() => ({url:location.href.slice(0,160),ready:document.readyState,
             editors:document.querySelectorAll('[contenteditable="true"],textarea').length,
             commentContainers:document.querySelectorAll('.comment-input-inner-container').length,
-            commentItems:document.querySelectorAll('[data-e2e="comment-item"]').length}))()`);
+            commentItems:document.querySelectorAll('[data-e2e="comment-item"]').length,
+            prepare:${JSON.stringify(prepared || null)}}))()`);
           const url=String(why?.url||'');
           const isVideoPage=/\/video\/|modal_id=/.test(url);
           if(!isVideoPage)error='当前页面不是可确认的视频详情页，评论动作已跳过';
@@ -650,13 +674,9 @@ async function executeLive(command, io) {
       if(!resumeDraft && !command.attachmentPath && !command.stickerId && !command.mentionTargets &&
          active() && await identityMatches(true)) {
         editor=await io.evaluate(EDITOR_JS).catch(()=>null);
-        if(editor?.focused && editor.text===command.text.trim() && io.key) {
-          await io.key('A',['control']);
-          await io.key('Backspace');
-          const cleared=await io.evaluate(EDITOR_JS).catch(()=>null);
-          if(cleared?.focused && !cleared.text) {
-            return skipped("submit_not_verified_draft_cleared");
-          }
+        if(editor?.focused && editor.text===command.text.trim() &&
+           await clearCommentEditor(io,active)) {
+          return skipped("submit_not_verified_draft_cleared");
         }
       }
       return skipped("submit_not_verified");
@@ -722,8 +742,11 @@ async function executeLive(command, io) {
       text:command.text.trim(),videoUrl:command.videoUrl,...(imageUri?{imageUri}:{})};
     return {ok:false,status:"uncertain",code:mineGrew?"comment_author_mismatch":"comment_receipt_missing",
       text:command.text.trim(),videoUrl:command.videoUrl,...(imageUri?{imageUri}:{})};
-  } catch (_) {
-    return {ok:false,status:submitted?"uncertain":"skipped",code:submitted?"submit_outcome_unknown":stage+"_failed"};
+  } catch (error) {
+    const detail={stage,name:String(error?.name||'Error'),message:String(error?.message||error).slice(0,300)};
+    try{diagTrace('live-exception',JSON.stringify({...detail,type:command.type,videoUrl:command.videoUrl}));}catch(_){}
+    return {ok:false,status:submitted?"uncertain":"skipped",code:submitted?"submit_outcome_unknown":stage+"_failed",
+      stage:detail.stage,error:detail.message};
   }
 }
 

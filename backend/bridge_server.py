@@ -38,6 +38,7 @@ from app.engagement.api import engagement_router
 from app.engagement.pool_api import pool_router
 from app.execution.api import execution_router
 from app.api.offline_runs import router as offline_runs_router
+from app.platform.api import admin_router as platform_admin_router, router as platform_router
 
 app = FastAPI(title="Lead System + M0 Bridge", version="0.1.0+bridge")
 REMOTE_BRIDGE_TOKEN = os.getenv("LEADS_REMOTE_TOKEN", "").strip()
@@ -56,7 +57,14 @@ def _is_local_client(host: str | None) -> bool:
 
 @app.middleware("http")
 async def _guard_remote_access(request, call_next):
-    """Keep the local desktop bridge local unless a private gateway token is configured."""
+    """Keep the local desktop bridge local unless a private gateway token is configured.
+
+    例外：平台客户门户（/api/platform/* 与 /ui/platform/*）本身就是集中部署给
+    客户直接访问的 Web 服务，走自己的账号会话/管理口令鉴权，不受本地桥接守卫限制。
+    """
+    path = request.url.path
+    if path.startswith("/api/platform") or path.startswith("/ui/platform"):
+        return await call_next(request)
     if not _is_local_client(request.client.host if request.client else None):
         if not REMOTE_BRIDGE_TOKEN:
             return JSONResponse(status_code=403, content={"detail": "Remote access is disabled"})
@@ -101,6 +109,16 @@ app.include_router(execution_dashboard_router)
 # 账号池管理（/accounts）：多选 / 全选 / 批量删除 / 状态复位。
 # 壳是编译产物，塞不进复选框，这里给一个同 token 的轻量管理面。
 app.include_router(accounts_admin_router)
+
+# 平台客户门户（集中部署）：/api/platform/* 客户账号/充值/计费/作品；/api/platform/admin/* 运营接口。
+# 独立库 platform.db，不动业务三库；公网路径已在上方守卫里放行。
+app.include_router(platform_router)
+app.include_router(platform_admin_router)
+
+
+@app.get("/platform", include_in_schema=False)
+def platform_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/ui/platform/", status_code=307)
 
 # 授权与运营后台（/admin/api/*）：密钥签发 + 多用户使用监控。
 # 与业务三库隔离，独立 admin_console.db；ADMIN_ENABLED=0 可整体关闭（交付客户时用）。

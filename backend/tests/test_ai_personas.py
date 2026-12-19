@@ -152,6 +152,52 @@ def test_delete_unknown_persona_keeps_data(db):
     assert len(ai_personas.load_task_config(db)["personas"]) == 2
 
 
+# ── 幽灵账号绑定：账号删了/重建 id 后，accountPersonas 里不能留旧 id ──
+def _seed_accounts(db, ids):
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, name TEXT)")
+    for aid in ids:
+        con.execute("INSERT OR REPLACE INTO accounts(id, name) VALUES(?, ?)", (aid, aid))
+    con.commit()
+    con.close()
+
+
+def test_load_prunes_ghost_account_bindings_and_persists(db):
+    _seed_accounts(db, ["real-1", "real-2"])
+    ai_personas.save_personas(db, PERSONAS)
+    ai_personas.save_task_config(db, {
+        "accountPersonas": {"real-1": "p1", "real-2": "p1", "ghost-old": "p1"},
+    })
+    cfg = ai_personas.load_task_config(db)
+    assert cfg["accountPersonas"] == {"real-1": "p1", "real-2": "p1"}
+    # 清理已写回库，后续读不再出现旧 id
+    con = sqlite3.connect(db)
+    raw = con.execute(
+        "SELECT value FROM system_settings WHERE category='task_config' AND key='payload'"
+    ).fetchone()[0]
+    con.close()
+    assert "ghost-old" not in json.loads(raw)["accountPersonas"]
+
+
+def test_prune_skipped_when_accounts_table_missing(db):
+    """没有 accounts 表的库（测试/首次引导）不做剪枝，避免误删配置。"""
+    ai_personas.save_task_config(db, {"accountPersonas": {"acc-1": "p1"}})
+    assert ai_personas.load_task_config(db)["accountPersonas"] == {"acc-1": "p1"}
+
+
+def test_drop_account_bindings_clears_only_deleted_accounts(db):
+    ai_personas.save_task_config(db, {
+        "accountPersonas": {"a-1": "p1", "a-2": "p1", "a-3": "p2"},
+        "personas": PERSONAS,
+    })
+    assert ai_personas.drop_account_bindings(db, ["a-1", "a-3"]) == 2
+    cfg = ai_personas.load_task_config(db)
+    assert cfg["accountPersonas"] == {"a-2": "p1"}
+    assert len(cfg["personas"]) == 2
+    # 已清过的再清是幂等的
+    assert ai_personas.drop_account_bindings(db, ["a-1"]) == 0
+
+
 # ── 行业方案库 → 设为IP人设：幂等 upsert，不覆盖已有人设 ────
 PLAYBOOK_PERSONA = {
     "id": "persona_playbook_家装整装", "name": "家装整装·获客顾问",

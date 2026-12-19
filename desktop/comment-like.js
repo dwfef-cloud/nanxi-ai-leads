@@ -17,17 +17,20 @@ function commentProbe(target) {
       // 身份已经由 tooltip_<commentId>（唯一）和作者名双重钉住，正文只用来确认没串行。
       return a.length>=4 && b.length>=4 && (a.startsWith(b) || b.startsWith(a));
     };
+    const wantId=String(expected.commentId||'');
     const matches=rows.filter(row=>{
       const own=s=>Array.from(row.querySelectorAll(s)).filter(e=>e.closest('[data-e2e="comment-item"]')===row);
-      const markers=own('[id^="tooltip_"]').filter(e=>e.id==='tooltip_'+expected.commentId);
+      const markers=wantId?own('[id^="tooltip_"]').filter(e=>e.id==='tooltip_'+wantId):[];
       let names=own('[data-e2e="comment-username-1"], a[href*="/user/"]');
       if(!names.length)names=own('span[class*="name"]');
       const author=names.length?names.map(e=>norm(e.innerText).replace(/^@+/,'')):
         [norm(String(row.innerText||'').split('\\n').find(line=>line.trim())||'')];
       const info=own('.comment-item-info-wrap')[0];
       const body=info?.nextElementSibling || own('[data-e2e="comment-level-1"], [class*="comment-content"]')[0];
-      return markers.length===1 && author.includes(norm(expected.authorName).replace(/^@+/,'')) &&
-        body && sameText(body.innerText,expected.content);
+      const authorOk=author.includes(norm(expected.authorName).replace(/^@+/,''));
+      const bodyOk=!!body && sameText(body.innerText,expected.content);
+      // 手填/添加的评论没有平台编号：要求页面上「作者+完整正文」恰好只有一条，歧义不点。
+      return (wantId?markers.length===1:true) && authorOk && bodyOk;
     });
     if(matches.length!==1)return {found:false,reason:matches.length?'ambiguous_comment':'comment_not_found'};
     const row=matches[0];
@@ -92,8 +95,9 @@ const RECEIPT_HOOK = `(() => {
 })()`;
 
 function receiptStatus(entries, expected) {
-  const matched=Array.isArray(entries)?entries.filter(e=>e && e.comment===expected.commentId &&
-    e.video===expected.videoId && e.action==='1'):[];
+  const want=String(expected.commentId||'');
+  const matched=Array.isArray(entries)?entries.filter(e=>e && e.video===expected.videoId && e.action==='1' &&
+    (want?e.comment===want:/^\d{6,}$/.test(String(e.comment||'')))):[];
   if(!matched.length)return "uncertain";
   const statuses=matched.map(e=>{
     if(!Number.isInteger(e.http)||!Number.isInteger(e.code)||e.http<200||e.http>=500||e.http>=300&&e.http<400)return "uncertain";
@@ -163,7 +167,7 @@ function commentDiag(target) {
 async function executeCommentLike(command, io, {active, identityMatches, claim, scope}) {
   const {videoIdOf}=require('./write-commands');
   const target={commentId:command.commentId,authorName:command.commentAuthor,content:command.text};
-  if(!/^\d{6,}$/.test(target.commentId)||!target.authorName||!target.content)
+  if((target.commentId&&!/^\d{6,}$/.test(target.commentId))||!target.authorName||!target.content)
     return {ok:false,status:'skipped',code:'invalid_comment_target'};
   let submitted=false;
   const skip=code=>({ok:false,status:'skipped',code});

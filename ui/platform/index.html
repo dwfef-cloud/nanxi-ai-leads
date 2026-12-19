@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 创作平台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a2542'/%3E%3Ctext x='16' y='23' font-size='16' font-weight='900' text-anchor='middle' fill='%232e7dff' font-family='sans-serif'%3E创%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="./portal.css?v=20261219-platform-v1">
+</head>
+<body>
+<header class="topbar" id="topbar" hidden>
+  <div class="brand"><span class="logo">创</span><span id="brandName">AI 创作平台</span></div>
+  <nav class="tabs" id="tabs">
+    <button type="button" data-nav="bokuan">爆款复刻</button>
+    <button type="button" data-nav="video">视频创作</button>
+    <button type="button" data-nav="store">探店视频</button>
+    <button type="button" data-nav="avatar">数字人</button>
+    <span class="sp"></span>
+    <button type="button" data-nav="works">我的作品</button>
+    <button type="button" data-nav="account">账户与充值</button>
+  </nav>
+  <div class="userbox">
+    <span class="bal-chip" id="balChip">¥0.00</span>
+    <span class="uname" id="userName"></span>
+    <button type="button" class="btn ghost sm" id="logoutBtn">退出</button>
+  </div>
+</header>
+<main id="view"></main>
+<div id="toast" class="toast" hidden></div>
+<div id="modalRoot"></div>
+<script src="./portal.js?v=20261219-platform-v1"></script>
+</body>
+</html>

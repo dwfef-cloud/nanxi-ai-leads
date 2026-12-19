@@ -20,6 +20,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from app import ai_personas
 from app.api import avatar_store
 
 # 前端 online/offline <-> 库里 active/idle
@@ -188,6 +189,11 @@ def delete_accounts(db_path: Path | str, ids: list[str],
         con.commit()
     finally:
         con.close()
+    # 删号同时清掉它的人设绑定，避免 IP 人设页/统计里残留幽灵账号
+    try:
+        ai_personas.drop_account_bindings(db_path, found)
+    except Exception:  # noqa: BLE001 - 清理失败不影响删号结果
+        pass
 
     profiles = 0
     for r in rows:
@@ -316,6 +322,12 @@ def sync_pool(db_path: Path | str, items: Any) -> dict:
         return {"success": False, "reason": f"账号池写入失败：{exc}"}
     finally:
         con.close()
+    # 删掉的账号若在 accountPersonas 里还挂着人设，一并清掉（否则 IP 人设页显示幽灵账号）
+    if doomed:
+        try:
+            ai_personas.drop_account_bindings(db_path, doomed)
+        except Exception:  # noqa: BLE001 - 清理失败不影响账号池同步结果
+            pass
     # 删掉的账号若在 data/ 下有本地登录态目录，一并清掉（与 delete_accounts 同口径）
     for pid in doomed:
         _remove_profile_dir(Path(db_path).parent,

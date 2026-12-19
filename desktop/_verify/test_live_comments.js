@@ -218,3 +218,45 @@ test('GIF receipt must be a platform-selected sticker ID; HTTP text-only success
   assert.equal(classifyCommentReceipts(make('gif_other'),target),'uncertain');
   assert.equal(classifyCommentReceipts(make('gif_123456'),target),'sent_ok');
 });
+
+function editorDom({containers=[],editors=[],main=[],placeholders=[],prompts=[],hit=null}={}){
+  const rect={width:300,height:50,left:10,top:10,right:310,bottom:60};
+  const node=extra=>({innerText:'',className:'',childElementCount:0,offsetParent:{},closest:()=>null,
+    contains:()=>false,scrollIntoView:()=>{},getBoundingClientRect:()=>rect,...extra});
+  const container=node({contains:el=>el===hit||containers.includes(el),querySelectorAll:selector=>
+    selector==='.comment-mainContent'?main:selector==='[data-e2e="comment-placeholder"],[class*="comment-input-placeholder"]'?placeholders:
+    selector==='span,div,p'?prompts:[]});
+  const document={querySelectorAll:selector=>selector==='.comment-input-inner-container'?containers.length?containers:[container]:
+    selector==='.comment-input-inner-container [contenteditable="true"]'?editors:
+    selector==='.comment-input-inner-container input[type="file"]'?[]:[],querySelector:()=>null,
+    elementFromPoint:()=>hit};
+  return {document,container};
+}
+
+test('comment entry accepts the new unlabelled prompt inside the unique empty composer',()=>{
+  const prompt={innerText:'说点什么',childElementCount:0,closest:()=>null,scrollIntoView:()=>{},
+    getBoundingClientRect:()=>({width:300,height:50,left:10,top:10})};
+  const {document}=editorDom({prompts:[prompt],hit:prompt});
+  const result=vm.runInNewContext(live.prepareEditor(''),{document,innerWidth:800,innerHeight:800,JSON,String});
+  assert.equal(result.found,true);assert.equal(result.x,160);assert.equal(result.y,35);
+});
+
+test('comment entry tolerates an in-composer overlay but never clicks the send area',()=>{
+  const overlay={tagName:'DIV',className:'input-decoration',closest:()=>null};
+  const main={innerText:'',className:'comment-mainContent',contains:()=>false,scrollIntoView:()=>{},
+    getBoundingClientRect:()=>({width:300,height:50,left:10,top:10})};
+  const {document}=editorDom({main:[main],hit:overlay});
+  const result=vm.runInNewContext(live.prepareEditor(''),{document,innerWidth:800,innerHeight:800,JSON,String});
+  assert.equal(result.found,true,JSON.stringify(result));assert.equal(result.fallback,true);
+  overlay.closest=selector=>selector==='.commentInput-right-ct'?{}:null;
+  const blocked=vm.runInNewContext(live.prepareEditor(''),{document,innerWidth:800,innerHeight:800,JSON,String});
+  assert.equal(blocked.found,false);assert.equal(blocked.reason,'click_target_occluded');
+});
+
+test('comment entry reports why it refused instead of a generic missing code',()=>{
+  const rect=()=>({width:300,height:50,left:10,top:10});
+  const a={getBoundingClientRect:rect},b={getBoundingClientRect:rect};
+  const {document}=editorDom({containers:[a,b]});
+  const result=vm.runInNewContext(live.prepareEditor(''),{document,innerWidth:800,innerHeight:800,JSON,String});
+  assert.equal(result.found,false);assert.equal(result.reason,'container_not_unique');assert.equal(result.containers,2);
+});

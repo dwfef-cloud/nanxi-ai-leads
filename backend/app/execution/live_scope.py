@@ -163,6 +163,17 @@ def load_scope(action="", account_id="", task_id="") -> dict:
     try:
         path = scope_path(action, account_id, task_id)
         scope = json.loads(Path(path).read_text(encoding="utf-8")) if path else {}
+        # Multi-account comment-like scope: the file keeps a shared secret and
+        # per-account slices; flatten the requested account slice for all
+        # existing single-account validation/signing code.
+        if isinstance(scope, dict) and isinstance(scope.get("accounts"), dict):
+            if not account_id:
+                return {}
+            part = scope["accounts"].get(str(account_id))
+            if not isinstance(part, dict):
+                return {}
+            common = {k: v for k, v in scope.items() if k != "accounts"}
+            scope = {**common, **part, "accountId": str(account_id)}
         if task_id and isinstance(scope, dict) and scope.get("leadgenTaskId") != task_id and account_id:
             return load_scope(action, task_id=task_id)
         if (not isinstance(scope, dict) or type(scope.get("expiresAt")) not in (int, float)

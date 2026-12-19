@@ -50,6 +50,115 @@ def video_url(value):
         raise ValueError("请使用完整抖音视频链接：https://www.douyin.com/video/视频编号") from None
 
 
+def _nick_key(value):
+    return normalized(value).casefold()
+
+
+def account_aliases(con):
+    """Map current account id → all historical ids sharing the same Douyin nickname.
+
+    Account rows can be re-created (new local id) while the Douyin login is the
+    same person, which orphans old live_action_results rows. Nickname is the
+    only stable identity available offline, so we recover it from task payloads
+    that store accountId + nickname pairs.
+    """
+    pairs = {}
+
+    def add(account_id, nickname):
+        account_id, key = str(account_id or "").strip(), _nick_key(nickname)
+        if account_id and len(key) >= 2:
+            pairs.setdefault(key, set()).add(account_id)
+
+    try:
+        con.row_factory = sqlite3.Row
+        for row in con.execute("SELECT * FROM accounts"):
+            data = dict(row)
+            add(data.get("id"), data.get("nickname") or data.get("name"))
+    except sqlite3.Error:
+        pass
+
+    def walk(value):
+        stack = [value]
+        guard = 0
+        while stack and guard < 20000:
+            guard += 1
+            item = stack.pop()
+            if isinstance(item, dict):
+                aid = item.get("accountId") or item.get("account_id")
+                nick = item.get("nickname") or item.get("accountName") or item.get("account_name")
+                if aid and nick:
+                    add(aid, nick)
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
+
+    for sql in ("SELECT payload FROM tasks", "SELECT payload FROM leadgen_pools",
+                "SELECT payload FROM batch_follow_runs",
+                "SELECT value FROM system_settings WHERE value LIKE '%nickname%' AND value LIKE '%accountId%'"):
+        try:
+            rows = con.execute(sql).fetchall()
+        except sqlite3.Error:
+            continue
+        for row in rows:
+            raw = row[0]
+            if not isinstance(raw, str) or "nickname" not in raw and "accountName" not in raw:
+                continue
+            try:
+                walk(json.loads(raw))
+            except (ValueError, TypeError):
+                continue
+
+    aliases = {}
+    for key, ids in pairs.items():
+        for account_id in ids:
+            aliases.setdefault(account_id, set()).update(ids)
+    return aliases
+
+
+def _row_kind(row):
+    keys = row.keys() if hasattr(row, "keys") else ()
+    keyword = normalized(row["keyword"]) if "keyword" in keys and row["keyword"] else ""
+    if keyword == "主页首作":
+        return "profile"
+    return "reply" if row["action"] == "reply-comment" else "main"
+
+
+def local_candidate_items(con, account_id, aliases, kinds, owner_name="", selected=None, minimum=0):
+    ids = sorted(aliases.get(account_id) or {account_id})
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        rows = con.execute(
+            f"SELECT * FROM live_action_results WHERE account_id IN ({placeholders}) "
+            "AND action IN ('post-comment','reply-comment') AND status='sent_ok' "
+            "ORDER BY created_ms DESC,id DESC", ids).fetchall()
+    except sqlite3.Error:
+        rows = []
+    items = []
+    for row in rows:
+        kind = _row_kind(row)
+        if kind not in kinds:
+            continue
+        binding = [account_id, str(row["id"]), row["url"], row["text"], row["created_ms"]]
+        key = kind + ":" + hashlib.sha256(json.dumps(binding, ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")).hexdigest()
+        legacy_key = f"local:{row['id']}" if kind == "main" else ""
+        stamp = int(row["created_ms"] or 0) if str(row["created_ms"] or "0").lstrip("-").isdigit() else 0
+        if selected is not None:
+            if key not in selected:
+                if not legacy_key or legacy_key not in selected:
+                    continue
+                key = legacy_key
+        elif stamp < minimum:
+            continue
+        try:
+            url = video_url(row["url"])
+        except ValueError:
+            continue
+        items.append({"id": key, "videoUrl": url, "content": row["text"], "kind": kind,
+                      "commentedAt": stamp, "authorName": owner_name, "ownerId": account_id})
+    return items
+
+
 def integer(value, label, low, high):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high or int(value) != value:
         raise ValueError(f"{label}须为 {low}–{high} 的整数")
@@ -148,49 +257,18 @@ class CommentLikeService:
             raise ValueError("评论类型格式不正确")
         if selected is not None and (not isinstance(selected, list) or len(selected) > 100):
             raise ValueError("每账号最多选择100条评论")
-        items = []
         names = self.accounts()
         if account not in names:
             return {"success": False, "error": "请选择有效的评论所属账号"}
+        owner_name = names[account].get("nickname") or names[account].get("name") or account
         with self.connect() as con:
             con.row_factory = sqlite3.Row
-            # 回复评论（reply-comment）与主评一样有确认发表成功的回执记录，
-            # 同样可以作为样本候选；kind 由动作决定，选择键前缀区分。
-            try:
-                rows = con.execute("SELECT * FROM live_action_results WHERE account_id=? "
-                                   "AND action IN ('post-comment','reply-comment') AND status='sent_ok' "
-                                   "ORDER BY created_ms DESC,id DESC", (account,)).fetchall()
-            except sqlite3.OperationalError:
-                rows = []
-        for row in rows:
-            # The shared picker accepts kind:sha256 keys and filters by kind.
-            # A local:<row number> key was silently discarded on every toggle.
-            kind = "reply" if row["action"] == "reply-comment" else "main"
-            if kind not in kinds:
-                continue
-            binding = [account, str(row["id"]), row["url"], row["text"], row["created_ms"]]
-            key = kind + ":" + hashlib.sha256(json.dumps(binding, ensure_ascii=False,
-                separators=(",", ":")).encode("utf-8")).hexdigest()
-            legacy_key = f"local:{row['id']}" if kind == "main" else ""
-            stamp = row["created_ms"] or 0
-            if selected is not None:
-                if key not in selected:
-                    if not legacy_key or legacy_key not in selected:
-                        continue
-                    # Existing saved tasks still resolve their old explicit key.
-                    key = legacy_key
-            elif stamp < minimum:
-                continue
-            try:
-                url = video_url(row["url"])
-            except ValueError:
-                continue
-            items.append({"id": key, "videoUrl": url, "content": row["text"], "kind": kind,
-                          "commentedAt": stamp, "authorName": names[account].get("nickname") or names[account].get("name") or account,
-                          "ownerId": account})
+            aliases = account_aliases(con)
+            items = local_candidate_items(con, account, aliases, kinds, owner_name,
+                                          selected=selected, minimum=minimum)
         return {"success": True, "items": items[cursor:cursor+50], "hasMore": cursor+50 < len(items),
                 "nextCursor": cursor+50, "defaultSelectedIds": [],
-                "note": "只列出本地确认发表成功的主评与楼中楼回复；首作评论的发表记录同为 post-comment，随主评一并列出。"}
+                "note": "只列出本地确认发表成功的主评、楼中楼回复与首作评论，含同一抖音昵称换号前的历史记录。"}
 
     def normalize_target(self, source):
         if not isinstance(source, dict):
@@ -299,90 +377,106 @@ class CommentLikeService:
         task_logs.append(self.db_path, item["id"], item["taskId"], "", prefix + message, ts=stamp)
         self._event(item, "log", message=prefix + message, ts=stamp)
 
+    def _scope_slices(self):
+        """Return (path, account slices) for the active comment-like scope.
+
+        Supports the legacy single-account flat scope and the multi-account
+        bundle written by prepare_comment_like_scope.py.
+        """
+        from app.execution.live_scope import scope_path
+        path = Path(scope_path("like-comment"))
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return path, []
+        if not isinstance(raw, dict):
+            return path, []
+        secret, expires = raw.get("secret"), raw.get("expiresAt")
+        if (not isinstance(secret, str) or len(secret) < 32 or type(expires) not in (int, float)
+                or expires <= time.time() or not raw.get("leadgenTaskId")):
+            return path, []
+        slices = []
+        if isinstance(raw.get("accounts"), dict):
+            for account_id, part in raw["accounts"].items():
+                if isinstance(part, dict):
+                    slices.append({**raw, **part, "accountId": str(account_id), "accounts": None})
+        else:
+            slices.append(raw)
+        return path, slices
+
     def live_status(self):
-        from app.execution.live_scope import load_scope, scope_path
-        scope = load_scope("like-comment")
-        targets = scope.get("commentTargets") if isinstance(scope, dict) else None
-        count = len(targets) if isinstance(targets, list) else 0
-        action_limit = scope.get("actions", {}).get("like-comment") if isinstance(scope, dict) else 0
-        available = bool(scope and 1 <= count <= 100 and action_limit == count and scope.get("nickname"))
-        attempts_dir = Path(scope_path("like-comment")).parent / "attempts" if available else None
-        claimed = False
-        used = 0
-        if available:
-            legacy = attempts_dir / (hashlib.sha256((scope["scopeId"] + ":like-comment").encode()).hexdigest() + ".claim")
-            claimed = count == 1 and legacy.exists()
-            if attempts_dir.exists():
-                for path in attempts_dir.glob("*.claim"):
-                    try:
-                        entry = json.loads(path.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
-                        continue
-                    if entry.get("scopeId") == scope["scopeId"] and entry.get("action") == "like-comment":
-                        used += 1
-            claimed = claimed or used >= count
-        available = available and not claimed
-        return {"available": available, "taskId": scope.get("leadgenTaskId", "") if available else "",
-                "expiresAt": int(scope.get("expiresAt", 0) * 1000) if available else 0,
-                "note": "本次授权清单已全部尝试，禁止重复提交" if claimed else
-                        f"仅限本地已授权的一个账号、本次清单 {count} 条评论；每条最多尝试一次" if available else "真实点赞未授权；默认只可离线模拟"}
+        path, slices = self._scope_slices()
+        valid, used_by_scope = [], {}
+        attempts_dir = path.parent / "attempts"
+        if attempts_dir.is_dir():
+            for claim in attempts_dir.glob("*.claim"):
+                try:
+                    entry = json.loads(claim.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(entry, dict) and entry.get("action") == "like-comment":
+                    key = str(entry.get("scopeId") or "")
+                    used_by_scope[key] = used_by_scope.get(key, 0) + 1
+        any_available, total, claimed = False, 0, False
+        for scope in slices:
+            targets = scope.get("commentTargets")
+            count = len(targets) if isinstance(targets, list) else 0
+            action_limit = (scope.get("actions") or {}).get("like-comment") if isinstance(scope.get("actions"), dict) else 0
+            ok = bool(1 <= count <= 100 and action_limit == count and scope.get("nickname") and scope.get("scopeId")
+                      and isinstance(targets, list)
+                      and all(isinstance(t, dict) and t.get("videoUrl") and t.get("authorName") and t.get("content") for t in targets))
+            if not ok:
+                continue
+            total += count
+            scope_id = str(scope["scopeId"])
+            used = used_by_scope.get(scope_id, 0)
+            legacy = attempts_dir / (hashlib.sha256((scope_id + ":like-comment").encode()).hexdigest() + ".claim")
+            exhausted = (count == 1 and legacy.exists()) or used >= count
+            if exhausted:
+                claimed = True
+            else:
+                any_available = True
+        task_id = next((str(s.get("leadgenTaskId") or "") for s in slices if s.get("leadgenTaskId")), "")
+        expires = max([float(s.get("expiresAt") or 0) for s in slices] or [0])
+        return {"available": any_available, "taskId": task_id if any_available else "",
+                "expiresAt": int(expires * 1000) if any_available else 0,
+                "note": "本次授权清单已全部尝试，禁止重复提交" if claimed and not any_available else
+                        f"仅限本地已授权的 {len(slices)} 个账号、共 {total} 条评论；每条最多尝试一次" if any_available
+                        else "真实点赞未授权；默认只可离线模拟"}
 
     def _live_plan(self, record, plan):
-        from app.execution.live_scope import signed_command, load_scope
+        from app.execution.live_scope import signed_command
         from app.runtime import browser, registry
         if not self.live_status()["available"]:
             raise ValueError("真实点赞未授权；需先完成指定账号和完整评论清单的本地确认")
-        if len(plan["accounts"]) != 1 or not 1 <= len(plan["targets"]) <= 100:
-            raise ValueError("真机批量每次仅允许一个账号和1–100条评论")
-        account = plan["accounts"][0]
-        scope = load_scope("like-comment")
-        name = self.accounts()[account].get("nickname") or self.accounts()[account].get("name")
-        if not name or scope.get("nickname") != name:
-            raise ValueError("授权账号昵称与当前账号记录不一致")
-        authorized = {(t.get("videoUrl"), str(t.get("commentId") or ""), t.get("authorName"), t.get("content"))
-                      for t in scope.get("commentTargets", [])}
-        if len(authorized) != len(plan["targets"]):
-            raise ValueError("授权评论清单与任务选择不一致，请重新确认任务")
-        for target in plan["targets"]:
-            key = target.get("sampleKey")
-            with self.connect() as con:
-                row = con.execute("SELECT snapshot FROM comment_like_samples WHERE id=?", (key or "",)).fetchone()
-                if row:
-                    cached = json.loads(row[0])
-                elif record.get("configSnapshot", {}).get("commentLikeSource", "local") == "local":
-                    samples = [(sample_key, json.loads(raw)) for sample_key, raw in
-                               con.execute("SELECT id,snapshot FROM comment_like_samples")]
-                    matches = [(sample_key, sample) for sample_key, sample in samples
-                               if all(sample.get(field) == target[field] for field in ("videoUrl", "authorName", "content"))
-                               and re.fullmatch(r"[0-9]{6,}", str(sample.get("platform_ref") or ""))]
-                    identities = {str(sample["platform_ref"]) for _, sample in matches}
-                    if len(identities) > 1:
-                        raise ValueError("同作者同正文存在多条平台评论，请重新读取并明确选择")
-                    if matches:
-                        key, cached = matches[0]
-                        target["sampleKey"] = key
-                    else:
-                        cached = {}
-                else:
-                    cached = {}
-            if not cached:
-                raise ValueError("请先读取视频评论并选择一条可核对的评论，再做真机测试")
-            if cached.get("kind") != "main" or any(cached.get(k) != target[k] for k in ("videoUrl", "authorName", "content")):
-                raise ValueError("评论读取缓存已变化或不再是主评，请重新读取后确认")
-            ref = str(cached.get("platform_ref") or "")
-            if not re.fullmatch(r"[0-9]{6,}", ref):
-                raise ValueError("请先读取每条视频评论，确保所选主评均有平台定位信息")
-            if (target["videoUrl"], ref, target["authorName"], target["content"]) not in authorized:
-                raise ValueError("某条评论不在本次确认授权清单中，请重新确认任务")
-            signed_command("like-comment", account_id=account, task_id=str(record["id"]),
-                           video_url=target["videoUrl"], comment_id=ref, text=target["content"],
-                           comment_author=target["authorName"])
-            target["liveRef"] = ref
+        if not 1 <= len(plan["accounts"]) <= 20 or not 1 <= len(plan["targets"]) <= 100:
+            raise ValueError("真机批量每次需1–20个账号和1–100条评论")
+        names = self.accounts()
+        _, slices = self._scope_slices()
+        by_account = {str(s.get("accountId")): s for s in slices}
+        for account in plan["accounts"]:
+            scope = by_account.get(str(account))
+            if not scope:
+                raise ValueError("当前执行账号不在本次授权清单中，请重新确认任务")
+            name = (names.get(account) or {}).get("nickname") or (names.get(account) or {}).get("name")
+            if not name or scope.get("nickname") != name:
+                raise ValueError("授权账号昵称与当前账号记录不一致")
+            authorized = [t for t in (scope.get("commentTargets") or []) if isinstance(t, dict)]
+            for target in plan["targets"]:
+                match = next((t for t in authorized
+                              if t.get("videoUrl") == target["videoUrl"]
+                              and normalized(t.get("authorName")) == target["authorName"]
+                              and normalized(t.get("content")) == target["content"]), None)
+                if not match:
+                    raise ValueError("某条评论不在本次确认授权清单中，请重新确认任务")
+                target["liveRef"] = str(match.get("commentId") or "")
+                signed_command("like-comment", account_id=account, task_id=str(record["id"]),
+                               video_url=target["videoUrl"], comment_id=target["liveRef"],
+                               text=target["content"], comment_author=target["authorName"])
+            if account in registry.active_accounts() or any(v[2] == account for v in self._readers.values()):
+                raise ValueError("该账号有任务或评论读取正在运行，请先停止")
         if not browser.shell_available():
             raise ValueError("请先打开桌面客户端并登录指定账号")
-        if account in registry.active_accounts() or any(v[2] == account for v in self._readers.values()):
-            raise ValueError("该账号有任务或评论读取正在运行，请先停止")
-        plan["limit"] = 0
         return plan
 
     def _live_attempt(self, item, account, target, stop):
@@ -495,13 +589,17 @@ class CommentLikeService:
                 item["stats"]["commentLikeRunId"] = item["id"]
                 if mode == "live":
                     from app.runtime import registry
-                    if not registry.claim_account(plan["accounts"][0], item["id"]):
-                        return {"success": False, "busy": True, "error": "该账号正在执行其他任务，请先停止"}
+                    for account in plan["accounts"]:
+                        if not registry.claim_account(account, item["id"]):
+                            for taken in plan["accounts"]:
+                                registry.release_account(taken, item["id"])
+                            return {"success": False, "busy": True, "error": "该账号正在执行其他任务，请先停止"}
                 try:
                     con.execute("INSERT INTO comment_like_runs VALUES(?,?,?)", (item["id"], task, json.dumps(item)))
                 except Exception:
                     if mode == "live":
-                        registry.release_account(plan["accounts"][0], item["id"])
+                        for account in plan["accounts"]:
+                            registry.release_account(account, item["id"])
                     raise
             try:
                 self._persist(item)
@@ -513,7 +611,8 @@ class CommentLikeService:
             except Exception:
                 self._workers.pop(task, None)
                 if mode == "live":
-                    registry.release_account(plan["accounts"][0], item["id"])
+                    for account in plan["accounts"]:
+                        registry.release_account(account, item["id"])
                 item.update(status="failed", endedAt=now())
                 self._save(item)
                 raise
@@ -570,7 +669,7 @@ class CommentLikeService:
                     self._persist(item)
                     self._log(item, f"{result['accountName']}：{reason_text}")
                     self._event(item, "stats")
-                    if mode == "live" and status not in {"success", "already_liked"}:
+                    if mode == "live" and status not in {"success", "already_liked", "skipped"}:
                         for pending in plan["targets"][index + 1:]:
                             skipped = {"runId": item["id"], "taskId": item["taskId"], "mode": mode,
                                        "accountId": account,
@@ -606,7 +705,8 @@ class CommentLikeService:
             finally:
                 if item.get("mode") == "live":
                     from app.runtime import registry
-                    registry.release_account(plan["accounts"][0], item["id"])
+                    for account in plan["accounts"]:
+                        registry.release_account(account, item["id"])
                 with self._lock:
                     self._workers.pop(item["taskId"], None)
                 self._event(item, "finished")

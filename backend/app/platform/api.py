@@ -1,0 +1,604 @@
+"""平台路由：/api/platform/*（客户门户）与 /api/platform/admin/*（运营后台）。
+
+鉴权：
+  · 客户门户：Authorization: Bearer <平台会话 token>（也接受 X-Platform-Token）
+  · 运营后台：X-Admin-Token（复用现有管理后台登录 /admin/api/login）
+"""
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import unquote
+
+from fastapi import APIRouter, Body, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
+
+from app.admin import auth as admin_auth
+from app.platform import service, store
+from app.platform.service import PlatformError
+
+router = APIRouter(prefix="/api/platform", tags=["platform"])
+admin_router = APIRouter(prefix="/api/platform/admin", tags=["platform-admin"])
+
+
+def _token(authorization: str | None, x_platform_token: str | None) -> str:
+    t = (x_platform_token or "").strip()
+    if not t and authorization and authorization.lower().startswith("bearer "):
+        t = authorization[7:].strip()
+    return t
+
+
+def _auth(
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+    t: str | None = Query(default=None),
+) -> tuple[dict[str, Any], str]:
+    tok = _token(authorization, x_platform_token) or (t.strip() if isinstance(t, str) else "")
+    user = service.user_by_token(tok)
+    if user is None:
+        raise HTTPException(status_code=401, detail="登录已过期，请重新登录")
+    return user, tok
+
+
+def _admin(x_admin_token: str | None = Header(default=None)) -> str:
+    if not admin_auth.check_token(x_admin_token):
+        raise HTTPException(status_code=401, detail="未登录或会话已过期")
+    return x_admin_token or ""
+
+
+def _err(exc: PlatformError) -> HTTPException:
+    return HTTPException(status_code=exc.status, detail=exc.message)
+
+
+# ======================================================================
+# 公开 / 账号
+# ======================================================================
+@router.get("/config")
+def config() -> dict[str, Any]:
+    return service.public_config()
+
+
+@router.post("/activate")
+def activate(payload: dict = Body(default={})) -> dict[str, Any]:
+    try:
+        return service.activate(payload.get("code"), payload.get("name"), payload.get("password"))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/login")
+def login(payload: dict = Body(default={})) -> dict[str, Any]:
+    try:
+        return service.login(payload.get("code"), payload.get("password"))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/logout")
+def logout(
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    service.logout(_token(authorization, x_platform_token))
+    return {"ok": True}
+
+
+@router.get("/me")
+def me(
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.me(user["id"])
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+# ======================================================================
+# 充值 / 账本
+# ======================================================================
+@router.get("/packages")
+def packages(
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    _auth(authorization, x_platform_token)
+    return service.list_packages()
+
+
+@router.get("/recharge/info")
+def recharge_info(
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    return service.recharge_info(user["id"])
+
+
+@router.get("/recharge/qr")
+def recharge_qr() -> FileResponse:
+    p = service.payment_qr_file()
+    if p is None:
+        raise HTTPException(status_code=404, detail="未设置收款码")
+    return FileResponse(str(p), media_type="image/png" if p.suffix == ".png" else f"image/{p.suffix.lstrip('.')}")
+
+
+@router.post("/recharge/orders")
+def create_order(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.create_order(user["id"], payload.get("packageId"))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.get("/recharge/orders")
+def list_orders(
+    limit: int = Query(default=20),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    user, _ = _auth(authorization, x_platform_token)
+    return service.list_orders(user["id"], limit=limit)
+
+
+@router.post("/recharge/orders/{order_id}/submit")
+def submit_order(
+    order_id: str,
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.submit_order(user["id"], order_id, payload.get("memo"))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/recharge/orders/{order_id}/cancel")
+def cancel_order(
+    order_id: str,
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.cancel_order(user["id"], order_id)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/recharge/redeem")
+def redeem(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.redeem(user["id"], payload.get("code"))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.get("/ledger")
+def ledger(
+    limit: int = Query(default=50),
+    before_id: int | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    user, _ = _auth(authorization, x_platform_token)
+    return service.ledger(user["id"], limit=limit, before_id=before_id)
+
+
+# ======================================================================
+# 模型 / 素材 / 生成 / 作品
+# ======================================================================
+@router.get("/models")
+def models(
+    module: str = Query(default="video"),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    _auth(authorization, x_platform_token)
+    try:
+        return service.models_for_module(module)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/upload")
+async def upload(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    kind = request.headers.get("x-file-kind", "image").strip().lower()
+    name = unquote(request.headers.get("x-file-name", "file"))
+    ctype = request.headers.get("content-type", "application/octet-stream")
+    data = await request.body()
+    try:
+        return await run_in_threadpool(service.save_upload, user["id"], kind, name, ctype, data)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.get("/assets/{asset_id}")
+def get_asset(
+    asset_id: str,
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+    t: str | None = Query(default=None),
+) -> FileResponse:
+    user, _ = _auth(authorization, x_platform_token, t)
+    try:
+        path, mime = service.asset_file(user["id"], asset_id)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+    return FileResponse(str(path), media_type=mime, headers={"Cache-Control": "private, max-age=3600"})
+
+
+@router.post("/quote")
+def quote(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _auth(authorization, x_platform_token)
+    try:
+        return service.quote(
+            str(payload.get("module") or "video"),
+            str(payload.get("modelId") or ""),
+            payload.get("params") or {},
+            int(payload.get("segments") or 1),
+        )
+    except PlatformError as exc:
+        raise _err(exc) from exc
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="参数格式不正确") from exc
+
+
+@router.post("/generate")
+def generate(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.create_generation(
+            user["id"],
+            str(payload.get("module") or "video"),
+            str(payload.get("modelId") or ""),
+            payload.get("params") or {},
+            title=str(payload.get("title") or ""),
+            segments=int(payload.get("segments") or 1),
+        )
+    except PlatformError as exc:
+        raise _err(exc) from exc
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="参数格式不正确") from exc
+
+
+@router.get("/works")
+def works(
+    module: str | None = Query(default=None),
+    limit: int = Query(default=30),
+    offset: int = Query(default=0),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    return service.list_works(user["id"], module=module or None, limit=limit, offset=offset)
+
+
+@router.get("/works/{work_id}")
+def work_detail(
+    work_id: str,
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.get_work(user["id"], work_id)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.get("/works/{work_id}/file/{index}")
+def work_file(
+    work_id: str,
+    index: int,
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+    t: str | None = Query(default=None),
+) -> FileResponse:
+    user, _ = _auth(authorization, x_platform_token, t)
+    try:
+        path, mime = service.work_file(user["id"], work_id, index)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+    return FileResponse(str(path), media_type=mime, headers={"Cache-Control": "private, max-age=600"})
+
+
+@router.post("/works/{work_id}/delete")
+def delete_work(
+    work_id: str,
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.delete_work(user["id"], work_id)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/stitch")
+def stitch(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.stitch_works(user["id"], payload.get("workIds") or [])
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+# ======================================================================
+# 运营后台（X-Admin-Token）
+# ======================================================================
+@admin_router.get("/overview")
+def admin_overview(x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    return service.admin_overview()
+
+
+@admin_router.get("/codes")
+def admin_codes(
+    status: str | None = Query(default=None),
+    q: str = Query(default=""),
+    x_admin_token: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    _admin(x_admin_token)
+    return service.admin_list_codes(status=status or None, q=q)
+
+
+@admin_router.post("/codes")
+def admin_create_codes(payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        items = service.admin_create_codes(
+            count=int(payload.get("count") or 1), plan=str(payload.get("plan") or "standard"), note=str(payload.get("note") or "")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="数量必须是整数") from exc
+    except PlatformError as exc:
+        raise _err(exc) from exc
+    return {"items": items}
+
+
+@admin_router.delete("/codes/{code}")
+def admin_disable_code(code: str, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_disable_code(code)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.get("/users")
+def admin_users(q: str = Query(default=""), x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    _admin(x_admin_token)
+    return service.admin_list_users(q=q)
+
+
+@admin_router.post("/users/{user_id}/adjust")
+def admin_adjust(
+    user_id: str, payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)
+) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_adjust_balance(user_id, int(payload.get("amountCents") or 0), str(payload.get("memo") or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="调整金额必须是整数（分）") from exc
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.post("/users/{user_id}/status")
+def admin_user_status(
+    user_id: str, payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)
+) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_set_user_status(user_id, str(payload.get("status") or ""))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.post("/users/{user_id}/reset-password")
+def admin_reset_pw(
+    user_id: str, payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)
+) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_reset_password(user_id, str(payload.get("password") or ""))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.get("/orders")
+def admin_orders(status: str | None = Query(default=None), x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    _admin(x_admin_token)
+    return service.admin_list_orders(status=status or None)
+
+
+@admin_router.post("/orders/{order_id}/confirm")
+def admin_confirm_order(order_id: str, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.confirm_order(order_id, admin="admin")
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.post("/orders/{order_id}/reject")
+def admin_reject_order(order_id: str, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.reject_order(order_id, admin="admin")
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.get("/packages")
+def admin_packages(x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    _admin(x_admin_token)
+    return service.list_packages(include_disabled=True)
+
+
+@admin_router.post("/packages")
+def admin_upsert_package(payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_upsert_package(payload)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.delete("/packages/{pid}")
+def admin_delete_package(pid: str, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_delete_package(pid)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.get("/redeem-codes")
+def admin_redeem_codes(status: str | None = Query(default=None), x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    _admin(x_admin_token)
+    return service.admin_list_redeem_codes(status=status or None)
+
+
+@admin_router.post("/redeem-codes")
+def admin_create_redeem(payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        items = service.admin_create_redeem_codes(
+            count=int(payload.get("count") or 1),
+            amount_cents=int(payload.get("amountCents") or 0),
+            bonus_cents=int(payload.get("bonusCents") or 0),
+            note=str(payload.get("note") or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="数量/金额必须是整数") from exc
+    except PlatformError as exc:
+        raise _err(exc) from exc
+    return {"items": items}
+
+
+@admin_router.delete("/redeem-codes/{code}")
+def admin_disable_redeem(code: str, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_disable_redeem_code(code)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.get("/price-rules")
+def admin_price_rules(x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    _admin(x_admin_token)
+    return service.admin_list_price_rules()
+
+
+@admin_router.post("/price-rules")
+def admin_upsert_price_rule(payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_upsert_price_rule(payload)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.delete("/price-rules/{key:path}")
+def admin_delete_price_rule(key: str, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_delete_price_rule(key)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.get("/upstream-keys")
+def admin_upstream_keys(x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    _admin(x_admin_token)
+    return service.admin_list_upstream_keys()
+
+
+@admin_router.post("/upstream-keys")
+def admin_add_upstream_key(payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_add_upstream_key(str(payload.get("apiKey") or ""), str(payload.get("label") or ""), int(payload.get("priority") or 100))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="优先级必须是整数") from exc
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.post("/upstream-keys/{key_id}/status")
+def admin_upstream_status(key_id: int, payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_set_upstream_key_status(key_id, str(payload.get("status") or ""))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.delete("/upstream-keys/{key_id}")
+def admin_delete_upstream_key(key_id: int, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_delete_upstream_key(key_id)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.get("/settings")
+def admin_get_settings(x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    return service.admin_get_settings()
+
+
+@admin_router.put("/settings")
+def admin_save_settings(payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    return service.admin_save_settings(payload)
+
+
+@admin_router.post("/settings/qr")
+async def admin_upload_qr(request: Request, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    data = await request.body()
+    try:
+        return await run_in_threadpool(service.admin_set_payment_qr, data, request.headers.get("content-type", ""))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+# 便于测试/排障：显式确保库已初始化
+def init() -> None:
+    store.ensure_db()

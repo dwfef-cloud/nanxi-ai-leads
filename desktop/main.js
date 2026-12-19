@@ -392,6 +392,21 @@ let watchdogTimer = null;
 /** 账号登录等自动化视图：viewKey → { view, attached, bounds }（坐标由页面主动推送） */
 const autoViews = new Map();
 let dashboardPageActive = false;
+/* 实况大屏离页兜底（2026-12-19 修正）：
+   之前误把 update-automation-bounds 当成「大屏每 40ms 推一次的心跳」做 3s 超时收起，
+   实际大屏只在坐标变化时才推该通道（静止时几秒不发一条）→ 用户正看着大屏也被判超时，
+   8 个原生画面全部 detach、整屏变黑，片刻后下次坐标刷新又挂回来，反复黑屏（真机 02:42 录屏实锤）。
+   改为直接问页面：主窗 DOM 里还有没有可见的「实况大屏」工作区卡片。仍在 → 不动；
+   确实不在了（SPA 切走、且 set-dashboard-active(false) 那条通知丢失/迟到）→ 才收起。
+   页面执行异常/超时（如主线程忙）返回 null，按「未知」处理不改状态，避免误伤。 */
+const DASHBOARD_ALIVE_JS = "(() => { try {" +
+  " const titles = Array.from(document.querySelectorAll('.workspace-card .card-title'));" +
+  " const el = titles.find(e => String((e && e.textContent) || '').trim() === '实况大屏');" +
+  " return !!(el && el.isConnected && el.getClientRects().length);" +
+  " } catch (_) { return null; } })()";
+const DASHBOARD_PROBE_INTERVAL_MS = 1200;
+let dashboardProbeAt = 0;
+let dashboardProbeBusy = false;
 
 /* ------------------------------------ 实况视图 key 归一 + 自愈（大屏黑屏根因） */
 /**
@@ -661,8 +676,38 @@ function hostRect(kind) {
     .catch(() => null);
 }
 
+/** 实况大屏离页兜底：以页面真实 DOM 为准（见 DASHBOARD_ALIVE_JS 注释），不是定时心跳。 */
+async function probeDashboardStillOpen() {
+  if (!win || win.isDestroyed() || dashboardProbeBusy) return;
+  const attached = [...autoViews.values()].filter(e => e.attached && !e.manualAccountView);
+  if (!attached.length) return;
+  const now = Date.now();
+  if (now - dashboardProbeAt < DASHBOARD_PROBE_INTERVAL_MS) return;
+  dashboardProbeAt = now;
+  dashboardProbeBusy = true;
+  try {
+    let timer;
+    const alive = await Promise.race([
+      win.webContents.executeJavaScript(DASHBOARD_ALIVE_JS, true).catch(() => null),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 800); }),
+    ]).finally(() => clearTimeout(timer));
+    if (alive !== false) return; // true=大屏仍在；null=页面暂不可探测（忙/正在切换）→ 不误伤
+    if (!win || win.isDestroyed()) return;
+    let parked = 0;
+    for (const entry of autoViews.values()) {
+      if (!entry.attached || entry.manualAccountView) continue;
+      try { detachAuto(entry); parked += 1; } catch (e) { /* 单个视图失败不影响其它 */ }
+    }
+    if (parked) {
+      dashboardPageActive = false;
+      diagLive("实况大屏已不在当前页面，自动收起漂浮画面", parked);
+    }
+  } finally { dashboardProbeBusy = false; }
+}
+
 async function syncBounds() {
   if (!win || win.isDestroyed()) return;
+  void probeDashboardStillOpen();
   const hostZoom = win.webContents.getZoomFactor();
   for (const entry of autoViews.values()) applyViewBounds(entry, hostZoom);
   for (const kind of Object.keys(views)) {

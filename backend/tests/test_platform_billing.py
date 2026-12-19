@@ -1,0 +1,399 @@
+"""平台账户 / 充值 / 按次计费 / 作品隔离 测试（mock 上游，不连外网）。"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.admin import auth as admin_auth
+from app.platform import service, store, upstream
+from app.platform.api import admin_router, router
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("PLATFORM_DB", str(tmp_path / "platform.db"))
+    monkeypatch.setenv("PLATFORM_FILES_DIR", str(tmp_path / "platform_files"))
+    monkeypatch.setenv("PLATFORM_UPSTREAM", "mock")
+    store.reset_for_tests()
+    upstream._MODELS_CACHE["items"] = []
+    upstream._MODELS_CACHE["ts"] = 0.0
+    with service._FAIL_LOCK:
+        service._FAILS.clear()
+    yield tmp_path
+    store.reset_for_tests()
+
+
+@pytest.fixture()
+def client(env):
+    app = FastAPI()
+    app.include_router(router)
+    app.include_router(admin_router)
+    return TestClient(app)
+
+
+def _new_user(client: TestClient, note: str = "t") -> tuple[dict, str]:
+    code = service.admin_create_codes(1, note=note)[0]["code"]
+    r = client.post("/api/platform/activate", json={"code": code, "name": "测试用户", "password": "secret123"})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    return data, "Bearer " + data["token"]
+
+
+def _recharge(user_id: str, amount_cents: int) -> None:
+    """直接走运营调整入口给测试账号加余额。"""
+    service.admin_adjust_balance(user_id, amount_cents, "测试充值")
+
+
+def _headers(tok: str) -> dict[str, str]:
+    return {"Authorization": tok}
+
+
+def _upload(client: TestClient, tok: str, kind: str, name: str, data: bytes) -> dict:
+    r = client.post(
+        "/api/platform/upload",
+        content=data,
+        headers={**_headers(tok), "X-File-Kind": kind, "X-File-Name": name, "Content-Type": "application/octet-stream"},
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _poll(client: TestClient, tok: str, wid: str, times: int = 2) -> dict:
+    work = {}
+    for _ in range(times):
+        r = client.get(f"/api/platform/works/{wid}", headers=_headers(tok))
+        assert r.status_code == 200, r.text
+        work = r.json()
+    return work
+
+
+def test_activate_login_and_duplicate(client):
+    code = service.admin_create_codes(1, note="客户A")[0]["code"]
+    r = client.post("/api/platform/activate", json={"code": code.lower(), "name": "张三", "password": "123456"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["user"]["code"] == code
+    assert body["user"]["balanceCents"] == 0
+
+    # 同一激活码不能再次激活
+    r2 = client.post("/api/platform/activate", json={"code": code, "name": "李四", "password": "123456"})
+    assert r2.status_code == 409
+
+    # 错误密码
+    assert client.post("/api/platform/login", json={"code": code, "password": "bad-pass"}).status_code == 401
+    # 正确登录
+    r3 = client.post("/api/platform/login", json={"code": code, "password": "123456"})
+    assert r3.status_code == 200
+    tok = r3.json()["token"]
+    me = client.get("/api/platform/me", headers=_headers("Bearer " + tok))
+    assert me.status_code == 200 and me.json()["name"] == "张三"
+
+    # 未激活的码登录失败
+    unused = service.admin_create_codes(1)[0]["code"]
+    assert client.post("/api/platform/login", json={"code": unused, "password": "123456"}).status_code == 401
+    # 停用的激活码不能激活
+    service.admin_disable_code(unused)
+    assert client.post("/api/platform/activate", json={"code": unused, "password": "123456"}).status_code == 403
+
+
+def test_login_rate_limit(env):
+    store.ensure_db()
+    # 用内存限速直接验证：连续 5 次失败后锁定
+    for _ in range(5):
+        with pytest.raises(service.PlatformError) as ei:
+            service.login("HS-NOPE-NOPE-NOPE", "wrongpw")
+        assert ei.value.status == 401
+    with pytest.raises(service.PlatformError) as ei2:
+        service.login("HS-NOPE-NOPE-NOPE", "wrongpw")
+    assert ei2.value.status == 429
+
+
+def test_recharge_order_confirm_and_redeem(client):
+    data, tok = _new_user(client)
+    uid = data["user"]["id"]
+    pkgs = client.get("/api/platform/packages", headers=_headers(tok)).json()
+    pkg = [p for p in pkgs if p["id"] == "pkg_300"][0]
+    assert pkg["amountCents"] == 30000 and pkg["bonusCents"] == 3000
+
+    order = client.post("/api/platform/recharge/orders", json={"packageId": "pkg_300"}, headers=_headers(tok)).json()
+    assert order["status"] == "pending"
+    sub = client.post(f"/api/platform/recharge/orders/{order['id']}/submit", json={"memo": "微信转账 尾号1234"}, headers=_headers(tok))
+    assert sub.status_code == 200 and sub.json()["status"] == "submitted"
+
+    # 运营确认到账（幂等）
+    service.confirm_order(order["id"], admin="admin")
+    service.confirm_order(order["id"], admin="admin")
+    me = client.get("/api/platform/me", headers=_headers(tok)).json()
+    assert me["balanceCents"] == 33000
+    assert me["totalRechargeCents"] == 33000
+
+    # 卡密
+    rc = service.admin_create_redeem_codes(1, amount_cents=5000, bonus_cents=500, note="活动")[0]["code"]
+    r = client.post("/api/platform/recharge/redeem", json={"code": rc}, headers=_headers(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["balanceCents"] == 33000 + 5500
+    # 卡密不能重复用
+    assert client.post("/api/platform/recharge/redeem", json={"code": rc}, headers=_headers(tok)).status_code == 409
+
+    # 账单流水
+    led = client.get("/api/platform/ledger", headers=_headers(tok)).json()
+    kinds = [x["kind"] for x in led]
+    assert kinds.count("recharge") == 1 and kinds.count("redeem") == 1
+    assert led[0]["balanceAfterCents"] == 38500
+
+
+def test_generate_billing_success_and_failure_refund(client):
+    data, tok = _new_user(client)
+    uid = data["user"]["id"]
+    _recharge(uid, 5000)
+
+    # 报价（视频创作 · 视频 = 1500 分）
+    q = client.post("/api/platform/quote", json={"module": "video", "modelId": "mock-video", "params": {"prompt": "x", "duration": 8}}, headers=_headers(tok)).json()
+    assert q["amountCents"] == 1500 and q["ruleKey"] == "video:video"
+
+    gen = client.post(
+        "/api/platform/generate",
+        json={"module": "video", "modelId": "mock-video", "params": {"prompt": "海边日落", "ratio": "16:9"}},
+        headers=_headers(tok),
+    )
+    assert gen.status_code == 200, gen.text
+    work = gen.json()["works"][0]
+    assert work["status"] in ("queued", "running")
+    assert work["amountCents"] == 1500
+    me = client.get("/api/platform/me", headers=_headers(tok)).json()
+    assert me["balanceCents"] == 3500  # 预扣成功
+
+    w1 = _poll(client, tok, work["id"], 1)
+    assert w1["status"] == "running"
+    w2 = _poll(client, tok, work["id"], 1)
+    assert w2["status"] == "succeeded", w2
+    assert w2["files"] and w2["files"][0]["pending"] is False
+    f = client.get(w2["files"][0]["url"], headers=_headers(tok))
+    assert f.status_code == 200 and f.content.startswith(b"mock-media:")
+    # 成功后余额保持预扣结果
+    assert client.get("/api/platform/me", headers=_headers(tok)).json()["balanceCents"] == 3500
+
+    # 失败：自动退回
+    bad = client.post(
+        "/api/platform/generate",
+        json={"module": "video", "modelId": "mock-video", "params": {"prompt": "__fail__"}},
+        headers=_headers(tok),
+    ).json()["works"][0]
+    assert client.get("/api/platform/me", headers=_headers(tok)).json()["balanceCents"] == 2000
+    _poll(client, tok, bad["id"], 1)
+    done = _poll(client, tok, bad["id"], 1)
+    assert done["status"] == "failed" and "模拟上游生成失败" in done["error"]
+    assert client.get("/api/platform/me", headers=_headers(tok)).json()["balanceCents"] == 3500
+    led = client.get("/api/platform/ledger", headers=_headers(tok)).json()
+    assert [x["kind"] for x in led][:3] == ["refund", "consume", "consume"]
+
+
+def test_insufficient_balance(client):
+    data, tok = _new_user(client)
+    r = client.post(
+        "/api/platform/generate",
+        json={"module": "video", "modelId": "mock-video", "params": {"prompt": "没充值"}},
+        headers=_headers(tok),
+    )
+    assert r.status_code == 402
+    assert "余额不足" in r.json()["detail"]
+
+
+def test_works_and_assets_isolated_between_users(client):
+    a, tok_a = _new_user(client, "A")
+    b, tok_b = _new_user(client, "B")
+    _recharge(a["user"]["id"], 10000)
+    _recharge(b["user"]["id"], 10000)
+
+    asset = _upload(client, tok_a, "image", "store.png", b"\x89PNG fake image")
+    # 预览素材仅本人可取（头部令牌 / 查询参数令牌均可，供 <img>/<video> 使用）
+    assert client.get(asset["previewUrl"], headers=_headers(tok_a)).status_code == 200
+    assert client.get(asset["previewUrl"] + "?t=" + tok_a.split(" ", 1)[1]).status_code == 200
+    assert client.get(asset["previewUrl"], headers=_headers(tok_b)).status_code == 404
+
+    gen_a = client.post(
+        "/api/platform/generate",
+        json={"module": "video", "modelId": "mock-image", "params": {"prompt": "门店图", "images": ["asset:" + asset["id"]]}},
+        headers=_headers(tok_a),
+    ).json()["works"][0]
+    assert gen_a["amountCents"] == 100
+    wa = _poll(client, tok_a, gen_a["id"], 2)
+    assert wa["status"] == "succeeded"
+
+    # B 看不到 A 的作品列表 / 详情 / 文件
+    assert client.get("/api/platform/works", headers=_headers(tok_b)).json()["total"] == 0
+    assert client.get(f"/api/platform/works/{gen_a['id']}", headers=_headers(tok_b)).status_code == 404
+    assert client.get(f"/api/platform/works/{gen_a['id']}/file/0", headers=_headers(tok_b)).status_code == 404
+    # B 不能引用 A 的素材
+    r = client.post(
+        "/api/platform/generate",
+        json={"module": "video", "modelId": "mock-image", "params": {"prompt": "盗用", "images": ["asset:" + asset["id"]]}},
+        headers=_headers(tok_b),
+    )
+    assert r.status_code == 400 and "无权使用" in r.json()["detail"]
+    # 未登录 / 伪造 token
+    assert client.get("/api/platform/works").status_code == 401
+    assert client.get("/api/platform/works", headers=_headers("Bearer pt_fake")).status_code == 401
+
+
+def test_avatar_priced_per_minute_and_requires_media(client):
+    data, tok = _new_user(client)
+    _recharge(data["user"]["id"], 5000)
+    # 缺少素材被拒，且不扣费
+    r = client.post("/api/platform/generate", json={"module": "avatar", "modelId": "mock-dh", "params": {"duration": 2}}, headers=_headers(tok))
+    assert r.status_code == 400
+    assert client.get("/api/platform/me", headers=_headers(tok)).json()["balanceCents"] == 5000
+
+    video = _upload(client, tok, "video", "face.mp4", b"fake mp4")
+    audio = _upload(client, tok, "audio", "voice.mp3", b"fake mp3")
+    q = client.post(
+        "/api/platform/quote",
+        json={"module": "avatar", "modelId": "mock-dh", "params": {"duration": 2}},
+        headers=_headers(tok),
+    ).json()
+    assert q["amountCents"] == 800 and q["units"] == 2
+    gen = client.post(
+        "/api/platform/generate",
+        json={"module": "avatar", "modelId": "mock-dh", "params": {
+            "source_video_url": "asset:" + video["id"], "source_audio_url": "asset:" + audio["id"], "duration": 2,
+        }},
+        headers=_headers(tok),
+    )
+    assert gen.status_code == 200, gen.text
+    assert gen.json()["works"][0]["amountCents"] == 800
+    assert client.get("/api/platform/me", headers=_headers(tok)).json()["balanceCents"] == 4200
+
+
+def test_bokuan_segments_and_stitch_refund_on_bad_media(client):
+    data, tok = _new_user(client)
+    _recharge(data["user"]["id"], 10000)
+    video = _upload(client, tok, "video", "ref.mp4", b"fake ref video")
+    img = _upload(client, tok, "image", "new_face.png", b"fake face")
+    gen = client.post(
+        "/api/platform/generate",
+        json={
+            "module": "bokuan", "modelId": "mock-video", "segments": 2,
+            "params": {"prompt": "新人物介绍这款产品", "videos": ["asset:" + video["id"]], "images": ["asset:" + img["id"]]},
+        },
+        headers=_headers(tok),
+    )
+    assert gen.status_code == 200, gen.text
+    works = gen.json()["works"]
+    assert len(works) == 2 and works[0]["batchId"] == works[1]["batchId"]
+    assert gen.json()["quote"]["amountCents"] == 3600
+    assert client.get("/api/platform/me", headers=_headers(tok)).json()["balanceCents"] == 6400
+
+    # 未完成不能拼
+    r = client.post("/api/platform/stitch", json={"workIds": [works[0]["id"], works[1]["id"]]}, headers=_headers(tok))
+    assert r.status_code == 400
+
+    done_ids = []
+    for w in works:
+        d = _poll(client, tok, w["id"], 2)
+        assert d["status"] == "succeeded"
+        done_ids.append(w["id"])
+
+    # 占位文件不是真视频：拼接失败也要退回拼接费，余额不变
+    st = client.post("/api/platform/stitch", json={"workIds": done_ids}, headers=_headers(tok))
+    assert st.status_code == 200, st.text
+    body = st.json()
+    if body["status"] == "failed":
+        assert client.get("/api/platform/me", headers=_headers(tok)).json()["balanceCents"] == 6400
+
+
+def _make_mp4(ffmpeg: str, path: Path, color: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cp = subprocess.run(
+        [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c={color}:s=160x120:d=0.4",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "10", str(path)],
+        capture_output=True, timeout=60,
+    )
+    assert cp.returncode == 0 and path.is_file(), cp.stderr.decode("utf-8", "ignore")
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="需要 ffmpeg")
+def test_stitch_real_segments_with_ffmpeg(client, env):
+    data, tok = _new_user(client)
+    uid = data["user"]["id"]
+    _recharge(uid, 10000)
+    ffmpeg = shutil.which("ffmpeg")
+    ids = []
+    # 直接构造两条已完成的爆款复刻分段（真实 mp4 文件）
+    for i, color in enumerate(("red", "blue")):
+        wid = f"w_test{i}"
+        d = env / "platform_files" / "works" / uid / wid
+        _make_mp4(ffmpeg, d / "0.mp4", color)
+        with store.tx() as conn:
+            conn.execute(
+                "INSERT INTO works(id,user_id,module,kind,title,model_id,model_title,params_json,status,files_json,amount_cents,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (wid, uid, "bokuan", "video", f"段{i+1}", "mock-video", "演示", "{}", "succeeded",
+                 '[{"name":"成片1.mp4","file":"0.mp4","size":100,"pending":false}]', 1800, store.now_iso(), store.now_iso()),
+            )
+        ids.append(wid)
+    r = client.post("/api/platform/stitch", json={"workIds": ids}, headers=_headers(tok))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "succeeded", body
+    assert body["files"][0]["name"] == "拼接成片.mp4"
+    out = client.get(body["files"][0]["url"], headers=_headers(tok))
+    assert out.status_code == 200 and len(out.content) > 1000
+    assert client.get("/api/platform/me", headers=_headers(tok)).json()["balanceCents"] == 10000 - 100
+
+
+def test_admin_endpoints_require_admin_token(client):
+    assert client.get("/api/platform/admin/overview").status_code == 401
+    token = admin_auth.issue_token()
+    h = {"X-Admin-Token": token}
+    ov = client.get("/api/platform/admin/overview", headers=h)
+    assert ov.status_code == 200
+    codes = client.post("/api/platform/admin/codes", json={"count": 3, "note": "批量"}, headers=h).json()["items"]
+    assert len(codes) == 3 and all(c["code"].startswith("HS-") for c in codes)
+    rules = client.get("/api/platform/admin/price-rules", headers=h).json()
+    assert any(r["key"] == "video:video" and r["priceCents"] == 1500 for r in rules)
+    # 新增模型级覆盖价并生效
+    r = client.post("/api/platform/admin/price-rules", json={
+        "key": "model:mock-video", "label": "演示视频（活动价）", "module": "video", "unit": "条", "priceCents": 999, "sort": 5,
+    }, headers=h)
+    assert r.status_code == 200
+    data, tok = _new_user(client)
+    q = client.post("/api/platform/quote", json={"module": "video", "modelId": "mock-video", "params": {"prompt": "hi"}}, headers=_headers(tok)).json()
+    assert q["amountCents"] == 999 and q["ruleKey"] == "model:mock-video"
+    # Key 列表脱敏
+    client.post("/api/platform/admin/upstream-keys", json={"apiKey": "pk-live-1234567890abcdef", "label": "主账号"}, headers=h)
+    keys = client.get("/api/platform/admin/upstream-keys", headers=h).json()
+    assert keys and "1234567890" not in keys[0]["masked"] and keys[0]["masked"].endswith("cdef")
+
+
+def test_bridge_server_mounts_platform_routes_and_exempts_guard():
+    """bridge_server 已挂载平台路由，且远程访问守卫对 /api/platform、/ui/platform 放行。"""
+    src = (Path(__file__).resolve().parents[1] / "bridge_server.py").read_text(encoding="utf-8")
+    assert "app.include_router(platform_router)" in src
+    assert "app.include_router(platform_admin_router)" in src
+    assert 'path.startswith("/api/platform")' in src and 'path.startswith("/ui/platform")' in src
+    assert os.path.exists(Path(__file__).resolve().parents[2] / "ui" / "platform")
+
+
+def test_bridge_app_serves_portal_and_platform_api(client):
+    """真实 bridge_server 应用（而非测试用精简 App）上，门户静态页与平台接口均可访问。"""
+    import bridge_server
+    from fastapi.testclient import TestClient
+
+    c = TestClient(bridge_server.app)
+    cfg = c.get("/api/platform/config")
+    assert cfg.status_code == 200 and "modules" in cfg.json()
+    page = c.get("/ui/platform/index.html")
+    assert page.status_code == 200 and "portal.js" in page.text
+    adm_page = c.get("/ui/platform/admin.html")
+    assert adm_page.status_code == 200 and "admin.js" in adm_page.text
+    red = c.get("/platform", follow_redirects=False)
+    assert red.status_code == 307 and red.headers.get("location") == "/ui/platform/"
+    # 平台接口已挂载（未带令牌 → 401 而不是 404）
+    assert c.get("/api/platform/me").status_code == 401
+    assert c.get("/api/platform/admin/overview").status_code == 401
