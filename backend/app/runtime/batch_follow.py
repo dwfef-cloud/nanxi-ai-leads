@@ -754,6 +754,25 @@ def stop_batch(db_path, payload: Any) -> dict:
             "reconciled": reconciled, "runIds": run_ids}
 
 
+def stop_batch_account(db_path, payload: Any) -> dict:
+    """大屏卡片「仅停止此账号」：只停该账号，同批其他账号继续跑。"""
+    from app.runtime import batch_runner
+
+    data = payload if isinstance(payload, Mapping) else {}
+    raw = str(data.get("accountId") or data.get("viewKey") or "").strip()
+    account_id = raw
+    for prefix in ("douyin_", "batch_"):
+        if account_id.startswith(prefix):
+            account_id = account_id[len(prefix):]
+            break
+    if not account_id:
+        return {"ok": False, "success": False, "reason": "缺少要停止的账号"}
+    stopped = batch_runner.stop_account(account_id)
+    return {"ok": bool(stopped), "success": bool(stopped), "stopped": len(stopped),
+            "runIds": stopped, "accountId": account_id,
+            "reason": "" if stopped else "该账号当前没有运行中的批量任务"}
+
+
 def runtime_state(db_path) -> dict:
     """get-batch-runtime-state：大屏「批量跟进进度」卡片的真实运行态。
 
@@ -795,7 +814,10 @@ def runtime_state(db_path) -> dict:
     for r in rows:
         account_ids = _json(r["account_ids"], []) or []
         for aid in account_ids:
-            keys.add(f"batch_{aid}")
+            # 与实况大屏卡片、账号池、任务流使用同一套 viewKey（douyin_<账号id>）。
+            # 以前这里给 batch_<id>：大屏按 douyin_<id> 查 batchRunningStates 永远查不到，
+            # 批量运行的账号卡片与实况画面因此从未出现。
+            keys.add(f"douyin_{aid}")
         for field in ("total", "current", "success", "failed", "skipped"):
             progress[field] += int(r[field] or 0)
         runs.append({

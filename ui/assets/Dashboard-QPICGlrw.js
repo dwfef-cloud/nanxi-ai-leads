@@ -532,12 +532,43 @@ const ks = { class: "dashboard-view" },
         try {
           const e = await ye("get-batch-runtime-state");
           m.applyBatchRuntimeState(e);
+          openBatchPreview(false);
         } catch (e) {
           console.warn(
             "[Dashboard] 同步批量任务运行状态失败:",
             (e == null ? void 0 : e.message) || e,
           );
         }
+      }
+      let batchPollTimer = 0;
+      let batchPreviewRun = "";
+      // 批量跟进启动后，实况大屏自动展开并定位到正在执行的那张账号卡片。
+      // 以前批量只写 TaskStore 的 isBatchActive，没有任何地方调 pt() 打开画面，
+      // 也没有把 batchRuntimeRuns 投影成卡片 —— 用户看到的就是「大屏一直没打开」。
+      function openBatchPreview(force = false) {
+        if (!m.isBatchActive) return;
+        const cards = b.value.filter((c) => c.taskKind === "batch" && !c.isSessionFinished);
+        if (!cards.length) return;
+        const keys = cards.map((c) => ee(c));
+        const runs = Array.isArray(m.batchRuntimeRuns) ? m.batchRuntimeRuns : [];
+        const run =
+          runs.find((r) => !["completed", "stopped", "failed", "cancelled"].includes(String(r.status || ""))) ||
+          runs[0] || {};
+        const runId = String(run.runId || cards[0].runId || "");
+        if (!force && R.value && batchPreviewRun === runId &&
+            keys.some((k) => (B.value || []).includes(k))) return;
+        const accounts = Array.isArray(run.accounts) ? run.accounts.map(String) : [];
+        const card = cards.find((c) => accounts.includes(String(c.accountId))) || cards[0];
+        if (!card) return;
+        batchPreviewRun = runId;
+        fe.delete(card.id);
+        Y.value = card.id;
+        se.value = card.id;
+        B.value = [...new Set([...B.value, ...keys])];
+        S(() => {
+          pt();
+          $t(card.id, { behavior: "auto" });
+        });
       }
       let appliedLiveFocus = 0;
       function focusDashboardTask() {
@@ -769,6 +800,10 @@ const ks = { class: "dashboard-view" },
             o(l.viewKeys);
         } catch {}
         (await xn(),
+          openBatchPreview(false),
+          (batchPollTimer = setInterval(() => {
+            void xn();
+          }, 2000)),
           Gt(J.value),
           window.addEventListener("resize", Pt),
           window.addEventListener("radar-security-challenge", Et),
@@ -938,9 +973,13 @@ const ks = { class: "dashboard-view" },
                   ? m.monitorRunningTasks.some(
                       (n) => String(n.id) === String(e.id),
                     )
-                  : e.taskKind === "nurture"
-                    ? m.nurtureRunningTasks.some((n) => n.id === e.id)
-                    : m.runningTasks.some((n) => String(n.id) === String(e.accountId || e.id));
+                  : e.taskKind === "self_warmup"
+                    ? m.selfWarmupRunningTasks.some(
+                        (n) => String(n.id) === String(e.accountId || e.id),
+                      )
+                    : e.taskKind === "nurture"
+                      ? m.nurtureRunningTasks.some((n) => n.id === e.id)
+                      : m.runningTasks.some((n) => String(n.id) === String(e.accountId || e.id));
       }
       function ft(e) {
         if (e.dashboardKind) {
@@ -992,6 +1031,49 @@ const ks = { class: "dashboard-view" },
               afterClose: t,
               onOk: async () => {
                 await Ln(e);
+              },
+            });
+          });
+          return;
+        }
+        if ((e == null ? void 0 : e.taskKind) === "self_warmup") {
+          ke(({ afterClose: t }) => {
+            Be.confirm({
+              title: "停止该自动回复任务？",
+              content:
+                "将立即停止该自动回复的运行线程；已成功发送的互动会保留，未完成的可在自动回复页重新启动。",
+              okText: "停止",
+              okType: "danger",
+              cancelText: "取消",
+              afterClose: t,
+              onOk: async () => {
+                const taskId = e.selfWarmupTaskId || e.taskId || "";
+                if (taskId) {
+                  try {
+                    await ye("stop-self-warmup-task", {
+                      taskId,
+                      source: "renderer_manual_stop",
+                      endReason: "manual_stop",
+                    });
+                  } catch {}
+                  try {
+                    await ye("update-self-warmup-task", {
+                      id: taskId,
+                      patch: {
+                        status: "stopped",
+                        endedAt: Date.now(),
+                        endReason: "manual_stop",
+                      },
+                    });
+                  } catch {}
+                  try {
+                    m.removeSelfWarmupRunningTask(taskId);
+                  } catch {}
+                }
+                fe.delete(e.id);
+                H = !1;
+                L({ force: !0 });
+                te.success("自动回复任务已停止");
               },
             });
           });
@@ -1133,6 +1215,13 @@ const ks = { class: "dashboard-view" },
               ...e(r),
               taskKind: "nurture",
             })),
+            sr = (m.selfWarmupRunningTasks || [])
+              .filter(
+                (r) =>
+                  r.autoReply !== false &&
+                  !n.some((x) => String(x.id) === String(r.id)),
+              )
+              .map((r) => ({ ...e(r), taskKind: "self_warmup" })),
             o = m.entityLeadgenRunningTasks
               .filter((r) => yt(r, Re.value))
               .map((r) => {
@@ -1186,7 +1275,7 @@ const ks = { class: "dashboard-view" },
               .map((r) => ({ ...e(r), isSessionFinished: !0 })),
             y = new Map();
           (l.forEach((r) => y.set(r.id, r)),
-            [...t, ...n, ...o, ...u, ...c, ...p].forEach((r) =>
+            [...t, ...n, ...sr, ...o, ...u, ...c, ...p].forEach((r) =>
               y.set(r.id, r),
             ));
           const M = Rn();
@@ -1194,6 +1283,34 @@ const ks = { class: "dashboard-view" },
             const K = y.get(r.id);
             (!K || K.isSessionFinished) && y.set(r.id, r);
           });
+          // 批量跟进运行中：每个执行账号投影成一张「批量」卡片（viewKey 与账号池同口径）。
+          // 卡片带上 runId，focusDashboardTask / 停止单账号都能定位到真实运行。
+          for (const run of Array.isArray(m.batchRuntimeRuns) ? m.batchRuntimeRuns : []) {
+            for (const aid of Array.isArray(run.accounts) ? run.accounts : []) {
+              const acc = m.accounts.find((a) => String(a.id) === String(aid)) || {};
+              const platform = ot(acc.platform || "douyin");
+              const viewKey = lt(platform, aid);
+              const card = {
+                id: String(aid),
+                accountId: String(aid),
+                platform,
+                name: acc.name || "",
+                nickname: acc.nickname || "",
+                viewKey,
+                taskKind: "batch",
+                runId: String(run.runId || ""),
+                taskId: String(run.runId || ""),
+                batchTaskId: String(run.taskId || ""),
+                batchStatus: String(run.status || ""),
+              };
+              const prior = y.get(card.id);
+              if (!prior || prior.isSessionFinished || prior.taskKind !== "batch") {
+                y.set(card.id, card);
+              } else {
+                y.set(card.id, { ...prior, ...card });
+              }
+            }
+          }
           const previewKeys = [...(B.value || []), ...(V.value || []), ...W.value];
           const executionCards = projectExecutionCards(liveDashboard.executions, m.accounts,
             previewKeys, [...y.values()], liveDashboard.views);
@@ -1249,6 +1366,7 @@ const ks = { class: "dashboard-view" },
               o = zt(e) ? ` · ${e.nickname}` : "",
               a =
                 {
+                  self_warmup: "自动回复",
                   nurture: "养号",
                   video_monitor: "监控",
                   work_publish: "发布",
@@ -1978,7 +2096,8 @@ const ks = { class: "dashboard-view" },
         oe(
           () => m.isBatchActive,
           () => {
-            (U(),
+            (openBatchPreview(false),
+              U(),
               S(N),
               setTimeout(() => {
                 (U(), S(N));
@@ -2014,6 +2133,8 @@ const ks = { class: "dashboard-view" },
         ),
         vs(() => {
           ((R.value = !1),
+            batchPollTimer && (clearInterval(batchPollTimer), (batchPollTimer = 0)),
+            (batchPreviewRun = ""),
             F("set-views-visible", !1),
             ie && (cancelAnimationFrame(ie), (ie = 0)),
             Q && (clearTimeout(Q), (Q = 0)),

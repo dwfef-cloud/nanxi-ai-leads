@@ -273,3 +273,35 @@ def test_reply_stops_when_cap_reached(tmp_path, monkeypatch):
                          caps={"reply-comment": 1})
     assert got["acted"] == 1
     assert len(steps) == 1
+
+
+def test_own_work_stay_settings_are_forwarded_to_shell(tmp_path, monkeypatch):
+    """页面设的「自己的作品每篇停留」要下发给壳侧 read-comments（毫秒随机区间）。"""
+    ctx = _ctx(tmp_path, task_id="ar-stay")
+    cfg = _cfg(ownWorkStayMin=6, ownWorkStayMax=18)
+    seen: dict = {}
+    monkeypatch.setattr(autoreply, "_own_works", lambda *a, **k: ([{"url": VIDEO}], SELF))
+
+    def fake_execute(cmd, **kwargs):
+        if cmd["type"] == "read-comments":
+            seen.update(cmd)
+            seen["_timeout"] = kwargs.get("timeout")
+            return {"ok": True, "comments": []}
+        return {"ok": True, "items": []}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    con = autoreply._connect(ctx.db_path)
+    try:
+        autoreply._replies_pass(ctx.db_path, ctx, cfg, con, "acc-1",
+                                autoreply._lookback_seconds(cfg), {"reply-comment": 1},
+                                {"reply-comment": 3}, {"reply-comment": 0}, SELF)
+    finally:
+        con.close()
+    assert seen["ownWorkDwellMinMs"] == 6000 and seen["ownWorkDwellMaxMs"] == 18000
+    assert seen["_timeout"] >= 300 + 18
+
+
+def test_own_work_stay_defaults_and_zero_disable():
+    assert autoreply._own_work_stay_ms({}) == (10000, 20000)
+    assert autoreply._own_work_stay_ms({"ownWorkStayMin": 0, "ownWorkStayMax": 0}) == (0, 0)
+    assert autoreply._own_work_stay_ms({"ownWorkStayMin": 30, "ownWorkStayMax": 5}) == (5000, 30000)

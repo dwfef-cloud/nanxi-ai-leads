@@ -63,7 +63,7 @@ async def _guard_remote_access(request, call_next):
     客户直接访问的 Web 服务，走自己的账号会话/管理口令鉴权，不受本地桥接守卫限制。
     """
     path = request.url.path
-    if path.startswith("/api/platform") or path.startswith("/ui/platform"):
+    if path.startswith("/api/platform") or path.startswith("/ui/platform") or path == "/platform":
         return await call_next(request)
     if not _is_local_client(request.client.host if request.client else None):
         if not REMOTE_BRIDGE_TOKEN:

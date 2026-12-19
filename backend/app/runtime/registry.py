@@ -102,20 +102,37 @@ def start(db_path, kind: str, task_id: str, trigger: str = "manual") -> dict:
     # 吞评检测：常规互检（window + 本地样本 / 推荐页样本）、高速自检（backend_api）
     # 都已支持。配置问题（账号不足、人设未绑定等）在这里就拦下，让用户在点击
     # 启动的瞬间看到人话原因，而不是跑空一趟。
-    if kind == "entity" and "entity_comment_visibility" in cfg.get("sourceTypes", []):
+    if kind == "entity":
         from app.runtime import visibility as _visibility
 
-        problem = _visibility.config_problem(cfg, db_path)
-        if problem:
-            return {"success": False, "code": "visibility_engine_unavailable",
-                    "error": problem}
+        # 前端存 sourceTypes=["comment_visibility"]，旧数据是 entity_comment_visibility：
+        # 两种都要在启动前做同一套配置校验，否则前端任务会漏进通用线索采集。
+        if _visibility.is_visibility_config(cfg):
+            problem = _visibility.config_problem(cfg, db_path)
+            if problem:
+                return {"success": False, "code": "visibility_engine_unavailable",
+                        "error": problem}
     # 先看引擎再看账号：没有已登录的浏览器时，让用户去「加账号」是误导。
     engine = browser.status(db_path)["engine"]
     if engine == "none":
         return {"success": False, "noEngine": True,
                 "error": "没有可用的执行引擎：请确认「红豆铺AI获客」桌面应用已打开并登录抖音"}
 
-    account_id = runners.resolve_account(db_path, rec, cfg)
+    account_id = ""
+    if auto_reply:
+        # 自动回复页存的运行账号必须真实存在于账号池：旧缓存/旧任务里被删掉的
+        # 账号 id 不能拿来启动线程（否则私信/评论会带着查不到的账号空跑）。
+        raw_sel = cfg.get("selectedAccounts")
+        sel = raw_sel if isinstance(raw_sel, list) else []
+        valid_sel = runners.existing_account_ids(db_path, sel, platform="douyin")
+        if valid_sel is not None:
+            if sel and not valid_sel:
+                return {"success": False,
+                        "error": "所选运行账号已失效或未登录，请重新选择已登录的 DY 账号"}
+            if valid_sel:
+                account_id = valid_sel[0]
+    if not account_id:
+        account_id = runners.resolve_account(db_path, rec, cfg)
     if not account_id:
         return {"success": False,
                 "error": "任务没有可执行账号：请先在账号池里添加并登录一个抖音账号"}

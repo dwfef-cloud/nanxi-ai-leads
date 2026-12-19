@@ -191,6 +191,52 @@ def _with_key(method: str, path: str, *, json_body: Any = None, timeout: float =
     raise last_err or UpstreamError("上游平台暂时不可用，请稍后重试", 502)
 
 
+# ---------------- 账户余额（仅网页登录令牌可查） ----------------
+def fetch_balance(session_token: str) -> float:
+    """查询熊猫账户积分余额。
+
+    注意：API Key（X-Key / 平台 Key 池）没有余额查询权限（401），
+    这里用的是 ggai.quantv.com 网页端登录后的会话令牌（Bearer JWT）。
+    返回积分数（float）。
+    """
+    tok = str(session_token or "").strip()
+    if not tok:
+        raise UpstreamError("未配置熊猫网页登录令牌", 401)
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    if tok.lower().startswith(("sk_", "sk-")):
+        raise UpstreamError("这是熊猫 API Key（sk_ 开头），只能用于生成、不能查余额；请填网页登录后的 token（eyJ 开头）", 400)
+    path = os.getenv("PANDA_BALANCE_PATH", "/users/me/balance")
+    url = _base() + path
+    try:
+        r = httpx.get(url, headers={"Authorization": "Bearer " + tok, "Accept": "application/json"}, timeout=12.0)
+    except Exception as exc:  # noqa: BLE001
+        raise UpstreamError("连接熊猫平台失败：%s" % exc) from exc
+    if r.status_code in (401, 403):
+        raise UpstreamError("熊猫登录令牌已失效，请重新登录 ggai.quantv.com 后粘贴新的令牌", 401)
+    if r.status_code >= 400:
+        raise UpstreamError("查询余额失败：" + _error_text(r), r.status_code)
+    try:
+        data = r.json()
+    except Exception as exc:  # noqa: BLE001
+        raise UpstreamError("余额返回内容无法解析") from exc
+    raw: Any = data
+    if isinstance(data, dict) and "balance" not in data and isinstance(data.get("data"), dict):
+        raw = data["data"]
+    val: Any = None
+    if isinstance(raw, dict):
+        for k in ("balance", "points", "remaining", "available", "total"):
+            if raw.get(k) is not None:
+                val = raw.get(k)
+                break
+    elif isinstance(raw, (int, float)):
+        val = raw
+    try:
+        return float(val)
+    except (TypeError, ValueError) as exc:
+        raise UpstreamError("余额返回内容缺少 balance 字段") from exc
+
+
 # ---------------- 素材上传 ----------------
 def upload_media(data: bytes, filename: str, content_type: str) -> str:
     """上传素材到上游 OSS（临时桶），返回可被生成参数引用的公网 URL。"""

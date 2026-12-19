@@ -9,6 +9,10 @@
     <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>红豆铺AI获客</title>
+    <!-- 本机机器码（激活码绑定设备）：桌面壳 preload 优先，浏览器兜底 -->
+    <script src="./platform/machine.js?v=20261219-machine-v1"></script>
+    <!-- 启动门禁：未激活/未登录平台账号时先进入激活登录页；已激活本机免密自动进入，不再显示登录页 -->
+    <script src="./platform-gate.js?v=20261219-machine-gate-v2"></script>
     <script src="./theme-init.js?v=20261204-tech-blue-v1"></script>
     <script src="./error-stack-probe.js?v=20261119"></script>
     <!-- ?v= 版本参数：桥接脚本无 Cache-Control 头，浏览器启发式缓存会拿着旧脚本
@@ -29,6 +33,9 @@
     <!-- 作品发布 · 编排发布计划：把堆在一屏的 6 块重排成 3 步（账号与素材 / 文案草稿 / 排期与确认），不改 Vue 节点，原生控件、弹窗与保存逻辑全部沿用。 -->
     <script src="./work-publish-editor-entry.js?v=20261218-wp-editor-v6"></script>
     <script src="./navigation-groups.js?v=20261217-nav-group-content-leads-v4"></script>
+    <!-- AI创作平台入口：克隆侧栏 nav-item，iframe 嵌入 ./platform/index.html（激活/充值/四模块创作台）。
+         必须在 navigation-groups.js 之后加载，才会被编进「内容获客」分组。 -->
+    <script src="./platform-entry.js?v=20261219-platform-entry-v1"></script>
     <!-- 行业获客方案库入口：克隆侧栏 nav-item，iframe 嵌入 ./industry-playbook/（不改 bundle）。
          必须在 navigation-groups.js 之后加载，才能读到分组重排后的 order。 -->
     <script src="./industry-playbook-entry.js?v=20261218-nav-active-fix-v3"></script>
@@ -40,7 +47,7 @@
     <script src="./live-acceptance-entry.js?v=20261115"></script>
     <script src="./leadgen-runtime-controls.js?v=20261115-v2"></script>
     <script type="module" src="./task-countdown.js?v=20261129-countdown-event-time-v1"></script>
-    <script type="module" src="./assets/index-1pPBwPwk.js?v=20261217-ai-intent-vnode-fix-v1"></script>
+    <script type="module" src="./assets/index-1pPBwPwk.js?v=20261219-autoreply-stale-account-v1"></script>
     <script type="module" src="./assets/LiveDashboardRuntime.js?v=20261124-run-identity-v1"></script>
     <link rel="stylesheet" href="./assets/index-P3z6CmKq.css">
     <!-- 全局配色：对齐「行业获客方案库」深海军蓝科技风。必须排在打包样式之后，

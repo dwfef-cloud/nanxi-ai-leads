@@ -66,6 +66,24 @@ def login(request: Request, payload: dict = Body(default={})) -> dict:
     return {"token": token, "expiresIn": auth.SESSION_TTL}
 
 
+@router.post("/auto-login")
+def auto_login(request: Request) -> dict:
+    """本机免密登录：本机桌面软件 / 本机浏览器打开运营后台无需输入口令。
+
+    放行条件见 auth.auto_login_allowed：仅本机回环直连（或显式 ADMIN_FREE_LOGIN=1）。
+    必须带 X-Admin-Auto: 1 自定义头——跨站请求会因预检失败被拦，避免被恶意网页偷换令牌。
+    远端访问仍需口令登录；签发令牌与口令登录同权，照常写审计。
+    """
+    if request.headers.get("x-admin-auto", "") != "1":
+        raise HTTPException(status_code=403, detail="缺少免密登录标识")
+    host = request.client.host if request.client else ""
+    if not auth.auto_login_allowed(host, request.headers.get("x-forwarded-for", "")):
+        raise HTTPException(status_code=403, detail="免密登录仅限本机使用，请使用口令登录")
+    token = auth.issue_token()
+    store().audit("免密登录", target=_client_ip(request), detail="本机免密")
+    return {"token": token, "expiresIn": auth.SESSION_TTL, "mode": "local"}
+
+
 @router.post("/logout")
 def logout(x_admin_token: str | None = Header(default=None)) -> dict:
     auth.revoke_token(x_admin_token)

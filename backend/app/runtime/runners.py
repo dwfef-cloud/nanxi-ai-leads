@@ -249,23 +249,72 @@ def is_auto_reply_config(cfg: dict) -> bool:
     )
 
 
-def resolve_account(db_path, rec: dict, cfg: dict) -> str:
-    """任务归属账号：优先任务自身记录，其次唯一活跃账号。"""
-    direct = str(_pick(cfg, "accountId", "account", default="") or "").strip()
-    if direct:
-        return direct
-    accounts = _pick(cfg, "accounts", "selectedAccounts", default=[])
-    if isinstance(accounts, list):
-        for item in accounts:
-            if isinstance(item, dict):
-                value = str(item.get("id") or item.get("accountId") or "").strip()
+def existing_account_ids(db_path, ids, platform: str = "douyin"):
+    """候选账号里在 accounts 表真实存在（且平台匹配）的 id 列表（保持原顺序、去重）。
+
+    返回 None 表示账号表读不到（旧库/单测未建表）——调用方保持原有行为不做过滤；
+    返回 [] 表示账号表可读但候选全部已失效（账号被删除/换了平台）。
+    被删除的历史账号 id（本地缓存、旧任务快照）绝不能再拿来启动任务。
+    """
+    wanted = []
+    for item in (ids or []):
+        if isinstance(item, dict):
+            value = str(item.get("id") or item.get("accountId") or "").strip()
+        elif isinstance(item, str):
+            value = item.strip()
+        else:
+            value = str(item or "").strip()
+        if value and value not in wanted:
+            wanted.append(value)
+    if not wanted:
+        return []
+    try:
+        con = sqlite3.connect(str(db_path), timeout=10)
+        try:
+            if platform:
+                rows = con.execute("SELECT id FROM accounts WHERE platform=?",
+                                   (platform,)).fetchall()
             else:
-                value = str(item or "").strip()
-            if value:
-                return value
+                rows = con.execute("SELECT id FROM accounts").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    existing = {str(row[0]).strip() for row in rows}
+    return [value for value in wanted if value in existing]
+
+
+def resolve_account(db_path, rec: dict, cfg: dict) -> str:
+    """任务归属账号：优先任务自身记录，其次唯一活跃账号。
+
+    候选账号必须还在 accounts 表里：历史缓存/旧任务快照里的失效账号 id
+    不能再当作运行账号，跳过它们继续回退，避免运行时带着查不到的账号空跑。
+    """
+    direct = str(_pick(cfg, "accountId", "account", default="") or "").strip()
+    accounts = _pick(cfg, "accounts", "selectedAccounts", default=[])
+    candidates = []
+    if direct:
+        candidates.append(direct)
+    if isinstance(accounts, list):
+        candidates.extend(accounts)
+    if candidates:
+        valid = existing_account_ids(db_path, candidates, platform="")
+        if valid is None:
+            # 账号表读不到：保持旧行为，取第一个候选
+            for item in candidates:
+                if isinstance(item, dict):
+                    value = str(item.get("id") or item.get("accountId") or "").strip()
+                else:
+                    value = str(item or "").strip()
+                if value:
+                    return value
+        elif valid:
+            return valid[0]
     task_level = str(rec.get("accountId") or "").strip()
     if task_level:
-        return task_level
+        ok = existing_account_ids(db_path, [task_level], platform="")
+        if ok is None or ok:
+            return task_level
     try:
         con = sqlite3.connect(str(db_path), timeout=10)
         try:
@@ -280,7 +329,6 @@ def resolve_account(db_path, rec: dict, cfg: dict) -> str:
         pass
 
     return ""
-
 
 def _threshold() -> int:
     try:

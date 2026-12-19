@@ -3902,6 +3902,12 @@ async function readComments(cmd) {
   const urls = Array.isArray(cmd.videoUrls) ? cmd.videoUrls
     : (cmd.videoUrl ? [cmd.videoUrl] : []);
   const limit = Math.max(4, Math.min(parseInt(cmd.limit, 10) || 40, 200));
+  // 自己作品「每篇停留」：自动回复逐篇读评论区时按页面设置的随机区间停留（毫秒；0=不停留）。
+  // 不传这两个字段的调用方（监控/评论获客）保持原行为，不额外等待。
+  const stayLo = Math.max(0, Math.min(parseInt(cmd.ownWorkDwellMinMs, 10) || 0, 180000));
+  const stayHi = Math.max(stayLo, Math.min(parseInt(cmd.ownWorkDwellMaxMs, 10) || stayLo, 180000));
+  const pickOwnWorkStay = () => stayHi <= 0 ? 0
+    : Math.round(stayLo + Math.random() * Math.max(0, stayHi - stayLo));
   if (!urls.length) return { ok: false, error: "指令缺少视频地址" };
   return withView(3200, async (view) => {
     const out = [];
@@ -4042,6 +4048,16 @@ async function readComments(cmd) {
         for (const c of page.comments || []) {
           out.push({ ...c, videoId, videoUrl: url, caption: page.caption || "" });
           if (out.length >= limit) break;
+        }
+        // 停留：像真人看完这条作品再切下一篇；任务停止/画面关闭时立刻退出等待。
+        const stayMs = pickOwnWorkStay();
+        if (stayMs > 0) {
+          const until = Date.now() + stayMs;
+          while (Date.now() < until) {
+            if (!liveViews.has(view)) return { ok: false, stopped: true, error: "已停止读取评论" };
+            await new Promise((r) => setTimeout(r, Math.min(400, Math.max(1, until - Date.now()))));
+          }
+          if (!liveViews.has(view)) return { ok: false, stopped: true, error: "已停止读取评论" };
         }
         if (out.length >= limit) break;
         await new Promise((r) => setTimeout(r, 900));
@@ -5240,7 +5256,14 @@ async function runCommand(cmd) {
             const sc=await viewScale(view);
             if(!liveViews.has(view)||!live.scopeFor(cmd))throw new Error("Live command stopped or authorization expired");
             const point={x:Math.round(x*sc.x),y:Math.round(y*sc.y),button:"left",clickCount:1};
-            for(const type of ["mouseMove","mouseDown","mouseUp"])view.webContents.sendInputEvent({type,...point});
+            // 与 clickPoint 同一节奏：先 hover 一帧再按下/抬起。三条事件同一 tick 连发时，
+            // 抖音按钮（尤其评论发送图标）偶发收不到 click —— 输入框失焦收起、请求一条没发。
+            view.webContents.sendInputEvent({type:"mouseMove",...point});
+            await new Promise((r)=>setTimeout(r,90));
+            if(!liveViews.has(view)||!live.scopeFor(cmd))throw new Error("Live command stopped or authorization expired");
+            view.webContents.sendInputEvent({type:"mouseDown",...point});
+            await new Promise((r)=>setTimeout(r,70));
+            view.webContents.sendInputEvent({type:"mouseUp",...point});
           },
           type: text => view.webContents.insertText(text),
           key:async(keyCode,modifiers=[])=>{

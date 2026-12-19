@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import unquote
 
-from fastapi import APIRouter, Body, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -17,7 +17,35 @@ from app.admin import auth as admin_auth
 from app.platform import service, store
 from app.platform.service import PlatformError
 
-router = APIRouter(prefix="/api/platform", tags=["platform"])
+
+def _platform_guard(request: Request) -> None:
+    """机器码 + 令牌双重校验（挂在平台路由的所有非公开接口前）。
+
+    客户门户请求必须带 X-Platform-Machine（<img>/<video> 等无法加头的文件地址用 ?m=）；
+    已绑定机器的账号，令牌换到别的机器上访问会被拒绝。
+    """
+    path = (request.url.path.rstrip("/") or "/")
+    if path in _PUBLIC_PATHS or path.startswith("/api/platform/recharge/qr"):
+        return
+    tok = _token(request.headers.get("authorization"), request.headers.get("x-platform-token"))
+    if not tok:
+        tq = request.query_params.get("t")
+        tok = tq.strip() if tq else ""
+    machine = request.headers.get("x-platform-machine") or request.query_params.get("m") or ""
+    if service.user_by_token(tok, machine) is None:
+        raise HTTPException(status_code=401, detail="登录已过期或本机未授权，请重新激活")
+
+
+_PUBLIC_PATHS = {
+    "/api/platform/config",
+    "/api/platform/activate",
+    "/api/platform/login",
+    "/api/platform/device-auth",
+    "/api/platform/logout",
+    "/api/platform/recharge/qr",
+}
+
+router = APIRouter(prefix="/api/platform", tags=["platform"], dependencies=[Depends(_platform_guard)])
 admin_router = APIRouter(prefix="/api/platform/admin", tags=["platform-admin"])
 
 
@@ -61,7 +89,12 @@ def config() -> dict[str, Any]:
 @router.post("/activate")
 def activate(payload: dict = Body(default={})) -> dict[str, Any]:
     try:
-        return service.activate(payload.get("code"), payload.get("name"), payload.get("password"))
+        return service.activate(
+            payload.get("code"),
+            payload.get("name"),
+            payload.get("password"),
+            payload.get("machineCode") or payload.get("machine_code") or "",
+        )
     except PlatformError as exc:
         raise _err(exc) from exc
 
@@ -69,7 +102,20 @@ def activate(payload: dict = Body(default={})) -> dict[str, Any]:
 @router.post("/login")
 def login(payload: dict = Body(default={})) -> dict[str, Any]:
     try:
-        return service.login(payload.get("code"), payload.get("password"))
+        return service.login(
+            payload.get("code"),
+            payload.get("password"),
+            payload.get("machineCode") or payload.get("machine_code") or "",
+        )
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/device-auth")
+def device_auth(payload: dict = Body(default={})) -> dict[str, Any]:
+    """本机已激活过 → 凭机器码免密自动登录（再次打开软件不再显示登录页）。"""
+    try:
+        return service.device_login(payload.get("machineCode") or payload.get("machine_code") or "")
     except PlatformError as exc:
         raise _err(exc) from exc
 
@@ -118,10 +164,19 @@ def recharge_info(
 
 @router.get("/recharge/qr")
 def recharge_qr() -> FileResponse:
+    """兼容旧接口：返回第一张收款码。"""
     p = service.payment_qr_file()
     if p is None:
         raise HTTPException(status_code=404, detail="未设置收款码")
-    return FileResponse(str(p), media_type="image/png" if p.suffix == ".png" else f"image/{p.suffix.lstrip('.')}")
+    return FileResponse(str(p), media_type=service.qr_media_type(p))
+
+
+@router.get("/recharge/qr/{qr_id}")
+def recharge_qr_by_id(qr_id: str) -> FileResponse:
+    p = service.payment_qr_file_by_id(qr_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="收款码不存在")
+    return FileResponse(str(p), media_type=service.qr_media_type(p))
 
 
 @router.post("/recharge/orders")
@@ -427,6 +482,15 @@ def admin_user_status(
         raise _err(exc) from exc
 
 
+@admin_router.post("/users/{user_id}/unbind")
+def admin_unbind_user(user_id: str, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_unbind_machine(user_id)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
 @admin_router.post("/users/{user_id}/reset-password")
 def admin_reset_pw(
     user_id: str, payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)
@@ -577,6 +641,28 @@ def admin_delete_upstream_key(key_id: int, x_admin_token: str | None = Header(de
         raise _err(exc) from exc
 
 
+# ---------------- 上游账户：熊猫积分余额 / 成本单价 / 低余额预警 ----------------
+@admin_router.get("/upstream-account")
+def admin_upstream_account(x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    return service.admin_upstream_account()
+
+
+@admin_router.put("/upstream-account")
+def admin_save_upstream_account(payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_save_upstream_account(payload)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.post("/upstream-account/refresh")
+def admin_refresh_upstream_balance(x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    return service.admin_upstream_account(force_balance=True)
+
+
 @admin_router.get("/settings")
 def admin_get_settings(x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
     _admin(x_admin_token)
@@ -595,6 +681,15 @@ async def admin_upload_qr(request: Request, x_admin_token: str | None = Header(d
     data = await request.body()
     try:
         return await run_in_threadpool(service.admin_set_payment_qr, data, request.headers.get("content-type", ""))
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.delete("/settings/qr/{qr_id}")
+def admin_delete_qr(qr_id: str, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_delete_payment_qr(qr_id)
     except PlatformError as exc:
         raise _err(exc) from exc
 

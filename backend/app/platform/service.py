@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -76,6 +77,18 @@ def _normalize_code(raw: Any) -> str:
     return str(raw or "").strip().upper().replace(" ", "")
 
 
+_MACHINE_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{7,47}$")
+
+
+def _normalize_machine(raw: Any) -> str:
+    """机器码归一化：大写、去空白。桌面壳生成 MC-XXXX-XXXX-XXXX-XXXX，浏览器兜底 WEB-..."""
+    return re.sub(r"\s+", "", str(raw or "").upper())
+
+
+def _valid_machine(machine: str) -> bool:
+    return bool(machine and _MACHINE_RE.match(machine))
+
+
 def _check_login_rate(key: str) -> None:
     now = time.time()
     with _FAIL_LOCK:
@@ -134,6 +147,23 @@ def money(cents: int) -> str:
     return f"¥{int(cents) / 100:.2f}"
 
 
+def _point_price_per_100() -> float:
+    """熊猫积分成本单价：元 / 100 积分（按运营方 VIP 实付价折算）。未配置返回 0。"""
+    try:
+        v = float(str(store.get_setting("upstream_point_price", "") or "").strip())
+    except (ValueError, TypeError):
+        v = 0.0
+    return v if v > 0 else 0.0
+
+
+def _cost_cents_for(points: float, price_per_100: float | None = None) -> int:
+    """积分成本 → 分。price 为 元/100 积分；1 元 = 100 分，故成本(分) = 积分 × price。"""
+    p = _point_price_per_100() if price_per_100 is None else price_per_100
+    if points <= 0 or p <= 0:
+        return 0
+    return int(round(points * p))
+
+
 # ======================================================================
 # 账号 / 会话
 # ======================================================================
@@ -143,6 +173,7 @@ def _user_public(row: Any, conn: Any = None) -> dict[str, Any]:
         "code": row["code"],
         "name": row["name"],
         "status": row["status"],
+        "machineCode": (row["machine_code"] or "") if "machine_code" in row.keys() else "",
         "createdAt": row["created_at"],
         "lastLoginAt": row["last_login_at"],
     }
@@ -159,17 +190,20 @@ def _new_session(conn: Any, user_id: str) -> str:
     return token
 
 
-def activate(code: Any, name: Any, password: Any) -> dict[str, Any]:
+def activate(code: Any, name: Any, password: Any, machine_code: Any = "") -> dict[str, Any]:
     store.ensure_db()
     c = _normalize_code(code)
     pw = str(password or "")
     nm = str(name or "").strip()
+    machine = _normalize_machine(machine_code)
     if len(c) < 6:
         raise PlatformError(400, "请输入正确的激活码")
     if len(pw) < 6 or len(pw) > 64:
         raise PlatformError(400, "密码长度需为 6~64 位")
     if len(nm) > 24:
         raise PlatformError(400, "昵称最多 24 个字")
+    if not _valid_machine(machine):
+        raise PlatformError(400, "未获取到有效的本机机器码，请在桌面软件内激活")
     if not nm:
         nm = "用户" + c[-4:]
     with store.tx() as conn:
@@ -180,20 +214,26 @@ def activate(code: Any, name: Any, password: Any) -> dict[str, Any]:
             raise PlatformError(403, "该激活码已停用，请联系平台运营")
         if ac["status"] == "used" or conn.execute("SELECT 1 FROM users WHERE code=?", (c,)).fetchone():
             raise PlatformError(409, "该激活码已激活过账号，请直接登录（忘记密码请联系平台运营）")
+        # 一台电脑只能绑定一个激活码：机器码在所有账号中唯一
+        if conn.execute("SELECT 1 FROM users WHERE machine_code=? AND machine_code<>''", (machine,)).fetchone():
+            raise PlatformError(409, "此电脑已绑定其他激活码，一台电脑只能激活一个账号")
         uid = "u_" + secrets.token_hex(8)
         salt = secrets.token_hex(16)
         now = store.now_iso()
-        conn.execute(
-            "INSERT INTO users(id,code,name,salt,password_hash,status,created_at,last_login_at) VALUES(?,?,?,?,?,?,?,?)",
-            (uid, c, nm, salt, _hash_password(pw, salt), "active", now, now),
-        )
+        try:
+            conn.execute(
+                "INSERT INTO users(id,code,name,salt,password_hash,status,machine_code,created_at,last_login_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (uid, c, nm, salt, _hash_password(pw, salt), "active", machine, now, now),
+            )
+        except sqlite3.IntegrityError:
+            raise PlatformError(409, "此电脑或激活码已绑定，请勿重复激活") from None
         conn.execute("UPDATE activation_codes SET status='used', used_by=?, used_at=? WHERE code=?", (uid, now, c))
         token = _new_session(conn, uid)
         row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
         return {"token": token, "user": _profile(conn, row)}
 
 
-def login(code: Any, password: Any) -> dict[str, Any]:
+def login(code: Any, password: Any, machine_code: Any = "") -> dict[str, Any]:
     store.ensure_db()
     c = _normalize_code(code)
     pw = str(password or "")
@@ -210,7 +250,43 @@ def login(code: Any, password: Any) -> dict[str, Any]:
             raise PlatformError(401, "激活码或密码不正确")
         if row["status"] != "active":
             raise PlatformError(403, "账号已停用，请联系平台运营")
+        machine = _normalize_machine(machine_code)
+        if not _valid_machine(machine):
+            raise PlatformError(400, "未获取到有效的本机机器码，请在桌面软件内登录")
+        bound = _normalize_machine(row["machine_code"])
+        if bound:
+            if not hmac.compare_digest(bound, machine):
+                raise PlatformError(403, "该激活码已绑定其他电脑，无法在本机登录；如需换机请联系平台运营解绑")
+        else:
+            clash = conn.execute(
+                "SELECT 1 FROM users WHERE machine_code=? AND machine_code<>'' AND id<>?", (machine, row["id"])
+            ).fetchone()
+            if clash:
+                raise PlatformError(409, "此电脑已绑定其他激活码，一台电脑只能激活一个账号")
+            try:
+                conn.execute("UPDATE users SET machine_code=? WHERE id=?", (machine, row["id"]))
+            except sqlite3.IntegrityError:
+                raise PlatformError(409, "此电脑已绑定其他激活码，一台电脑只能激活一个账号") from None
         _clear_login_fail(c)
+        now = store.now_iso()
+        conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (now, row["id"]))
+        token = _new_session(conn, row["id"])
+        row = conn.execute("SELECT * FROM users WHERE id=?", (row["id"],)).fetchone()
+        return {"token": token, "user": _profile(conn, row)}
+
+
+def device_login(machine_code: Any) -> dict[str, Any]:
+    """机器码免密进入：已在本机激活过的电脑再次打开软件时自动登录，不再弹登录页。"""
+    store.ensure_db()
+    machine = _normalize_machine(machine_code)
+    if not _valid_machine(machine):
+        raise PlatformError(400, "未获取到有效的本机机器码")
+    with store.tx() as conn:
+        row = conn.execute("SELECT * FROM users WHERE machine_code=? LIMIT 1", (machine,)).fetchone()
+        if row is None:
+            raise PlatformError(404, "本机尚未激活，请输入激活码激活")
+        if row["status"] != "active":
+            raise PlatformError(403, "账号已停用，请联系平台运营")
         now = store.now_iso()
         conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (now, row["id"]))
         token = _new_session(conn, row["id"])
@@ -226,7 +302,12 @@ def logout(token: str) -> None:
         conn.execute("DELETE FROM sessions WHERE token=?", (token,))
 
 
-def user_by_token(token: str | None) -> dict[str, Any] | None:
+def user_by_token(token: str | None, machine_code: Any = None) -> dict[str, Any] | None:
+    """令牌换用户。
+
+    machine_code 传入 None 表示只校验令牌（API 内部二次取用户，外层守卫已校验过机器码）；
+    传入字符串（含空串）时同时校验机器码：已绑定机器的账号必须从绑定机器访问。
+    """
     if not token:
         return None
     store.ensure_db()
@@ -238,6 +319,11 @@ def user_by_token(token: str | None) -> dict[str, Any] | None:
         return None
     if str(row["status"]) != "active":
         return None
+    bound = _normalize_machine(row["machine_code"]) if "machine_code" in row.keys() else ""
+    if bound and machine_code is not None:
+        given = _normalize_machine(machine_code)
+        if not given or not hmac.compare_digest(bound, given):
+            return None
     return _user_public(row)
 
 
@@ -411,11 +497,24 @@ def ledger(user_id: str, limit: int = 50, before_id: int | None = None) -> list[
 # ======================================================================
 # 模型目录 / 定价
 # ======================================================================
+def _schema_keys_unique(schema: list[dict[str, Any]]) -> bool:
+    """首尾帧类模型把两个不同语义字段都叫 images（真实上游数据），表单无法区分，暂不开放。"""
+    seen: set[str] = set()
+    for p in schema:
+        k = p.get("key")
+        if not k or k in seen:
+            return False
+        seen.add(k)
+    return True
+
+
 def model_supported(module: str, model: dict[str, Any]) -> bool:
     schema = model.get("schema") or []
     keys = {p.get("key") for p in schema}
     types = {p.get("type") for p in schema}
     if "voiceClone" in types:
+        return False
+    if not _schema_keys_unique(schema):
         return False
     if module == "video":
         # 数字人专用模型（需要形象视频 + 音频）只归「数字人」模块，不混进通用视频创作
@@ -423,11 +522,13 @@ def model_supported(module: str, model: dict[str, Any]) -> bool:
             return False
         return model.get("type") in ("image", "video")
     if module == "store":
-        return model.get("type") == "video" and "referenceImages" in types
+        # 探店靠「门店信息+口播文案」拼成 prompt，模型必须带 prompt 字段才能提交
+        return model.get("type") == "video" and "referenceImages" in types and "prompt" in types and "prompt" in keys
     if module == "avatar":
         return model.get("type") == "video" and "source_video_url" in keys and "source_audio_url" in keys
     if module == "bokuan":
-        return model.get("type") == "video" and "referenceVideo" in types and "referenceImages" in types
+        return (model.get("type") == "video" and "referenceVideo" in types
+                and "referenceImages" in types and "prompt" in keys)
     return False
 
 
@@ -978,15 +1079,20 @@ def refresh_work(work_id: str, user_id: str | None = None) -> dict[str, Any]:
             _fail_work(work_id, "上游任务完成但未返回成片地址，费用已退回")
             return _serialize_work(_work_row(work_id))
         files = _mirror_files(w, urls)
+        try:
+            cost_points = max(0.0, float(task.get("chargePoints") or 0))
+        except (TypeError, ValueError):
+            cost_points = 0.0
+        cost_cents = _cost_cents_for(cost_points)
         with store.tx() as conn:
             cur = conn.execute("SELECT status FROM works WHERE id=?", (work_id,)).fetchone()
             if cur is not None and cur["status"] in ("queued", "running"):
                 conn.execute(
-                    "UPDATE works SET status='succeeded', files_json=?, result_json=?, updated_at=? WHERE id=?",
+                    "UPDATE works SET status='succeeded', files_json=?, result_json=?, cost_points=?, cost_cents=?, updated_at=? WHERE id=?",
                     (
                         json.dumps(files, ensure_ascii=False),
                         json.dumps({"urls": urls, "chargePoints": task.get("chargePoints")}, ensure_ascii=False),
-                        store.now_iso(), work_id,
+                        cost_points, cost_cents, store.now_iso(), work_id,
                     ),
                 )
                 _settle_usage(conn, w["usage_id"])
@@ -1241,12 +1347,167 @@ def admin_overview() -> dict[str, Any]:
         works = conn.execute("SELECT COUNT(*) FROM works").fetchone()[0]
         unused_codes = conn.execute("SELECT COUNT(*) FROM activation_codes WHERE status='unused'").fetchone()[0]
         unused_redeem = conn.execute("SELECT COUNT(*) FROM redeem_codes WHERE status='unused'").fetchone()[0]
+        cost_row = conn.execute(
+            "SELECT COALESCE(SUM(cost_cents),0) AS c, COALESCE(SUM(cost_points),0) AS p FROM works WHERE status='succeeded'"
+        ).fetchone()
+        succeeded_works = conn.execute("SELECT COUNT(*) FROM works WHERE status='succeeded'").fetchone()[0]
+        costed_works = conn.execute("SELECT COUNT(*) FROM works WHERE status='succeeded' AND cost_points>0").fetchone()[0]
+    cost_cents = int(cost_row["c"])
+    consumed_cents = int(consumed)
+    acc = admin_upstream_account()
     return {
         "users": int(users), "activeUsers": int(active_users), "totalBalanceCents": int(total_bal),
-        "totalRechargedCents": int(recharged), "totalConsumedCents": int(consumed),
+        "totalRechargedCents": int(recharged), "totalConsumedCents": consumed_cents,
         "pendingOrders": int(pending_orders), "works": int(works),
         "unusedActivationCodes": int(unused_codes), "unusedRedeemCodes": int(unused_redeem),
+        # 上游成本 / 毛利（差价模式）
+        "upstreamCostCents": cost_cents,
+        "upstreamCostPoints": round(float(cost_row["p"]), 4),
+        "grossProfitCents": consumed_cents - cost_cents,
+        "succeededWorks": int(succeeded_works),
+        "costedWorks": int(costed_works),
+        "pointPrice": acc["pointPrice"],
+        "upstreamBalance": acc["balance"],
+        "lowBalance": acc["lowBalance"],
+        "lowBalancePoints": acc["lowBalancePoints"],
     }
+
+
+# ======================================================================
+# 上游账户（熊猫积分余额 / 成本单价 / 低余额预警）
+# ======================================================================
+_BALANCE_TTL = 120.0
+
+
+def _low_balance_threshold() -> float:
+    try:
+        v = float(str(store.get_setting("upstream_low_balance", "") or "").strip())
+    except (ValueError, TypeError):
+        v = 0.0
+    return v if v > 0 else 0.0
+
+
+def _mask_token(tok: str) -> str:
+    t = str(tok or "").strip()
+    if not t:
+        return ""
+    if len(t) <= 12:
+        return t[:2] + "****"
+    return t[:6] + "****" + t[-4:]
+
+
+def _balance_now(force: bool = False) -> dict[str, Any]:
+    """查熊猫积分余额（带 120s 缓存；失败结果也缓存，避免后台页每次都等待超时）。"""
+    now = time.time()
+    if not force:
+        raw = store.get_setting("upstream_balance_cache", "")
+        if raw:
+            try:
+                c = json.loads(raw)
+                if isinstance(c, dict) and now - float(c.get("_ts") or 0) < _BALANCE_TTL:
+                    c = dict(c)
+                    c.pop("_ts", None)
+                    return c
+            except (ValueError, TypeError):
+                pass
+    if upstream.mode() == "mock":
+        res: dict[str, Any] = {"ok": True, "points": 10000.0, "fetchedAt": store.now_iso(), "error": "", "code": ""}
+    else:
+        tok = store.get_setting("panda_session_token", "").strip()
+        if not tok:
+            res = {"ok": False, "points": None, "fetchedAt": "", "error": "未配置熊猫网页登录令牌", "code": "no_token"}
+        elif tok.lower().startswith(("sk_", "sk-", "bearer sk_", "bearer sk-")):
+            res = {
+                "ok": False, "points": None, "fetchedAt": store.now_iso(),
+                "error": "当前保存的是熊猫 API Key（sk_ 开头），只能用于生成、不能查余额；请在 ggai.quantv.com 登录后复制 localStorage 里的 token（eyJ 开头）粘贴到「余额查询令牌」",
+                "code": "wrong_token",
+            }
+        else:
+            try:
+                pts = upstream.fetch_balance(tok)
+                res = {"ok": True, "points": pts, "fetchedAt": store.now_iso(), "error": "", "code": ""}
+            except UpstreamError as exc:
+                res = {
+                    "ok": False, "points": None, "fetchedAt": store.now_iso(),
+                    "error": exc.message or "查询余额失败",
+                    "code": "auth" if exc.status in (401, 403) else "error",
+                }
+            except Exception:  # noqa: BLE001
+                res = {"ok": False, "points": None, "fetchedAt": store.now_iso(), "error": "查询余额失败，请稍后重试", "code": "error"}
+    cache = dict(res)
+    cache["_ts"] = now
+    try:
+        store.set_setting("upstream_balance_cache", json.dumps(cache, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+    return res
+
+
+def admin_upstream_account(force_balance: bool = False) -> dict[str, Any]:
+    store.ensure_db()
+    bal = _balance_now(force=force_balance)
+    threshold = _low_balance_threshold()
+    tok = store.get_setting("panda_session_token", "").strip()
+    try:
+        low = bool(bal.get("ok") and bal.get("points") is not None and threshold > 0 and float(bal["points"]) < threshold)
+    except (TypeError, ValueError):
+        low = False
+    return {
+        "balance": bal,
+        "lowBalance": low,
+        "lowBalancePoints": threshold,
+        "pointPrice": _point_price_per_100(),
+        "hasToken": bool(tok),
+        "tokenMasked": _mask_token(tok),
+        "upstreamMode": upstream.mode(),
+    }
+
+
+def _recalc_works_cost() -> None:
+    price = _point_price_per_100()
+    with store.tx() as conn:
+        conn.execute(
+            "UPDATE works SET cost_cents = CAST(ROUND(cost_points * ?) AS INTEGER) WHERE cost_points > 0",
+            (price,),
+        )
+
+
+def admin_save_upstream_account(data: dict[str, Any]) -> dict[str, Any]:
+    store.ensure_db()
+    changed_cost = False
+    if "pointPrice" in data:
+        try:
+            price = float(data.get("pointPrice") or 0)
+        except (ValueError, TypeError) as exc:
+            raise PlatformError(400, "积分成本单价必须是数字") from exc
+        if price < 0 or price > 100000:
+            raise PlatformError(400, "积分成本单价不合法")
+        store.set_setting("upstream_point_price", "" if price == 0 else ("%g" % price))
+        changed_cost = True
+    if "lowBalancePoints" in data:
+        try:
+            th = float(data.get("lowBalancePoints") or 0)
+        except (ValueError, TypeError) as exc:
+            raise PlatformError(400, "预警阈值必须是数字") from exc
+        if th < 0:
+            raise PlatformError(400, "预警阈值不能为负数")
+        store.set_setting("upstream_low_balance", "%g" % th)
+    if data.get("clearToken"):
+        store.set_setting("panda_session_token", "")
+        store.set_setting("upstream_balance_cache", "")
+    elif str(data.get("sessionToken") or "").strip():
+        tok = str(data.get("sessionToken")).strip()
+        if tok.lower().startswith("bearer "):
+            tok = tok[7:].strip()
+        if tok.lower().startswith(("sk_", "sk-")):
+            raise PlatformError(400, "这是熊猫 API Key（sk_ 开头），只能用于生成、不能查余额；请填网页登录后的 token（eyJ 开头，在 ggai.quantv.com 登录后从 localStorage 的 token 复制）")
+        if len(tok) < 20:
+            raise PlatformError(400, "登录令牌看起来不完整，请粘贴完整令牌")
+        store.set_setting("panda_session_token", tok)
+        store.set_setting("upstream_balance_cache", "")
+    if changed_cost:
+        _recalc_works_cost()
+    return admin_upstream_account()
 
 
 def admin_create_codes(count: int = 1, plan: str = "standard", note: str = "", created_by: str = "admin") -> list[dict[str, Any]]:
@@ -1358,6 +1619,18 @@ def admin_set_user_status(user_id: str, status: str) -> dict[str, Any]:
         conn.execute("UPDATE users SET status=? WHERE id=?", (status, user_id))
         if status == "disabled":
             conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+    return {"ok": True}
+
+
+def admin_unbind_machine(user_id: str) -> dict[str, Any]:
+    """运营解绑设备：清空机器码并注销全部会话，客户换机后可用激活码+密码重新绑定。"""
+    store.ensure_db()
+    with store.tx() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        if row is None:
+            raise PlatformError(404, "账号不存在")
+        conn.execute("UPDATE users SET machine_code='' WHERE id=?", (user_id,))
+        conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
     return {"ok": True}
 
 
@@ -1590,15 +1863,62 @@ def admin_delete_upstream_key(key_id: int) -> dict[str, Any]:
     return {"ok": True}
 
 
+MAX_PAYMENT_QRS = 9
+
+
+def _qr_url(qid: str, fname: str) -> str:
+    return "/api/platform/recharge/qr/" + qid + "?v=" + fname
+
+
+def _qr_list() -> list[dict[str, str]]:
+    """收款码列表（支持多张）：[{id, file}]；兼容旧版单张 payment_qr 设置。"""
+    items: list[dict[str, str]] = []
+    raw = store.get_setting("payment_qrs", "").strip()
+    if raw:
+        try:
+            arr = json.loads(raw)
+        except (ValueError, TypeError):
+            arr = []
+        if isinstance(arr, list):
+            for it in arr:
+                if not isinstance(it, dict) or not it.get("id") or not it.get("file"):
+                    continue
+                fname = str(it["file"])
+                if "/" in fname or "\\" in fname or ".." in fname:
+                    continue
+                qid = re.sub(r"[^a-zA-Z0-9_-]", "", str(it["id"]))
+                if qid:
+                    items.append({"id": qid, "file": fname})
+    if not items:
+        legacy = store.get_setting("payment_qr", "").strip()
+        if legacy and "/" not in legacy and "\\" not in legacy and ".." not in legacy:
+            items = [{"id": "legacy", "file": legacy}]
+    root = store.platform_root()
+    return [it for it in items if (root / it["file"]).is_file()]
+
+
+def _qr_public(items: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [{"id": it["id"], "url": _qr_url(it["id"], it["file"])} for it in items]
+
+
+def _save_qr_list(items: list[dict[str, str]]) -> None:
+    store.set_setting("payment_qrs", json.dumps(items, ensure_ascii=False))
+    # 旧字段保留第一张文件名，兼容老客户端与 public_config 的缓存版本号
+    store.set_setting("payment_qr", items[0]["file"] if items else "")
+
+
 def admin_get_settings() -> dict[str, Any]:
     store.ensure_db()
-    data = store.get_settings(store.DEFAULT_ADMIN_SETTINGS_KEYS)
+    data = store.get_settings(("platform_name", "recharge_info", "payment_accounts"))
+    qrs = _qr_list()
     return {
         "platformName": data.get("platform_name", ""),
         "rechargeInfo": data.get("recharge_info", ""),
         "paymentAccounts": data.get("payment_accounts", ""),
-        "hasQr": bool(data.get("payment_qr")),
-        "qrVersion": data.get("payment_qr", ""),
+        "hasQr": bool(qrs),
+        "qrVersion": qrs[0]["file"] if qrs else "",
+        "qrs": _qr_public(qrs),
+        "maxQrs": MAX_PAYMENT_QRS,
     }
 
 
@@ -1612,53 +1932,94 @@ def admin_save_settings(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def admin_set_payment_qr(image_bytes: bytes, content_type: str) -> dict[str, Any]:
+    """上传一张收款码（追加到列表，最多 MAX_PAYMENT_QRS 张）。"""
     store.ensure_db()
     if not image_bytes:
         raise PlatformError(400, "请选择收款码图片")
     if len(image_bytes) > 5 * 1024 * 1024:
         raise PlatformError(413, "收款码图片不能超过 5MB")
+    items = _qr_list()
+    if len(items) >= MAX_PAYMENT_QRS:
+        raise PlatformError(400, "最多上传 %d 张收款码图片，请先删除不用的" % MAX_PAYMENT_QRS)
     ext = ".png"
-    if "jpeg" in (content_type or "") or "jpg" in (content_type or ""):
+    ct = (content_type or "").lower()
+    if "jpeg" in ct or "jpg" in ct:
         ext = ".jpg"
-    elif "webp" in (content_type or ""):
+    elif "webp" in ct:
         ext = ".webp"
     root = store.platform_root()
     root.mkdir(parents=True, exist_ok=True)
-    for old in ("payment_qr.png", "payment_qr.jpg", "payment_qr.webp"):
-        try:
-            (root / old).unlink()
-        except OSError:
-            pass
-    fname = "payment_qr" + ext
+    qid = secrets.token_hex(4)
+    fname = "payment_qr_%s%s" % (qid, ext)
     (root / fname).write_bytes(image_bytes)
-    store.set_setting("payment_qr", fname)
-    return {"ok": True}
+    items.append({"id": qid, "file": fname})
+    _save_qr_list(items)
+    return admin_get_settings()
+
+
+def admin_delete_payment_qr(qr_id: str) -> dict[str, Any]:
+    store.ensure_db()
+    qid = str(qr_id or "").strip()
+    items = _qr_list()
+    keep = [it for it in items if it["id"] != qid]
+    if len(keep) == len(items):
+        raise PlatformError(404, "收款码不存在或已删除")
+    _save_qr_list(keep)
+    kept_files = {it["file"] for it in keep}
+    for it in items:
+        if it["id"] == qid and it["file"] not in kept_files:
+            try:
+                (store.platform_root() / it["file"]).unlink()
+            except OSError:
+                pass
+    return admin_get_settings()
 
 
 def payment_qr_file() -> Path | None:
-    store.ensure_db()
-    name = store.get_setting("payment_qr", "")
-    if not name or "/" in name or "\\" in name or ".." in name:
+    """兼容旧接口：返回第一张收款码。"""
+    items = _qr_list()
+    if not items:
         return None
-    p = store.platform_root() / name
+    p = store.platform_root() / items[0]["file"]
     return p if p.is_file() else None
+
+
+def payment_qr_file_by_id(qr_id: str) -> Path | None:
+    qid = str(qr_id or "").strip()
+    for it in _qr_list():
+        if it["id"] == qid:
+            p = store.platform_root() / it["file"]
+            return p if p.is_file() else None
+    return None
+
+
+def qr_media_type(path: Path) -> str:
+    return {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }.get(path.suffix.lower(), "application/octet-stream")
 
 
 def public_config() -> dict[str, Any]:
     """门户公开配置（未登录可读）。"""
     store.ensure_db()
+    items = _qr_list()
     return {
         "platformName": store.get_setting("platform_name", "AI 创作平台"),
         "modules": [{"key": k, "label": MODULES[k]} for k in MODULE_ORDER],
-        "qrVersion": store.get_setting("payment_qr", ""),
+        "qrVersion": items[0]["file"] if items else "",
     }
 
 
 def recharge_info(user_id: str) -> dict[str, Any]:
-    data = store.get_settings(("recharge_info", "payment_accounts", "payment_qr"))
+    data = store.get_settings(("recharge_info", "payment_accounts"))
+    pub = _qr_public(_qr_list())
     return {
         "rechargeInfo": data.get("recharge_info", ""),
         "paymentAccounts": data.get("payment_accounts", ""),
-        "hasQr": bool(data.get("payment_qr")),
-        "qrUrl": ("/api/platform/recharge/qr?v=" + data.get("payment_qr", "")) if data.get("payment_qr") else "",
+        "hasQr": bool(pub),
+        "qrUrl": pub[0]["url"] if pub else "",
+        "qrs": pub,
     }

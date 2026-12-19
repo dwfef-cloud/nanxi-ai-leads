@@ -245,6 +245,32 @@ def _pair(cfg: dict, low: str, high: str, default: tuple[float, float]) -> tuple
     return (min(lo, hi), max(lo, hi))
 
 
+def _own_work_stay_ms(cfg: dict) -> tuple[int, int]:
+    """自己作品评论区「每篇停留」随机区间（毫秒）。
+
+    页面可设 ownWorkStayMin / ownWorkStayMax（秒，0 表示不停留）；
+    旧配置没有这两个字段时给默认 10–20 秒，别让壳侧读评论切得太快像脚本。
+    """
+    defaults = (10.0, 20.0)
+
+    def sec(key: str, fallback: float) -> float:
+        raw = cfg.get(key) if isinstance(cfg, dict) else None
+        if raw is None or raw == "":
+            return fallback
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return fallback
+        if value != value:  # NaN
+            return fallback
+        return min(120.0, max(0.0, value))
+
+    lo = sec("ownWorkStayMin", defaults[0])
+    hi = sec("ownWorkStayMax", defaults[1])
+    lo, hi = min(lo, hi), max(lo, hi)
+    return int(round(lo * 1000)), int(round(hi * 1000))
+
+
 def _enabled(cfg: dict, key: str, default: bool = False) -> bool:
     value = cfg.get(key)
     if value is None:
@@ -751,6 +777,10 @@ def run(db_path, rec: dict, ctx) -> None:
                      f"间隔 {int(interval)}-{int(interval_hi)} 秒，"
                      f"{'不限轮数' if not max_cycles else str(max_cycles) + ' 轮'}，"
                      f"通知回溯 {int(lookback // 60)} 分钟（按配置，私信不受该窗口限制）")
+    if comment_actions or reply_actions:
+        stay_lo, stay_hi = _own_work_stay_ms(cfg)
+        runners.log(ctx, f"自己作品评论区：每轮最多读 {COMMENT_VIDEOS_PER_PASS} 篇，"
+                         f"每篇停留 {stay_lo / 1000:g}-{stay_hi / 1000:g} 秒")
     if notice_actions:
         # 事件源是顶栏「通知」弹层（2026-11-18 真机实证：/notifications 页面 404，
         # 但弹层里「XX 关注了你 / 赞了你的作品」都在，且每行都带 /user/<sec_uid> 锚点）。
@@ -1419,13 +1449,17 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
         return {"scanned": 0, "acted": 0}
     urls = [str(w["url"]) for w in works[:COMMENT_VIDEOS_PER_PASS]]
     minutes = int(max(1, min(60 * 24 * 60, lookback // 60)))   # 最多 60 天
+    # 每篇自己作品看评论时的停留：页面可设（秒随机区间），由壳侧逐篇等待后再切下一条。
+    stay_lo, stay_hi = _own_work_stay_ms(cfg)
     # 时间窗口一律在后端判定：页面的年龄解析不认「11月05日 20:42」这种绝对日期，
     # 会让整批评论被当成「时间无法确认」丢掉（真机踩过）。
     res = browser.execute({"type": "read-comments", "accountId": account_id,
                            "videoUrls": urls, "limit": COMMENT_LIMIT_PER_VIDEO,
-                           "commentWindowMinutes": 0},
+                           "commentWindowMinutes": 0,
+                           "ownWorkDwellMinMs": stay_lo, "ownWorkDwellMaxMs": stay_hi},
                           db_path=db_path, account_id=account_id, log=_log_cb(ctx),
-                          stop_check=ctx.stop.is_set, timeout=300.0)
+                          stop_check=ctx.stop.is_set,
+                          timeout=300.0 + len(urls) * (stay_hi / 1000.0 + 20.0))
     if not res.get("ok"):
         runners.log(ctx, f"读取作品评论失败：{res.get('error') or '未知原因'}", "warn")
         return {"scanned": 0, "acted": 0}
@@ -1606,12 +1640,15 @@ def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
         runners.log(ctx, "没读到自己作品列表，本轮跳过评论回复", "warn")
         return {"scanned": 0, "acted": 0}
     urls = [str(w["url"]) for w in works[:COMMENT_VIDEOS_PER_PASS]]
+    stay_lo, stay_hi = _own_work_stay_ms(cfg)
     # 时间窗口一律在后端判：页面那套年龄解析不认「11月05日 20:42」这种绝对日期。
     res = browser.execute({"type": "read-comments", "accountId": account_id,
                            "videoUrls": urls, "limit": REPLY_LIMIT_PER_VIDEO,
-                           "expandSubComments": True, "commentWindowMinutes": 0},
+                           "expandSubComments": True, "commentWindowMinutes": 0,
+                           "ownWorkDwellMinMs": stay_lo, "ownWorkDwellMaxMs": stay_hi},
                           db_path=db_path, account_id=account_id, log=_log_cb(ctx),
-                          stop_check=ctx.stop.is_set, timeout=300.0)
+                          stop_check=ctx.stop.is_set,
+                          timeout=300.0 + len(urls) * (stay_hi / 1000.0 + 20.0))
     if not res.get("ok"):
         runners.log(ctx, f"读取作品评论区失败：{res.get('error') or '未知原因'}", "warn")
         return {"scanned": 0, "acted": 0}

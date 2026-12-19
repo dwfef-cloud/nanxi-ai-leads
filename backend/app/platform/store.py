@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -100,6 +101,7 @@ CREATE TABLE IF NOT EXISTS users (
     salt          TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     status        TEXT NOT NULL DEFAULT 'active',  -- active / disabled
+    machine_code  TEXT NOT NULL DEFAULT '',        -- 绑定机器码（一台电脑只能对应一个激活码）
     created_at    TEXT NOT NULL,
     last_login_at TEXT
 );
@@ -157,6 +159,8 @@ CREATE TABLE IF NOT EXISTS works (
     result_json      TEXT NOT NULL DEFAULT '{}',
     files_json       TEXT NOT NULL DEFAULT '[]',
     amount_cents     INTEGER NOT NULL DEFAULT 0,
+    cost_points      REAL NOT NULL DEFAULT 0,      -- 上游（熊猫）实际扣的积分 chargePoints
+    cost_cents       INTEGER NOT NULL DEFAULT 0,   -- 上游成本（分），按积分成本单价折算
     usage_id         TEXT NOT NULL DEFAULT '',
     error            TEXT NOT NULL DEFAULT '',
     batch_id         TEXT NOT NULL DEFAULT '',
@@ -269,7 +273,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "platform_name": "红豆铺 AI 创作平台",
     "recharge_info": "请选择充值套餐后生成订单，按订单金额转账到下方收款方式，并在订单里填写转账备注/凭证号；运营确认到账后余额自动到账。",
     "payment_qr": "",
+    "payment_qrs": "",               # 多张收款码：[{id,file}] JSON（兼容旧版单张 payment_qr）
     "payment_accounts": "",
+    # 上游（熊猫）成本与余额监控
+    "upstream_point_price": "",      # 积分成本单价：元 / 100 积分（按 VIP 实付价折算）
+    "upstream_low_balance": "1000",  # 低余额预警阈值（积分）
+    "panda_session_token": "",       # 熊猫网页端登录令牌（仅用于查余额，只存服务端）
+    "upstream_balance_cache": "",    # 最近一次余额查询结果缓存（JSON）
 }
 
 DEFAULT_ADMIN_SETTINGS_KEYS = ("platform_name", "recharge_info", "payment_qr", "payment_accounts")
@@ -294,6 +304,46 @@ def _seed(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """老库补列：users.machine_code（机器码绑定）与一机一码唯一索引；works 成本两列 + 历史回填。"""
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "machine_code" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN machine_code TEXT NOT NULL DEFAULT ''")
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_machine"
+            " ON users(machine_code) WHERE machine_code <> ''"
+        )
+    except sqlite3.IntegrityError:
+        # 历史脏数据（同一机器多账号）不阻塞启动；绑定时业务层仍会拦截
+        pass
+    wcols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(works)").fetchall()}
+    if "cost_points" not in wcols:
+        conn.execute("ALTER TABLE works ADD COLUMN cost_points REAL NOT NULL DEFAULT 0")
+    if "cost_cents" not in wcols:
+        conn.execute("ALTER TABLE works ADD COLUMN cost_cents INTEGER NOT NULL DEFAULT 0")
+    # 历史已成功作品：从 result_json.chargePoints 回填上游积分与成本
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key='upstream_point_price'").fetchone()
+        price = float(row[0]) if row is not None and str(row[0]).strip() else 0.0
+    except (sqlite3.Error, ValueError, TypeError):
+        price = 0.0
+    rows = conn.execute(
+        "SELECT id, result_json FROM works WHERE status='succeeded' AND cost_points<=0 AND result_json LIKE '%chargePoints%'"
+    ).fetchall()
+    for r in rows:
+        try:
+            obj = json.loads(r["result_json"] or "{}")
+            pts = float(obj.get("chargePoints") or 0)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if pts > 0:
+            conn.execute(
+                "UPDATE works SET cost_points=?, cost_cents=? WHERE id=?",
+                (pts, int(round(pts * price)) if price > 0 else 0, r["id"]),
+            )
+
+
 def ensure_db() -> None:
     """建表 + 种子（按库路径幂等，只跑一次）。"""
     path_key = str(db_path())
@@ -306,6 +356,7 @@ def ensure_db() -> None:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            _migrate(conn)
             conn.execute("BEGIN IMMEDIATE")
             _seed(conn)
             conn.execute("COMMIT")

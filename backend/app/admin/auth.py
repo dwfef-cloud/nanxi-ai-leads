@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
@@ -30,6 +31,32 @@ LOCK_SECONDS = 60
 _LOCK = threading.RLock()
 _SESSIONS: dict[str, float] = {}
 _FAILS: dict[str, tuple[int, float]] = {}
+
+
+# ---------- 免密登录（本机） ----------
+def _is_loopback(host: str | None) -> bool:
+    h = (host or "").strip()
+    if h == "testclient":  # Starlette TestClient 的合成来源
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def auto_login_allowed(client_host: str | None, forwarded_for: str = "") -> bool:
+    """免密登录放行判断。
+
+    默认只放行「本机回环直连」：本机桌面软件 / 本机浏览器打开运营后台无需口令。
+    · 经本机反向代理转发的远端请求（X-Forwarded-For 含非回环地址）一律拒绝；
+    · 如确需局域网 / 远端也免密（自担风险），显式设 ADMIN_FREE_LOGIN=1。
+    """
+    if os.getenv("ADMIN_FREE_LOGIN", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    if not _is_loopback(client_host):
+        return False
+    hops = [h.strip() for h in (forwarded_for or "").split(",") if h.strip()]
+    return all(_is_loopback(h) for h in hops)
 
 
 # ---------- 口令 ----------

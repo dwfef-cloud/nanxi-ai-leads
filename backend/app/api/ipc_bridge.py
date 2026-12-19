@@ -753,6 +753,10 @@ def _bf_stop(payload: Any) -> dict:
     return _batch_follow().stop_batch(DB_PATH, payload)
 
 
+def _bf_stop_account(payload: Any) -> dict:
+    return _batch_follow().stop_batch_account(DB_PATH, payload)
+
+
 # ---- 养号安全暂停（#38/#39：「处理后继续」此前打到一个未注册的通道，必报错） ----
 def _nurture_safety_resume(payload: Any) -> dict:
     from app.runtime import nurture_safety
@@ -856,6 +860,13 @@ def _reconcile_leadgen_records(records: dict[str, dict]) -> dict[str, dict]:
     from app.execution.live_workflow import preparing_records
     live.update(r["taskId"] for r in preparing_records())
     live.update(comment_likes.service(DB_PATH).active())
+    try:
+        # 吞评检测等 entity 运行时在 registry 里，不在 task_runner：
+        # 漏掉会把正在跑的吞评任务误判成「stale running」在列表里写成已停止。
+        from app.runtime import registry as _registry
+        live.update(_registry.active_ids("entity"))
+    except Exception:  # noqa: BLE001
+        pass
     # Service initialization may recover an interrupted simulation after these
     # records were loaded. Keep its durable recovery status instead of rewriting
     # the stale in-memory copy as a generic stopped task.
@@ -966,6 +977,16 @@ def _tasks(kind: str) -> Callable[[dict], list[dict]]:
             for rec in records.values():
                 if rec.get("reviewedAccounts"):
                     continue  # 该流程已按账号状态独立汇总
+                cfg_snapshot = rec.get("configSnapshot")
+                if isinstance(cfg_snapshot, Mapping):
+                    try:
+                        from app.runtime import visibility as _vis_mod
+                        if _vis_mod.is_visibility_config(dict(cfg_snapshot)):
+                            # 吞评检测统计含嵌套 visibilityAccounts / visibilitySampleCounts，
+                            # 数值聚合会把它们冲掉，任务卡就只剩「等待检测结果」。
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
                 total_stats = _aggregate_run_stats(rec.get("runs") or [])
                 if total_stats:
                     rec["stats"] = total_stats
@@ -1059,15 +1080,35 @@ def _tasks(kind: str) -> Callable[[dict], list[dict]]:
 
 
 def _task_detail(args: dict) -> dict:
-    task_id = str(args.get("id") or "")
+    task_id = str(args.get("id") or args.get("taskId") or "")
     task = None
-    if task_id and _table_exists("crawl_tasks"):
-        row = _one("SELECT * FROM crawl_tasks WHERE id=?", (task_id,))
-        if row:
-            task = _task_shape(row, source_table="crawl_tasks")
-    if task is None:
-        first = _tasks("leadgen")({})
-        task = first[0] if first else None
+    if task_id:
+        # 吞评检测 / 评论获客 / 评论点赞 的壳任务记录存在记录仓（entityKind=entity），
+        # crawl_tasks 里没有行；以前落到「第一条 leadgen 任务」，详情页拿到别人。
+        try:
+            record = leadgen_pools.load_records(DB_PATH).get(task_id)
+        except sqlite3.Error:
+            record = None
+        if isinstance(record, Mapping):
+            try:
+                task = _reconcile_leadgen_records({task_id: dict(record)})[task_id]
+            except Exception:  # noqa: BLE001
+                task = dict(record)
+        elif _table_exists("crawl_tasks"):
+            row = _one("SELECT * FROM crawl_tasks WHERE id=?", (task_id,))
+            if row:
+                task = _task_shape(row, source_table="crawl_tasks")
+        if task is None:
+            # 监控/养号/发布任务在 tasks.payload
+            for _kind in ("monitor", "warmup", "publish"):
+                rec = task_store.get_task(DB_PATH, _kind, task_id)
+                if isinstance(rec, Mapping):
+                    task = dict(rec)
+                    break
+    else:
+        _tid = args.get("taskId") or args.get("id")
+        if _tid:
+            return _task_detail({**args, "id": _tid})
     leads = _rows(
         "SELECT * FROM leads WHERE source_task_id=? ORDER BY created_at DESC LIMIT 12", (task_id,)
     ) if task_id else []
@@ -1841,7 +1882,20 @@ def _start_comment_like_live(payload: dict) -> dict:
     record = leadgen_pools.load_records(DB_PATH).get(task)
     if not record or not comment_likes.is_like_record(record):
         return {"success": False, "error": "请先保存有效的评论点赞任务"}
-    return comment_likes.service(DB_PATH).start(record, mode="live")
+    res = comment_likes.service(DB_PATH).start(record, mode="live")
+    if res.get("success"):
+        _notify_entity_windows()
+        try:
+            windows = _entity_live_windows()
+            if windows:
+                event_bus.publish("entity-leadgen-open-live-preview", {
+                    "viewKeys": [w["viewKey"] for w in windows],
+                    "accountIds": [w["accountId"] for w in windows],
+                    "taskIds": [w["taskId"] for w in windows],
+                })
+        except Exception:  # noqa: BLE001
+            pass
+    return res
 
 
 # --- 评论获客运行时资源池（关键词 / 话题 / 指定视频） -----------------------
@@ -2210,7 +2264,26 @@ def _save_task(kind: str) -> Callable[[Any], dict]:
             rec = rec["taskRecord"]
         if not isinstance(rec, Mapping):
             return {"success": False, "error": "任务数据格式不正确"}
-        return task_store.save_task(DB_PATH, kind, dict(rec))
+        rec = dict(rec)
+        # 自动回复落库前把运行账号收敛到 accounts 表里真实存在的抖音账号：
+        # 失效的旧账号 id 直接拒绝并说人话，不留一个永远跑不起来的脏任务。
+        if kind == "warmup":
+            from app.runtime import runners
+
+            cfg = runners.task_config(rec)
+            if runners.is_auto_reply_config(cfg):
+                raw_sel = cfg.get("selectedAccounts")
+                sel = raw_sel if isinstance(raw_sel, list) else []
+                valid = runners.existing_account_ids(DB_PATH, sel, platform="douyin")
+                if valid is not None:
+                    if sel and not valid:
+                        return {"success": False,
+                                "error": "所选运行账号已失效或未登录，请重新选择已登录的 DY 账号"}
+                    if valid and len(valid) != len(sel):
+                        fixed = dict(cfg)
+                        fixed["selectedAccounts"] = valid
+                        rec["configSnapshot"] = fixed
+        return task_store.save_task(DB_PATH, kind, rec)
     return build
 
 
@@ -2771,6 +2844,8 @@ _RAW_ARGS_CHANNELS = frozenset({
     "set-ui-zoom-factor", "set-use-system-proxy", "set-all-views-muted",
     "set-background-preview-auto-close", "set-manual-link-open-mode",
     "set-hardware-acceleration", "set-auto-cache-cleanup",
+    # 评论配图读取：入参是图片路径字符串（不是对象），_arg 会丢成 {}
+    "read-comment-image",
 })
 
 
@@ -4141,6 +4216,8 @@ def _rt_start(kind: str) -> Callable[[Any], dict]:
             return {"success": False, "alreadyRunning": False,
                     "error": res.get("error") or "启动失败",
                     "noEngine": bool(res.get("noEngine")), "busy": bool(res.get("busy"))}
+        if kind == "entity":
+            _notify_entity_windows()
 
         back = dict(record)
         back.update({"success": True, "status": "running",
@@ -4185,6 +4262,8 @@ def _rt_stop(kind: str) -> Callable[[Any], dict]:
                 _rt_mark_stopped(kind, tid, str(args.get("stopContext") or ""))
                 results.append({"taskId": tid, "success": True,
                                 "stopped": out.get("stopped", 0)})
+            if kind == "entity":
+                _notify_entity_windows()
             return {"success": True, "results": results, "count": len(results)}
 
         task_id = str(args.get("taskId") or record.get("id") or "").strip()
@@ -4192,6 +4271,8 @@ def _rt_stop(kind: str) -> Callable[[Any], dict]:
             return {"success": False, "error": "缺少 taskId"}
         out = registry.stop(DB_PATH, kind, task_id)
         _rt_mark_stopped(kind, task_id, str(args.get("stopContext") or ""))
+        if kind == "entity":
+            _notify_entity_windows()
         return {"success": True, "taskId": task_id, "stopped": out.get("stopped", 0),
                 "note": out.get("note") or "已下发停止"}
     return build
@@ -4281,21 +4362,490 @@ _LIVE_PREVIEW_KIND = {
 }
 
 
+# --------------------------------------------------------------------------
+# 吞评检测 / 评论获客 / 评论点赞 页面共用的实况窗口与配置写入通道
+# （此前未注册：点击「实况画面」「保存配置」「带入评论点赞」全部返回「功能未开通」）
+# --------------------------------------------------------------------------
+def _entity_live_windows(account_id: str = "") -> list[dict]:
+    """当前真正在跑的实体类任务窗口清单（与实况大屏 viewKey=entity_<账号> 同口径）。
+
+    来源：registry（吞评检测/线索采集运行时）、task_runner（评论获客）、
+    comment_likes 实时点赞（dashboard 里 mode=live 且未结束的运行）。
+    只认真线程/真实服务状态，不拿库里状态为 running 的旧行充数。
+    """
+    from app.api import task_runner
+    from app.runtime import registry
+
+    wanted = str(account_id or "").strip()
+    rows: list[dict] = []
+    seen: set[str] = set()
+
+    def add(acc: Any, task_id: Any, source: str) -> None:
+        acc_id = str(acc or "").strip()
+        if not acc_id or acc_id in {"default", "anonymous"}:
+            return
+        if wanted and acc_id != wanted:
+            return
+        view_key = f"entity_{acc_id}"
+        if view_key in seen:
+            return
+        seen.add(view_key)
+        rows.append({"viewKey": view_key, "accountId": acc_id,
+                     "taskId": str(task_id or ""), "source": source})
+
+    try:
+        for item in registry.active("entity"):
+            add(item.get("accountId"), item.get("taskId"), "runtime")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for item in task_runner.active_records():
+            add(item.get("accountId"), item.get("taskId"), "leadgen")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for item in comment_likes.service(DB_PATH).dashboard():
+            if item.get("isSessionFinished") or str(item.get("mode") or "") != "live":
+                continue
+            add(item.get("accountId"), item.get("taskId"), "comment_like")
+    except Exception:  # noqa: BLE001
+        pass
+    return rows
+
+
+def _entity_live_view_keys(account_id: str = "") -> list[str]:
+    return [w["viewKey"] for w in _entity_live_windows(account_id)]
+
+
+def _notify_entity_windows() -> None:
+    """把最新实况窗口键推给大屏/任务页（空数组也要推，卡片才能及时收起）。"""
+    try:
+        event_bus.publish("entity-leadgen-monitor-windows-changed",
+                          _entity_live_view_keys())
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _show_entity_leadgen_monitor(payload: Any) -> dict:
+    """打开实况画面：只有确实存在运行中的实体任务窗口才成功，否则如实拒绝。"""
+    data = payload if isinstance(payload, Mapping) else {}
+    account_id = str(data.get("accountId") or "").strip()
+    windows = _entity_live_windows(account_id)
+    if not windows:
+        return {"success": False,
+                "error": ("账号窗口准备中，请稍后查看" if account_id
+                          else "暂无运行窗口可查看")}
+    view_keys = [w["viewKey"] for w in windows]
+    try:
+        _notify_entity_windows()
+        event_bus.publish("entity-leadgen-open-live-preview", {
+            "viewKeys": view_keys,
+            "accountIds": [w["accountId"] for w in windows],
+            "taskIds": [w["taskId"] for w in windows],
+        })
+    except Exception:  # noqa: BLE001
+        pass
+    return {"success": True, "viewKeys": view_keys,
+            "accountIds": [w["accountId"] for w in windows], "windows": windows}
+
+
+def _hide_entity_leadgen_monitor(payload: Any) -> dict:
+    """收起实况画面：幂等成功，并通知页面/大屏移除当前实况预览。"""
+    data = payload if isinstance(payload, Mapping) else {}
+    account_id = str(data.get("accountId") or "").strip()
+    try:
+        event_bus.publish("entity-leadgen-monitor-hidden", {})
+        event_bus.publish("entity-leadgen-close-live-preview", {
+            "viewKeys": _entity_live_view_keys(account_id),
+        })
+    except Exception:  # noqa: BLE001
+        pass
+    return {"success": True}
+
+
+def _update_entity_leadgen_task(payload: Any) -> dict:
+    """更新实体任务记录（配置弹窗保存 name/configSnapshot，或停止后回写状态）。"""
+    data = payload if isinstance(payload, Mapping) else {}
+    task_id = str(data.get("id") or data.get("taskId") or "").strip()
+    if not task_id:
+        return {"success": False, "error": "缺少任务 id"}
+    patch = data.get("patch")
+    if not isinstance(patch, Mapping):
+        return {"success": False, "error": "任务更新内容格式不正确"}
+    try:
+        existing = leadgen_pools.load_records(DB_PATH).get(task_id)
+    except sqlite3.Error:
+        existing = None
+    if not isinstance(existing, dict):
+        return {"success": False, "error": "任务不存在或已删除"}
+    clean_patch = task_store.clean(dict(patch))
+    if not isinstance(clean_patch, dict) or not clean_patch:
+        return {"success": True, "id": task_id}
+    if "configSnapshot" in clean_patch and isinstance(clean_patch.get("configSnapshot"), Mapping):
+        merged = {**existing, **clean_patch}
+        if comment_likes.is_like_record(merged):
+            svc = comment_likes.service(DB_PATH)
+            if task_id in svc.active():
+                return {"success": False, "error": "请先停止运行中的评论点赞任务再修改"}
+            try:
+                svc.validate(merged)
+            except (ValueError, TypeError, AttributeError) as exc:
+                return {"success": False, "error": str(exc)}
+    res = leadgen_pools.update_task_record(DB_PATH, task_id, clean_patch)
+    if res.get("error"):
+        return {"success": False, "error": res["error"]}
+    return {"success": True, "id": task_id}
+
+
+def _update_monitor_task(payload: Any) -> dict:
+    """监控任务配置/状态更新：落 tasks.payload 并返回整条记录（页面拿回执当任务用）。"""
+    data = payload if isinstance(payload, Mapping) else {}
+    task_id = str(data.get("id") or data.get("taskId") or "").strip()
+    if not task_id:
+        return {"success": False, "error": "缺少任务 id"}
+    patch = data.get("patch")
+    if not isinstance(patch, Mapping):
+        return {"success": False, "error": "任务更新内容格式不正确"}
+    existing = task_store.get_task(DB_PATH, "monitor", task_id)
+    if not isinstance(existing, dict):
+        return {"success": False, "error": "任务不存在或已删除"}
+    clean_patch = task_store.clean(dict(patch))
+    merged = {**existing, **clean_patch}
+    saved = task_store.save_task(DB_PATH, "monitor", merged)
+    if not saved.get("success"):
+        return {"success": False, "error": saved.get("error") or "保存失败"}
+    return {**merged, "success": True}
+
+
+def _candidate_match_for_lead(con: sqlite3.Connection, account: str, kind: str,
+                              content: str, video_url: str, names: dict) -> str:
+    """把一条吞评明细（目标账号+类型+正文+视频）解析回评论点赞候选 key。"""
+    if kind not in ("main", "reply", "profile"):
+        return ""
+    try:
+        want_url = comment_likes.video_url(video_url)
+    except ValueError:
+        return ""
+    want_text = comment_likes.normalized(content)
+    if not want_text:
+        return ""
+    aliases = comment_likes.account_aliases(con)
+    info = names.get(account) or {}
+    owner_name = str(info.get("nickname") or info.get("name") or account)
+    for item in comment_likes.local_candidate_items(con, account, aliases, [kind], owner_name):
+        if str(item.get("kind") or "") != kind:
+            continue
+        if str(item.get("videoUrl") or "") != want_url:
+            continue
+        if comment_likes.normalized(item.get("content")) == want_text:
+            return str(item.get("id") or "")
+    return ""
+
+
+def _select_from_visibility_leads(task_id: str, lead_ids: list) -> dict:
+    raw_ids: list[str] = []
+    for value in lead_ids:
+        lid = str(value or "").strip()
+        if lid and lid not in raw_ids:
+            raw_ids.append(lid)
+    if not raw_ids:
+        return {"success": False, "error": "请先勾选要带入的检测明细", "count": 0,
+                "ids": {}, "kinds": []}
+    if not _table_exists("leads"):
+        return {"success": False, "error": "所选评论记录已删除或变更，请到评论点赞重新选择",
+                "count": 0, "ids": {}, "kinds": []}
+    _ensure_visibility_columns_ready()
+    marks = ",".join("?" for _ in raw_ids)
+    where = ("id IN (%s) AND source IN ('entity_comment_visibility','comment_visibility')"
+             % marks)
+    params: list[Any] = list(raw_ids)
+    if task_id:
+        where += " AND source_task_id=?"
+        params.append(task_id)
+    rows = _rows(f"SELECT * FROM leads WHERE {where}", tuple(params))
+    by_id = {str(r.get("id") or ""): r for r in rows}
+    try:
+        from app.runtime import visibility as _visibility
+
+        svc = comment_likes.service(DB_PATH)
+        names = svc.accounts()
+        ids: dict[str, list[str]] = {}
+        kinds_used: set[str] = set()
+        with svc.connect() as con:
+            con.row_factory = sqlite3.Row
+            for lid in raw_ids:
+                row = by_id.get(lid)
+                if not row:
+                    continue
+                if str(row.get("visibility_cleanup") or "").strip().lower() == "deleted":
+                    continue
+                target = str(row.get("visibility_target_account") or "").strip()
+                kind = str(row.get("visibility_sample_kind") or "main").strip() or "main"
+                content = str(row.get("visibility_sample_content") or "").strip()
+                url = str(row.get("source_url") or "").strip()
+                if (not target or target not in names or kind not in _visibility.SAMPLE_KINDS
+                        or not content or not url):
+                    continue
+                cid = _candidate_match_for_lead(con, target, kind, content, url, names)
+                if not cid:
+                    continue
+                bucket = ids.setdefault(target, [])
+                if cid in bucket or len(bucket) >= 100:
+                    continue
+                bucket.append(cid)
+                kinds_used.add(kind)
+        ids = {acc: vals for acc, vals in ids.items() if vals}
+        total = sum(len(v) for v in ids.values())
+        if not total:
+            return {"success": False, "error": "所选评论记录已删除或变更，请到评论点赞重新选择",
+                    "count": 0, "ids": {}, "kinds": []}
+        if total > 100:
+            return {"success": False, "error": "每次最多带入 100 条评论样本", "count": total,
+                    "ids": {}, "kinds": []}
+        kinds = [k for k in _visibility.SAMPLE_KINDS if k in kinds_used]
+        return {"success": True, "count": total, "ids": ids, "kinds": kinds}
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        return {"success": False, "error": str(exc) or "读取检测明细失败",
+                "count": 0, "ids": {}, "kinds": []}
+
+
+def _select_from_main_keys(keys: list) -> dict:
+    """主评记录页选中项（accountId::videoId）→ 评论点赞候选 key。"""
+    parsed: list[tuple[str, str]] = []
+    for raw in keys:
+        text = str(raw or "").strip()
+        if "::" not in text:
+            continue
+        acc, vid = text.split("::", 1)
+        acc = acc.strip() or "default"
+        digits = "".join(ch for ch in vid if ch.isdigit())
+        if digits:
+            parsed.append((acc, digits))
+    if not parsed:
+        return {"success": False, "error": "所选主评缺少有效内容，请到评论点赞重新选择",
+                "count": 0, "ids": {}, "kinds": []}
+    try:
+        svc = comment_likes.service(DB_PATH)
+        names = svc.accounts()
+        ids: dict[str, list[str]] = {}
+        with svc.connect() as con:
+            con.row_factory = sqlite3.Row
+            aliases = comment_likes.account_aliases(con)
+            for acc, vid in parsed:
+                if acc not in names:
+                    continue
+                info = names.get(acc) or {}
+                owner_name = str(info.get("nickname") or info.get("name") or acc)
+                bucket = ids.setdefault(acc, [])
+                for item in comment_likes.local_candidate_items(
+                        con, acc, aliases, ["main"], owner_name):
+                    if str(item.get("kind") or "") != "main":
+                        continue
+                    m = re.search(r"/video/(\d{6,})", str(item.get("videoUrl") or ""))
+                    if not m or m.group(1) != vid:
+                        continue
+                    cid = str(item.get("id") or "")
+                    if cid and cid not in bucket and len(bucket) < 100:
+                        bucket.append(cid)
+        ids = {acc: vals for acc, vals in ids.items() if vals}
+        total = sum(len(v) for v in ids.values())
+        if not total:
+            return {"success": False, "error": "所选主评缺少有效内容，请到评论点赞重新选择",
+                    "count": 0, "ids": {}, "kinds": []}
+        if total > 100:
+            return {"success": False, "error": "每次最多带入 100 条评论样本", "count": total,
+                    "ids": {}, "kinds": []}
+        return {"success": True, "count": total, "ids": ids, "kinds": ["main"]}
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        return {"success": False, "error": str(exc) or "读取主评记录失败",
+                "count": 0, "ids": {}, "kinds": []}
+
+
+def _prepare_comment_like_selection(payload: Any) -> dict:
+    """把吞评明细或视频主评记录转成评论点赞任务的本地样本勾选。"""
+    data = payload if isinstance(payload, Mapping) else {}
+    main_keys = data.get("mainKeys")
+    if isinstance(main_keys, list) and main_keys:
+        return _select_from_main_keys(main_keys)
+    lead_ids = data.get("leadIds")
+    if isinstance(lead_ids, list):
+        return _select_from_visibility_leads(
+            str(data.get("visibilityTaskId") or "").strip(), lead_ids)
+    return {"success": False, "error": "请先勾选要带入的评论记录", "count": 0,
+            "ids": {}, "kinds": []}
+
+
+def _native_pick_images() -> list[str] | None:
+    """系统原生图片选择框（桌面壳忙/未连时兜底）。None=弹窗不可用，[]=用户取消。"""
+    import subprocess
+
+    if os.name != "nt":
+        return None
+    script = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "$d=New-Object System.Windows.Forms.OpenFileDialog;"
+        "$d.Title='选择评论配图';$d.Multiselect=$true;"
+        "$d.Filter='图片文件|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif';"
+        "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)"
+        "{ $d.FileNames | ForEach-Object { Write-Output $_ } }"
+    )
+    exe = "powershell" + ".exe"
+    try:
+        proc = subprocess.run(
+            [exe, "-NoProfile", "-STA", "-Command", script],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=600,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    text = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not text:
+        return []
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _pick_comment_image(payload: Any) -> dict:
+    """选择评论配图：仅支持图片文件，返回 {paths, path} 或 {canceled}。"""
+    paths: list[str] = []
+    idle = False
+    try:
+        st = desktop_commands.stats()
+        idle = bool(st.get("alive")) and not st.get("inflight") and not st.get("queued")
+    except Exception:  # noqa: BLE001
+        idle = False
+    if idle:
+        res = _shell_task("pick-work-publish-media", timeout=600.0, mediaType="image")
+        if isinstance(res, Mapping):
+            if res.get("canceled"):
+                return {"success": False, "canceled": True, "msg": "已取消选择"}
+            if res.get("success", res.get("ok")):
+                for f in (res.get("files") or []):
+                    if not isinstance(f, Mapping):
+                        continue
+                    path = str(f.get("filePath") or f.get("path") or "").strip()
+                    if path and path not in paths:
+                        paths.append(path)
+            elif res.get("msg") or res.get("error"):
+                # 壳明确拒绝（例如文件超限）时把原因带回去，不静默
+                if str(res.get("msg") or res.get("error")) not in {"未知的壳侧设置任务：pick-work-publish-media"}:
+                    return {"success": False, "error": str(res.get("msg") or res.get("error"))}
+    if not paths:
+        picked = _native_pick_images()
+        if picked is None:
+            return {"success": False, "error": "未能打开图片选择窗口：请确认桌面端正在运行后重试"}
+        if not picked:
+            return {"success": False, "canceled": True, "msg": "已取消选择"}
+        paths = picked
+    images = {"png", "jpg", "jpeg", "webp", "gif", "bmp"}
+    valid: list[str] = []
+    for raw in paths:
+        try:
+            p = Path(raw).resolve(strict=True)
+        except (OSError, ValueError):
+            continue
+        if p.is_file() and p.suffix.lower().lstrip(".") in images and str(p) not in valid:
+            valid.append(str(p))
+    if not valid:
+        return {"success": False, "error": "所选文件不是可用的图片"}
+    return {"success": True, "paths": valid[:35], "path": valid[0]}
+
+
+def _read_comment_image(payload: Any) -> dict:
+    """读取本地图片为 data URL 片段（仅图片扩展、限大小）。"""
+    import base64
+
+    raw = payload
+    if isinstance(raw, Mapping):
+        raw = raw.get("path") or raw.get("file") or ""
+    elif isinstance(raw, list):
+        raw = raw[0] if raw else ""
+    text = str(raw or "").strip()
+    if not text:
+        return {"success": False, "error": "缺少图片路径"}
+    try:
+        p = Path(text).resolve(strict=True)
+    except (OSError, ValueError):
+        return {"success": False, "error": "图片不存在或无法读取"}
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp"}.get(
+        p.suffix.lower())
+    if not mime:
+        return {"success": False, "error": "仅支持 png / jpg / webp / gif / bmp 图片"}
+    try:
+        if not p.is_file():
+            return {"success": False, "error": "图片不存在或无法读取"}
+        if p.stat().st_size > 25 * 1024 * 1024:
+            return {"success": False, "error": "单张图片不能超过 25MB"}
+        data = p.read_bytes()
+    except OSError:
+        return {"success": False, "error": "图片读取失败"}
+    return {"success": True, "base64": base64.b64encode(data).decode("ascii"),
+            "mime": mime, "path": str(p)}
+
+
+def _remove_video_main_comments(payload: Any) -> dict:
+    """删除主评记录（accountId::videoId）：只删该账号该视频的 post-comment 回执。"""
+    data = payload if isinstance(payload, Mapping) else {}
+    keys = data.get("keys")
+    if isinstance(keys, str):
+        keys = [keys]
+    if not isinstance(keys, list):
+        keys = []
+    targets: set[tuple[str, str]] = set()
+    for raw in keys:
+        text = str(raw or "").strip()
+        if "::" not in text:
+            continue
+        acc, vid = text.split("::", 1)
+        acc, digits = acc.strip(), "".join(ch for ch in vid if ch.isdigit())
+        if acc and digits:
+            targets.add((acc, digits))
+    if not targets:
+        return {"success": False, "error": "缺少要删除的主评记录"}
+    if not _table_exists("live_action_results"):
+        return {"success": True, "removed": 0}
+    rows = _rows("SELECT id, account_id, url FROM live_action_results "
+                 "WHERE action IN ('post-comment','post-comment-readback')")
+    to_delete: list[int] = []
+    for r in rows:
+        m = re.search(r"/video/(\d{6,})", str(r.get("url") or ""))
+        vid = m.group(1) if m else ""
+        if (str(r.get("account_id") or "").strip(), vid) in targets:
+            try:
+                to_delete.append(int(r.get("id")))
+            except (TypeError, ValueError):
+                continue
+    if not to_delete:
+        return {"success": True, "removed": 0}
+    marks = ",".join("?" for _ in to_delete)
+    removed = _exec_write(f"DELETE FROM live_action_results WHERE id IN ({marks})",
+                          tuple(to_delete))
+    return {"success": True, "removed": int(removed or 0)}
+
+
 def _live_preview(slot: str) -> Callable[[Any], dict]:
     """`consume-*-live-preview`：大屏刷新后回来问「哪些账号有画面可看」。
 
-    以前这里恒返回 null。壳把 null 当「没有实况」，连兜底分支都不走，
-    于是大屏只显示一行「暂无需要监控的窗口」——任务明明在后台采。
     返回的 viewKey 必须和大屏卡片用同一套拼法（`<前缀>_<账号id>`），
-    否则卡片有了、画面贴不上去。
+    否则卡片有了、画面贴不上去。实体类并集包含 registry / 评论获客 / 评论点赞。
     """
     prefix = {"entity-leadgen": "entity", "video-monitor": "monitor",
               "work-publish": "publish"}[slot]
 
     def build(_: Any = None) -> dict:
-        from app.api import task_runner
         from app.runtime import registry
 
+        if slot == "entity-leadgen":
+            windows = _entity_live_windows()
+            return {
+                "success": True,
+                "viewKeys": [w["viewKey"] for w in windows],
+                "accountIds": [w["accountId"] for w in windows],
+                "taskIds": [w["taskId"] for w in windows],
+                "slot": slot,
+            }
         kind = _LIVE_PREVIEW_KIND[slot]
         items = []
         if kind:
@@ -4303,16 +4853,6 @@ def _live_preview(slot: str) -> Callable[[Any], dict]:
                 items = list(registry.active(kind))
             except Exception:  # noqa: BLE001
                 items = []
-        if slot == "entity-leadgen":
-            # 评论获客走 task_runner 引擎（不进 registry），不并集的话
-            # 任务运行中大屏照样显示「暂无需要监控的窗口」。
-            try:
-                seen = {str(i.get("taskId")) for i in items}
-                for rec in task_runner.active_records():
-                    if rec.get("taskId") not in seen:
-                        items.append(rec)
-            except Exception:  # noqa: BLE001
-                pass
         account_ids = [str(i.get("accountId")) for i in items if i.get("accountId")]
         return {
             "success": True,
@@ -4322,7 +4862,6 @@ def _live_preview(slot: str) -> Callable[[Any], dict]:
             "slot": slot,
         }
     return build
-
 
 def _rt_running_ids(kind: str) -> Callable[[Any], list]:
     """「现在真的有任务在跑吗」——只认活着的执行线程。
@@ -5126,6 +5665,7 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "get-monitor-group-history": _monitor_group_history,
     # 监控 / 养号 / 作品发布 任务配置落库（tasks.payload 存整条 taskRecord）
     "save-monitor-task": _save_task("monitor"),
+    "update-monitor-task": _update_monitor_task,
     "save-self-warmup-task": _save_task("warmup"),
     "delete-self-warmup-tasks": lambda payload: self_warmup.delete_tasks(DB_PATH, payload),
     "delete-self-warmup-events": lambda payload: self_warmup.delete_events(DB_PATH, payload),
@@ -5185,6 +5725,7 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "test-batch-follow-proxy": _bf_test_proxy,
     "start-batch-action": _bf_start,
     "stop-batch-action": _bf_stop,
+    "stop-batch-account": _bf_stop_account,
     # 养号安全暂停：恢复（幂等）+ 状态查询
     "resume-nurture-safety": _nurture_safety_resume,
     "get-nurture-safety": _nurture_safety_state,
@@ -5193,6 +5734,11 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     # 明细
     "get-leadgen-task-detail": _task_detail,
     "get-entity-leadgen-task": lambda a: (_task_detail(a) or {}).get("task"),
+    # 吞评检测任务配置保存 / 详情带入评论点赞 / 实况画面开关
+    "update-entity-leadgen-task": _update_entity_leadgen_task,
+    "prepare-comment-like-selection": _prepare_comment_like_selection,
+    "show-entity-leadgen-monitor": _show_entity_leadgen_monitor,
+    "hide-entity-leadgen-monitor": _hide_entity_leadgen_monitor,
     "get-leadgen-task-leads": _task_leads,
     "get-entity-leadgen-task-leads": _task_leads,
     # 吞评检测明细：导出 / 删除关联记录 / 清空（此前未注册 → 按钮全是「功能未开通」）
@@ -5290,6 +5836,12 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "get-cache-size": _get_cache_size,
     "get-video-main-comments": _video_main_comments,
     "clear-video-main-comments": _clear_video_main_comments,
+    # 评论配图读取 / 选择（吞评转评论点赞、主评记录页、监控与设置页共用）
+    "pick-comment-image": _pick_comment_image,
+    "read-comment-image": _read_comment_image,
+    "remove-video-main-comments": _remove_video_main_comments,
+    # 评论点赞真实入口（桌面壳内由主进程原生处理；这里保留非壳环境的真实回执）
+    "start-comment-like-real": _start_comment_like_live,
     "delete-leads-from-history": _delete_leads_from_history,
     "delete-low-intention-leads": _delete_low_intention_leads,
     "delete-touched-leads": _delete_touched_leads,
@@ -5346,7 +5898,7 @@ EMPTY_CHANNELS: dict[str, Callable[[dict], Any]] = {
     "get-running-work-publish-task-ids": lambda _: aggregate.running_task_ids("publish"),
     "get-monitor-manual-retry-task-ids": _monitor_manual_retry_ids,
     "get-active-automation-tasks": aggregate.active_automation_tasks,
-    "get-entity-leadgen-monitor-view-keys": lambda _: aggregate.running_task_ids("view-keys"),
+    "get-entity-leadgen-monitor-view-keys": lambda _: _entity_live_view_keys(),
     # 确认无采集源 -> 保持空，但写明口径，不假装「平台值为 0」
     "get-comment-like-results": lambda p: comment_likes.service(DB_PATH).results(p),
     "get-comment-visibility-candidates": lambda p: comment_likes.service(DB_PATH).candidates(p),

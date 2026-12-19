@@ -44,6 +44,13 @@ from app.runtime import browser, store
 from app.runtime.runners import Ctx, _evt, _fail, log  # noqa: SLF001 同包约定
 
 SOURCE = "entity_comment_visibility"
+# 壳页面（前端）保存的 sourceTypes 值是 comment_visibility；旧记录/测试用
+# entity_comment_visibility。两者都必须识别为吞评检测任务，否则前端建的任务
+# 会落进通用线索采集分支，日志报「没有可执行目标」。
+FRONTEND_SOURCE = "comment_visibility"
+CONFIG_SOURCES = (SOURCE, FRONTEND_SOURCE)
+SAMPLE_KINDS = ("main", "reply", "profile")
+DEFAULT_SAMPLE_KINDS = ("main", "profile")
 MAX_SAMPLES_PER_TARGET = 100
 READ_LIMIT = 60          # 常规互检每条视频读取的评论条数（与评论读取器一致）
 SELF_CHECK_LIMIT = 200   # 高速自检每条视频最多读取条数（壳侧单次上限）
@@ -67,8 +74,16 @@ _STATUS_KEYS = {
 
 
 def is_visibility_config(cfg: dict) -> bool:
-    sources = cfg.get("sourceTypes")
-    return isinstance(sources, list) and SOURCE in sources
+    sources = cfg.get("sourceTypes") if isinstance(cfg, dict) else None
+    return isinstance(sources, list) and any(s in CONFIG_SOURCES for s in sources)
+
+
+def sample_kinds(cfg: dict) -> list[str]:
+    """本地样本类型，与壳页面 Zx() 同口径：缺省 [main, profile]，显式列表按固定顺序过滤。"""
+    raw = cfg.get("visibilityLocalSampleKinds") if isinstance(cfg, dict) else None
+    if not isinstance(raw, list):
+        return list(DEFAULT_SAMPLE_KINDS)
+    return [k for k in SAMPLE_KINDS if k in raw]
 
 
 def _persona_bindings(db_path) -> dict:
@@ -84,7 +99,7 @@ def _persona_bindings(db_path) -> dict:
 
 
 def config_problem(cfg: dict, db_path=None) -> str:
-    """启动前校验；返回 None 表示可以执行。"""
+    """启动前校验；返回 None 表示可以执行。口径与壳页面 sz() 对齐。"""
     method = str(cfg.get("visibilityDetectionMethod") or "window")
     source = str(cfg.get("visibilitySampleSource") or "local")
     accounts = [str(a or "").strip() for a in (cfg.get("selectedAccounts") or [])
@@ -96,24 +111,39 @@ def config_problem(cfg: dict, db_path=None) -> str:
                     "或使用常规互检跑推荐页样本")
         if len(accounts) < 1:
             return "请至少选择 1 个被检账号（高速自检用自己的登录会话核对样本）"
-        return None
-    if source == "recommend":
+        # 与壳页面 sz() 同口径：高速模式必须有可用代理（动态提取链接 / 静态地址）。
+        proxy_mode = str(cfg.get("visibilityProxyMode") or "dynamic")
+        proxy = (cfg.get("visibilityProxyExtractUrl") if proxy_mode == "dynamic"
+                 else cfg.get("visibilityProxyAddress"))
+        if not str(proxy or "").strip():
+            return ("请填写动态代理提取链接" if proxy_mode == "dynamic"
+                    else "请填写高速模式使用的代理地址")
+    else:
         if len(accounts) < 2:
-            return "推荐页随机样本互检至少需要 2 个账号（互检双方都要发表样本评论）"
-        mode = str(cfg.get("visibilityCommentMode") or "persona")
-        if mode == "custom" and not str(cfg.get("visibilityCustomComment") or "").strip():
-            return "评论模式「自定义内容」需要填写测试评论内容"
-        if mode == "persona":
-            bindings = _persona_bindings(db_path) if db_path is not None else {}
-            missing = [a for a in accounts
-                       if not str(bindings.get(a) or "").strip() or bindings.get(a) == "none"]
-            if missing:
-                return ("评论模式「账号人设」要求每个互检账号都绑定智能体；以下账号未绑定："
-                        f"{'、'.join(missing[:6])}。请先到「账号池」为账号绑定人设，"
-                        "或改用「随机正向表情 / 自定义内容」模式")
-        return None
-    if len(accounts) < 2:
-        return "请至少选择 2 个账号互检（1 个检测账号 + 至少 1 个被检账号）"
+            return "请至少选择 2 个账号互检（1 个检测账号 + 至少 1 个被检账号）"
+        if source == "recommend":
+            mode = str(cfg.get("visibilityCommentMode") or "persona")
+            if mode == "custom" and not str(cfg.get("visibilityCustomComment") or "").strip():
+                return "评论模式「自定义内容」需要填写测试评论内容"
+            if mode == "persona":
+                bindings = _persona_bindings(db_path) if db_path is not None else {}
+                missing = [a for a in accounts
+                           if not str(bindings.get(a) or "").strip() or bindings.get(a) == "none"]
+                if missing:
+                    return ("评论模式「账号人设」要求每个互检账号都绑定智能体；以下账号未绑定："
+                            f"{'、'.join(missing[:6])}。请先到「账号池」为账号绑定人设，"
+                            "或改用「随机正向表情 / 自定义内容」模式")
+            return None
+    if source == "local":
+        # 与壳页面同口径：本地样本必须选类型；所选账号不能全是显式空数组。
+        if not sample_kinds(cfg):
+            return "请至少选择一种本地评论类型"
+        selected_ids = cfg.get("visibilityLocalSampleIds")
+        if not isinstance(selected_ids, dict):
+            selected_ids = {}
+        if accounts and all(isinstance(selected_ids.get(a), list) and not selected_ids.get(a)
+                            for a in accounts):
+            return "请至少勾选一条本地评论记录"
     return None
 
 
@@ -132,7 +162,9 @@ def _resolve_samples(db_path, cfg: dict, target: str) -> list[dict]:
     ids = selected.get(target)
     if not isinstance(ids, list) or not ids:
         return []
-    kinds = cfg.get("visibilityLocalSampleKinds") or ["main"]
+    kinds = sample_kinds(cfg)
+    if not kinds:
+        return []
     svc = comment_likes.service(db_path)
     items: list[dict] = []
     cursor = 0

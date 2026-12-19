@@ -777,6 +777,7 @@ _UI_TASK_KIND = {
 }
 _VIEW_PREFIX = {
     "nurture": "douyin",
+    "self_warmup": "douyin",
     "entity_leadgen": "entity",
     "video_monitor": "monitor",
     "work_publish": "publish",
@@ -850,6 +851,13 @@ def active_automation_tasks(_: dict | None = None) -> list[dict]:
         kind = str(item.get("kind") or "")
         task_kind = _UI_TASK_KIND.get(kind, "entity_leadgen")
         rec = _task_record(kind, str(item.get("taskId") or ""))
+        if kind == "warmup":
+            # warmup 里同时存着养号和自动回复：自动回复必须报 self_warmup，
+            # 否则启动恢复/实况大屏会把它当养号卡片（标签错、停止走错通道）。
+            from app.runtime import runners
+
+            if runners.is_auto_reply_config(runners.task_config(rec)):
+                task_kind = "self_warmup"
         acc = _account_row(account_id)
         cfg = rec.get("configSnapshot") if isinstance(rec.get("configSnapshot"), dict) else {}
         entry = {

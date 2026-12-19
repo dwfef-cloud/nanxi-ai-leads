@@ -78,7 +78,20 @@
 
   // ---------- API ----------
   var TOKEN_KEY = 'admin_token';
+  var freeLogin = false;  // 本机免密登录已生效（隐藏「退出登录」，刷新自动续上）
   function token() { return sessionStorage.getItem(TOKEN_KEY) || ''; }
+
+  // 本机免密登录：后端仅放行本机回环直连（或 ADMIN_FREE_LOGIN=1），失败再回退口令登录
+  function autoLogin() {
+    return fetch('/admin/api/auto-login', {
+      method: 'POST',
+      headers: { 'X-Admin-Auto': '1' },
+      credentials: 'same-origin'
+    }).then(function (res) {
+      if (!res.ok) return '';
+      return res.json().catch(function () { return {}; }).then(function (d) { return (d && d.token) || ''; });
+    }).catch(function () { return ''; });
+  }
 
   function api(path, options) {
     options = options || {};
@@ -93,6 +106,20 @@
       return res.json().catch(function () { return {}; }).then(function (data) {
         if (res.status === 401) {
           sessionStorage.removeItem(TOKEN_KEY);
+          if (!options._retried && path !== '/login') {
+            options._retried = true;
+            return autoLogin().then(function (t) {
+              if (t) {
+                sessionStorage.setItem(TOKEN_KEY, t);
+                freeLogin = true;
+                return api(path, options);
+              }
+              freeLogin = false;
+              showLogin('会话已过期，请重新登录');
+              throw new Error('unauthorized');
+            });
+          }
+          freeLogin = false;
           showLogin('会话已过期，请重新登录');
           throw new Error('unauthorized');
         }
@@ -112,6 +139,7 @@
   function showApp() {
     $('loginView').hidden = true;
     $('appView').hidden = false;
+    $('logoutBtn').hidden = freeLogin;
     switchView('overview');
   }
 
@@ -127,6 +155,7 @@
     api('/login', { method: 'POST', body: { password: pw } })
       .then(function (d) {
         sessionStorage.setItem(TOKEN_KEY, d.token);
+        freeLogin = false;
         $('password').value = '';
         showApp();
       })
@@ -701,7 +730,16 @@
         $('pwOld').value = $('pwNew').value = $('pwNew2').value = '';
         setTimeout(function () {
           sessionStorage.removeItem(TOKEN_KEY);
-          showLogin('口令已更新，请重新登录');
+          autoLogin().then(function (t) {
+            if (t) {
+              sessionStorage.setItem(TOKEN_KEY, t);
+              freeLogin = true;
+              msg.textContent = '口令已更新（本机免密登录保持有效）';
+              showApp();
+            } else {
+              showLogin('口令已更新，请重新登录');
+            }
+          });
         }, 1200);
       })
       .catch(function (e) { msg.textContent = e.message; });
@@ -719,8 +757,16 @@
 
   // ---------- 启动 ----------
   if (token()) {
-    api('/me').then(showApp).catch(function () { showLogin(); });
+    api('/me').then(showApp).catch(function () { /* 401 已由 api 内部尝试免密/切登录页 */ });
   } else {
-    showLogin();
+    autoLogin().then(function (t) {
+      if (t) {
+        sessionStorage.setItem(TOKEN_KEY, t);
+        freeLogin = true;
+        showApp();
+      } else {
+        showLogin();
+      }
+    });
   }
 })();

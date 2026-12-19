@@ -46,6 +46,8 @@ SCOPE_HOURS = 6.0
 FIRST_WORK_SCAN = 12
 
 _STOP: dict[str, threading.Event] = {}
+# 账号级停止：大屏「仅停止此账号」只让该账号退出批次，同批其他账号不受影响。
+_ACCOUNT_STOP: dict[tuple[str, str], threading.Event] = {}
 _BUSY_ACCOUNTS: set[str] = set()
 _STATE_LOCK = threading.Lock()
 _DB_LOCK = threading.Lock()
@@ -89,6 +91,29 @@ def stop(run_id: str) -> bool:
         return False
     event.set()
     return True
+
+
+def stop_account(account_id: str) -> list[str]:
+    """请求停止某个账号在当前批量里的执行；同批其他账号继续。"""
+    acc = str(account_id or "").strip()
+    if not acc:
+        return []
+    stopped: list[str] = []
+    with _STATE_LOCK:
+        for (run_id, aid), event in list(_ACCOUNT_STOP.items()):
+            if aid == acc and not event.is_set():
+                event.set()
+                if run_id not in stopped:
+                    stopped.append(run_id)
+        for run_id in stopped:
+            # 这个 run 的所有账号都已要求停止 → 连批次主停事件一起置位，
+            # supervise 才能把 run 的最终状态记为 stopped 而不是 completed。
+            events = [ev for (rid, _aid), ev in _ACCOUNT_STOP.items() if rid == run_id]
+            if events and all(ev.is_set() for ev in events):
+                main = _STOP.get(run_id)
+                if main is not None:
+                    main.set()
+    return stopped
 
 
 def active_run_ids() -> set[str]:
@@ -275,14 +300,14 @@ def _touch(db_path, *, lead_id: str, account_id: str, kind: str, nickname: str,
 
 # --------------------------------------------------------------- 单条线索
 def _first_works(db_path, account_id: str, user_url: str, cfg: Mapping[str, Any],
-                 stop: threading.Event) -> dict:
+                 stopped) -> dict:
     from app.runtime import browser
 
     result = browser.execute(
         {"type": "read-author-works", "authorUrl": user_url, "limit": FIRST_WORK_SCAN,
          "filterPinnedAuthorWorks": cfg.get("profileFirstFilterPinned") is True},
         db_path=db_path, account_id=account_id, engine="shell", timeout=180,
-        stop_check=stop.is_set)
+        stop_check=stopped)
     return result if isinstance(result, dict) else {}
 
 
@@ -297,7 +322,7 @@ def _pick_first_work(result: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict:
 
 def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any],
                   cfg: Mapping[str, Any], flags: tuple[str, ...],
-                  stop: threading.Event) -> tuple[str, str, dict]:
+                  stopped) -> tuple[str, str, dict]:
     """执行一条线索。返回 (状态, 原因, 统计)。状态取 success/failed/skipped。"""
     from app.execution import live_leadgen
 
@@ -316,7 +341,7 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
         result = live_leadgen.perform(
             db_path, action, account_id=account_id, task_id=run_id, video_url=video_url,
             text=text, comment_author=nickname, recipient_id=recipient,
-            extras=extras or {}, stopped=stop.is_set, run_id=run_id)
+            extras=extras or {}, stopped=stopped, run_id=run_id)
         status = str(result.get("status") or "")
         if result.get("ok") is True and status == "sent_ok":
             stats["success"] += 1
@@ -337,8 +362,8 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
     works_title = ""
 
     if "profile" in flags:
-        scanned = _first_works(db_path, account_id, user_url, cfg, stop)
-        if stop.is_set():
+        scanned = _first_works(db_path, account_id, user_url, cfg, stopped)
+        if stopped():
             return "skipped", "已停止", stats
         if scanned.get("loginWall"):
             return "failed", "抖音账号未登录（检测到登录墙）", stats
@@ -362,7 +387,7 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
         if int(cfg.get("profileFirstWorkCollectPercent") or 0) and \
                 random.randint(1, 100) <= int(cfg.get("profileFirstWorkCollectPercent") or 0):
             run_action("favorite-video", video_url=work_url, nickname=nickname)
-        if cfg.get("enableProfileFirstComment") is not False and not stop.is_set():
+        if cfg.get("enableProfileFirstComment") is not False and not stopped():
             text, why = _comment_text(db_path, cfg, account_id, nickname=nickname,
                                       works_title=works_title)
             if not text:
@@ -380,11 +405,11 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
         percent = int(cfg.get("profileFirstFollowPercent") or 0)
         do_follow = bool(cfg.get("enableProfileFirstFollow")) and \
             (random.randint(1, 100) <= percent)
-    if do_follow and not stop.is_set():
+    if do_follow and not stopped():
         run_action("follow-user", video_url=user_url, nickname=nickname, touch="follow")
 
     # 3) 私信
-    do_dm = "dm" in flags and not stop.is_set()
+    do_dm = "dm" in flags and not stopped()
     if do_dm and "profile" in flags:
         percent = int(cfg.get("profileFirstDmPercent") or 100)
         do_dm = (cfg.get("enableProfileFirstDm") is not False) and \
@@ -399,7 +424,7 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
                        touch="message")
 
     # 4) 分享主页
-    if "share" in flags and not stop.is_set():
+    if "share" in flags and not stopped():
         target = _share_target(cfg)
         if not target:
             stats["skipped"] += 1
@@ -445,9 +470,11 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
         _log(db_path, run_id, f"账号 {nickname or account_id} 已获得本次执行授权"
                              f"（{len(leads)} 条线索，动作 {'/'.join(flags)}）",
              account=nickname or account_id)
+        account_stop = _ACCOUNT_STOP.get((run_id, account_id)) or threading.Event()
+        is_stopped = lambda: stop.is_set() or account_stop.is_set()
         ok = 0
         for lead in leads:
-            if stop.is_set():
+            if is_stopped():
                 break
             if success_limit and ok >= success_limit:
                 _log(db_path, run_id, f"账号 {nickname or account_id} 已达成功上限 {success_limit} 条，转到下一个账号",
@@ -458,7 +485,7 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
                      account=nickname or account_id)
                 stop.set()
                 break
-            status, reason, stats = _process_lead(db_path, run_id, account_id, lead, cfg, flags, stop)
+            status, reason, stats = _process_lead(db_path, run_id, account_id, lead, cfg, flags, is_stopped)
             ok += 1 if status == "success" else 0
             _item(db_path, run_id, lead, account_id, str(cfg.get("type") or ""), status, reason)
             _bump(db_path, run_id, current=1,
@@ -468,9 +495,11 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
             _log(db_path, run_id, f"{lead.get('nickname') or lead.get('leadId')}：{reason}",
                  level="normal" if status != "failed" else "error",
                  account=nickname or account_id)
-            if stop.is_set():
+            if is_stopped():
                 break
-            stop.wait(random.uniform(*LEAD_GAP_S))
+            deadline = time.time() + random.uniform(*LEAD_GAP_S)
+            while time.time() < deadline and not is_stopped():
+                time.sleep(min(0.4, max(0.05, deadline - time.time())))
         try:
             Path(scope_file).unlink()
         except OSError:
@@ -489,6 +518,8 @@ def _finish(db_path, run_id: str, status: str) -> None:
                     (status, _now_ms(), run_id))
     with _STATE_LOCK:
         _STOP.pop(run_id, None)
+        for key in [k for k in _ACCOUNT_STOP if k[0] == run_id]:
+            _ACCOUNT_STOP.pop(key, None)
 
 
 def _split_leads(leads: list[dict], account_ids: list[str]) -> dict[str, list[dict]]:
@@ -570,6 +601,9 @@ def start(db_path, payload: Any) -> dict:
 
     buckets = _split_leads(leads, account_ids)
     queue = list(buckets.items())
+    with _STATE_LOCK:
+        for account_id, _account_leads in queue:
+            _ACCOUNT_STOP[(run_id, account_id)] = threading.Event()
     # 账号数多于并行上限时排队：一个线程空出来再领下一个账号
     semaphore = threading.Semaphore(MAX_PARALLEL_ACCOUNTS)
 

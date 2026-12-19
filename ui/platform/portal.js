@@ -4,6 +4,27 @@
 
   var API = "/api/platform";
   var TOKEN_KEY = "platform_token_v1";
+  /* 软件启动门禁：?gate=1 时本页作为软件的激活/登录入口，认证通过后跳回软件主界面 */
+  var GATE = false;
+  var EMBEDDED = false;
+  try {
+    var _qs = new URLSearchParams(location.search);
+    GATE = _qs.get("gate") === "1";
+    EMBEDDED = _qs.get("embedded") === "1";
+  } catch (e) { /* ignore */ }
+  /* 内嵌在软件主界面里时隐藏「退出」：本机激活后免密自动进入，不需要退出再登录 */
+  function nextAfterGate() {
+    try {
+      var n = new URLSearchParams(location.search).get("next") || "";
+      if (/^\/ui\/(?!platform(\/|$))/.test(n)) return n;
+    } catch (e) { /* ignore */ }
+    return "/ui/";
+  }
+  function machineCode() {
+    try {
+      return (window.__platformMachine && window.__platformMachine()) || "";
+    } catch (e) { return ""; }
+  }
 
   var MODULE_META = {
     bokuan: { label: "爆款复刻", desc: "上传爆款参考视频 + 新人物/新场景/新品图 + 口播文案，按段复刻并拼接成完整成片" },
@@ -18,7 +39,7 @@
     me: null,
     config: { platformName: "AI 创作平台", modules: [] },
     view: "video",
-    authMode: "login",
+    authMode: GATE ? "activate" : "login",
     models: {}, modelErr: {}, selModel: {}, params: {}, assets: {}, extra: {}, quote: {}, quoteErr: {},
     results: {}, busy: {},
     works: { module: "", items: [], total: 0, loading: false },
@@ -33,6 +54,14 @@
     return String(v === null || v === undefined ? "" : v)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  /* 收款码画廊：支持多张（兼容旧接口只有 qrUrl 一张的情况） */
+  function qrGalleryHtml(info) {
+    var list = (info && info.qrs && info.qrs.length) ? info.qrs : ((info && info.hasQr && info.qrUrl) ? [{ url: info.qrUrl }] : []);
+    if (!list.length) return "";
+    return '<div class="qr-grid">' + list.map(function (q) {
+      return '<div class="qr-box"><img src="' + esc(q.url) + '" alt="收款码"></div>';
+    }).join("") + '</div>';
   }
   function money(cents) {
     var n = Number(cents || 0) / 100;
@@ -54,12 +83,17 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { el.hidden = true; }, isErr ? 4200 : 2600);
   }
-  function tokenQuery() { return "?t=" + encodeURIComponent(S.token); }
+  function tokenQuery() {
+    var mc = machineCode();
+    return "?t=" + encodeURIComponent(S.token) + (mc ? "&m=" + encodeURIComponent(mc) : "");
+  }
 
   async function api(path, opts) {
     opts = opts || {};
     var headers = {};
     if (S.token) headers.Authorization = "Bearer " + S.token;
+    var mc = machineCode();
+    if (mc) headers["X-Platform-Machine"] = mc;
     var init = { method: opts.method || "GET", headers: headers };
     if (opts.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -92,6 +126,7 @@
         method: "POST",
         headers: {
           Authorization: "Bearer " + S.token,
+          "X-Platform-Machine": machineCode(),
           "X-File-Kind": kind,
           "X-File-Name": encodeURIComponent(file.name || "file"),
           "Content-Type": file.type || "application/octet-stream"
@@ -147,6 +182,8 @@
     $("#brandName").textContent = S.config.platformName || "AI 创作平台";
     $("#userName").textContent = S.me.name || S.me.code;
     $("#balChip").textContent = money(S.me.balanceCents);
+    var lo = $("#logoutBtn");
+    if (lo) lo.style.display = EMBEDDED ? "none" : "";
     $$("#tabs [data-nav]").forEach(function (b) {
       b.classList.toggle("on", b.getAttribute("data-nav") === S.view);
     });
@@ -182,30 +219,35 @@
           '<div>' +
             '<div class="brand" style="font-size:16px"><span class="logo">创</span><span>' + name + '</span></div>' +
             '<h1>一个激活码，<br>一个独立创作账号</h1>' +
-            '<p>充值到平台余额，按次扣费；账号之间的作品、素材、任务完全隔离。</p>' +
+            '<p>平台内充值 · 按次计费 · 账号数据互不可见</p>' +
             '<div class="auth-feats">' +
-              '<div><i>1</i><span>平台内充值，充多少用多少，无需再去第三方平台充值</span></div>' +
-              '<div><i>2</i><span>爆款复刻 · 视频创作 · 探店视频 · 数字人 四大模块统一计费</span></div>' +
-              '<div><i>3</i><span>每个激活码对应独立账号，作品与素材互不可见</span></div>' +
+              '<div><i>1</i><span>充多少用多少，无需第三方充值</span></div>' +
+              '<div><i>2</i><span>爆款复刻 / 视频创作 / 探店视频 / 数字人</span></div>' +
+              '<div><i>3</i><span>作品与素材仅本人可见</span></div>' +
             '</div>' +
           '</div>' +
-          '<div class="tiny muted">如遇充值未到账或忘记密码，请联系平台运营。</div>' +
+          '<div class="tiny muted">充值未到账或忘记密码，请联系平台运营。</div>' +
         '</div>' +
         '<form class="auth-form" id="authForm" autocomplete="off">' +
           '<h2>' + (isAct ? "激活账号" : "登录创作平台") + '</h2>' +
           '<div class="auth-switch">' +
-            '<button type="button" data-auth="login" class="' + (!isAct ? "on" : "") + '">已有账号登录</button>' +
+            '<button type="button" data-auth="login" class="' + (!isAct ? "on" : "") + '">账号登录</button>' +
             '<button type="button" data-auth="activate" class="' + (isAct ? "on" : "") + '">首次激活</button>' +
           '</div>' +
-          '<div class="field"><label>激活码</label><input class="input" id="fCode" placeholder="例如 HS-XXXX-XXXX-XXXX" autocomplete="off" required></div>' +
-          (isAct ? '<div class="field"><label>昵称 <span class="hint">可选，用于展示</span></label><input class="input" id="fName" maxlength="24" placeholder="怎么称呼你"></div>' : '') +
-          '<div class="field"><label>密码</label><input class="input" id="fPass" type="password" placeholder="' + (isAct ? "设置 6 位以上登录密码" : "输入登录密码") + '" autocomplete="' + (isAct ? "new-password" : "current-password") + '" required></div>' +
-          (isAct ? '<div class="field"><label>确认密码</label><input class="input" id="fPass2" type="password" placeholder="再输入一次密码" autocomplete="new-password" required></div>' : '') +
+          '<div class="field"><label>激活码</label><input class="input" id="fCode" placeholder="HS-XXXX-XXXX-XXXX" autocomplete="off" required></div>' +
+          (isAct ? '<div class="field"><label>昵称 <span class="hint">可选</span></label><input class="input" id="fName" maxlength="24" placeholder="怎么称呼你"></div>' : '') +
+          '<div class="field"><label>密码</label><input class="input" id="fPass" type="password" placeholder="' + (isAct ? "至少 6 位" : "登录密码") + '" autocomplete="' + (isAct ? "new-password" : "current-password") + '" required></div>' +
+          (isAct ? '<div class="field"><label>确认密码</label><input class="input" id="fPass2" type="password" placeholder="再次输入密码" autocomplete="new-password" required></div>' : '') +
           '<div id="authErr" class="work-err" hidden></div>' +
           '<button class="btn block" id="authGo" type="submit">' + (isAct ? "激活并进入" : "登录") + '</button>' +
           '<div class="auth-tip">' + (isAct
-            ? '激活码由平台运营发放，<b>一个激活码只能激活一个账号</b>；激活后请妥善保管激活码和密码（登录账号就是激活码）。'
-            : '首次使用请点上方「首次激活」，用运营发放的激活码创建账号。') + '</div>' +
+            ? (GATE
+              ? '一个激活码绑定一台电脑，激活后下次打开自动进入。'
+              : '一个激活码绑定一台电脑，请妥善保管密码。')
+            : (GATE
+              ? '首次打开软件请点「首次激活」，本机激活后无需再次登录。'
+              : '首次使用请点「首次激活」。')) + '</div>' +
+          '<div class="auth-mc"><span>本机机器码</span><code>' + esc(machineCode()) + '</code></div>' +
         '</form>' +
       '</div></div>';
     var form = $("#authForm");
@@ -222,9 +264,9 @@
       if (S.authMode === "activate") {
         var pass2 = $("#fPass2").value || "";
         if (pass !== pass2) { errEl.textContent = "两次输入的密码不一致"; errEl.hidden = false; return; }
-        payload = { code: code, name: ($("#fName").value || "").trim(), password: pass };
+        payload = { code: code, name: ($("#fName").value || "").trim(), password: pass, machineCode: machineCode() };
       } else {
-        payload = { code: code, password: pass };
+        payload = { code: code, password: pass, machineCode: machineCode() };
       }
       goBtn.disabled = true;
       goBtn.textContent = "请稍候…";
@@ -232,6 +274,7 @@
         var res = await api(S.authMode === "activate" ? "/activate" : "/login", { method: "POST", body: payload });
         setSession(res.token, res.user);
         toast(S.authMode === "activate" ? "激活成功，欢迎使用" : "登录成功");
+        if (GATE) { location.replace(nextAfterGate()); return; }
         var hash = (location.hash || "").replace(/^#/, "");
         go(hash && ["works", "account"].concat(MODULE_ORDER).indexOf(hash) >= 0 ? hash : "video");
       } catch (e) {
@@ -798,7 +841,7 @@
       '<div class="h1" style="font-size:14px">收款方式</div>' +
       '<div class="tiny muted" style="white-space:pre-wrap">' + esc(info.rechargeInfo || "") + '</div>' +
       (info.paymentAccounts ? '<div class="card-pad" style="background:rgba(4,16,31,.45);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;font-size:12.5px">' + esc(info.paymentAccounts) + '</div>' : "") +
-      (info.hasQr ? '<div class="qr-box"><img src="' + esc(info.qrUrl) + '" alt="收款码"></div>' : "") +
+      qrGalleryHtml(info) +
       '</div>';
 
     var orderHtml = orders.length ? orders.map(function (o) {
@@ -883,7 +926,7 @@
         '</div>' +
         '<div class="tiny muted" style="white-space:pre-wrap">' + esc(info.rechargeInfo || "") + '</div>' +
         (info.paymentAccounts ? '<div class="card-pad" style="background:rgba(4,16,31,.45);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;font-size:12.5px">' + esc(info.paymentAccounts) + '</div>' : "") +
-        (info.hasQr ? '<div class="qr-box" style="display:flex;justify-content:center"><img src="' + esc(info.qrUrl) + '" alt="收款码"></div>' : "") +
+        qrGalleryHtml(info) +
         '<div class="field"><label>转账备注 / 凭证号 <span class="hint">例如：微信昵称或转账单号后 4 位，便于运营核对</span></label>' +
         '<input class="input" id="payMemo" placeholder="填写转账备注后点下方按钮"></div>' +
         '<div class="row"><button type="button" class="btn ghost sm" data-cancel-order="' + esc(order.id) + '">取消订单</button><span class="sp"></span>' +
@@ -1113,6 +1156,18 @@
   });
 
   /* ---------------- 启动 ---------------- */
+  async function tryDeviceAuth() {
+    try {
+      var body = { machineCode: machineCode() };
+      var res = await api("/device-auth", { method: "POST", body: body });
+      if (res && res.token && res.user) {
+        setSession(res.token, res.user);
+        return true;
+      }
+    } catch (e) { /* 本机未激活 → 显示激活/登录页 */ }
+    return false;
+  }
+
   async function boot() {
     try {
       S.config = await api("/config");
@@ -1121,6 +1176,7 @@
     if (S.token) {
       try {
         S.me = await api("/me");
+        if (GATE) { location.replace(nextAfterGate()); return; }
         var hash = (location.hash || "").replace(/^#/, "");
         S.view = ["works", "account"].concat(MODULE_ORDER).indexOf(hash) >= 0 ? hash : "video";
         renderHeader();
@@ -1130,7 +1186,15 @@
         clearSession();
       }
     }
-    renderAuth("login");
+    // 本机已激活过：机器码直接换会话（不再显示登录页）
+    if (await tryDeviceAuth()) {
+      if (GATE) { location.replace(nextAfterGate()); return; }
+      S.view = "video";
+      renderHeader();
+      renderView();
+      return;
+    }
+    renderAuth(GATE ? "activate" : "login");
   }
 
   boot();

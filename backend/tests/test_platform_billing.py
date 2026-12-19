@@ -37,12 +37,28 @@ def client(env):
     return TestClient(app)
 
 
-def _new_user(client: TestClient, note: str = "t") -> tuple[dict, str]:
+_TOKEN_MACHINE: dict[str, str] = {}
+_MACHINE_SEQ = [0]
+
+
+def _next_machine() -> str:
+    _MACHINE_SEQ[0] += 1
+    h = f"{_MACHINE_SEQ[0]:04X}"
+    return f"MC-{h}-A1B2-C3D4-{h}"
+
+
+def _new_user(client: TestClient, note: str = "t", machine: str | None = None) -> tuple[dict, str]:
     code = service.admin_create_codes(1, note=note)[0]["code"]
-    r = client.post("/api/platform/activate", json={"code": code, "name": "测试用户", "password": "secret123"})
+    machine = machine or _next_machine()
+    r = client.post(
+        "/api/platform/activate",
+        json={"code": code, "name": "测试用户", "password": "secret123", "machineCode": machine},
+    )
     assert r.status_code == 200, r.text
     data = r.json()
-    return data, "Bearer " + data["token"]
+    tok = "Bearer " + data["token"]
+    _TOKEN_MACHINE[tok] = machine
+    return data, tok
 
 
 def _recharge(user_id: str, amount_cents: int) -> None:
@@ -51,7 +67,11 @@ def _recharge(user_id: str, amount_cents: int) -> None:
 
 
 def _headers(tok: str) -> dict[str, str]:
-    return {"Authorization": tok}
+    h = {"Authorization": tok}
+    machine = _TOKEN_MACHINE.get(tok)
+    if machine:
+        h["X-Platform-Machine"] = machine
+    return h
 
 
 def _upload(client: TestClient, tok: str, kind: str, name: str, data: bytes) -> dict:
@@ -75,31 +95,85 @@ def _poll(client: TestClient, tok: str, wid: str, times: int = 2) -> dict:
 
 def test_activate_login_and_duplicate(client):
     code = service.admin_create_codes(1, note="客户A")[0]["code"]
-    r = client.post("/api/platform/activate", json={"code": code.lower(), "name": "张三", "password": "123456"})
+    m1 = _next_machine()
+    r = client.post("/api/platform/activate", json={"code": code.lower(), "name": "张三", "password": "123456", "machineCode": m1})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["user"]["code"] == code
+    assert body["user"]["machineCode"] == m1
     assert body["user"]["balanceCents"] == 0
 
     # 同一激活码不能再次激活
-    r2 = client.post("/api/platform/activate", json={"code": code, "name": "李四", "password": "123456"})
+    r2 = client.post("/api/platform/activate", json={"code": code, "name": "李四", "password": "123456", "machineCode": _next_machine()})
     assert r2.status_code == 409
 
     # 错误密码
-    assert client.post("/api/platform/login", json={"code": code, "password": "bad-pass"}).status_code == 401
-    # 正确登录
-    r3 = client.post("/api/platform/login", json={"code": code, "password": "123456"})
+    assert client.post("/api/platform/login", json={"code": code, "password": "bad-pass", "machineCode": m1}).status_code == 401
+    # 正确登录（绑定机器）
+    r3 = client.post("/api/platform/login", json={"code": code, "password": "123456", "machineCode": m1})
     assert r3.status_code == 200
-    tok = r3.json()["token"]
-    me = client.get("/api/platform/me", headers=_headers("Bearer " + tok))
+    tok = "Bearer " + r3.json()["token"]
+    _TOKEN_MACHINE[tok] = m1
+    me = client.get("/api/platform/me", headers=_headers(tok))
     assert me.status_code == 200 and me.json()["name"] == "张三"
 
     # 未激活的码登录失败
     unused = service.admin_create_codes(1)[0]["code"]
-    assert client.post("/api/platform/login", json={"code": unused, "password": "123456"}).status_code == 401
+    assert client.post("/api/platform/login", json={"code": unused, "password": "123456", "machineCode": m1}).status_code == 401
     # 停用的激活码不能激活
     service.admin_disable_code(unused)
-    assert client.post("/api/platform/activate", json={"code": unused, "password": "123456"}).status_code == 403
+    assert client.post("/api/platform/activate", json={"code": unused, "name": "x", "password": "123456", "machineCode": _next_machine()}).status_code == 403
+
+
+def test_machine_binding_and_device_auto_login(client):
+    """机器码 + 激活码双重绑定：一机一码、令牌不能换机、申请解绑后换机重绑、本机免密自动进入。"""
+    m1 = "MC-1111-AAAA-BBBB-CCCC"
+    m2 = "MC-2222-AAAA-BBBB-CCCC"
+    c1 = service.admin_create_codes(1, note="机绑1")[0]["code"]
+    c2 = service.admin_create_codes(1, note="机绑2")[0]["code"]
+
+    # 缺机器码不能激活
+    r = client.post("/api/platform/activate", json={"code": c1, "name": "甲", "password": "123456"})
+    assert r.status_code == 400 and "机器码" in r.json()["detail"]
+    # 正常激活绑定 m1（小写也归一化）
+    r = client.post("/api/platform/activate", json={"code": c1, "name": "甲", "password": "123456", "machineCode": m1.lower()})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["user"]["machineCode"] == m1
+    uid = data["user"]["id"]
+    h1 = {"Authorization": "Bearer " + data["token"], "X-Platform-Machine": m1}
+    assert client.get("/api/platform/me", headers=h1).status_code == 200
+    # 同一台电脑不能再激活第二个激活码（一机一码）
+    r = client.post("/api/platform/activate", json={"code": c2, "name": "乙", "password": "123456", "machineCode": m1})
+    assert r.status_code == 409 and "此电脑" in r.json()["detail"]
+    # 令牌换到别的电脑不能用（带错机器码 / 不带机器码都拒绝）
+    assert client.get("/api/platform/me", headers={"Authorization": "Bearer " + data["token"], "X-Platform-Machine": m2}).status_code == 401
+    assert client.get("/api/platform/me", headers={"Authorization": "Bearer " + data["token"]}).status_code == 401
+    # 另一台电脑用激活码+密码登录被拒
+    r = client.post("/api/platform/login", json={"code": c1, "password": "123456", "machineCode": m2})
+    assert r.status_code == 403 and "绑定其他电脑" in r.json()["detail"]
+    # 绑定机器可正常登录
+    r = client.post("/api/platform/login", json={"code": c1, "password": "123456", "machineCode": m1})
+    assert r.status_code == 200
+    # 本机免密自动登录（再次打开软件不再显示登录页）
+    r = client.post("/api/platform/device-auth", json={"machineCode": m1})
+    assert r.status_code == 200, r.text
+    dev = r.json()
+    assert dev["token"] and dev["user"]["code"] == c1 and dev["user"]["machineCode"] == m1
+    assert client.get("/api/platform/me", headers={"Authorization": "Bearer " + dev["token"], "X-Platform-Machine": m1}).status_code == 200
+    # 未激活的机器不能免密进入
+    assert client.post("/api/platform/device-auth", json={"machineCode": m2}).status_code == 404
+
+    # 运营解绑设备：旧会话失效、本机免密失效；新电脑用激活码+密码登录成功并绑定新机器
+    admin_tok = admin_auth.issue_token()
+    r = client.post(f"/api/platform/admin/users/{uid}/unbind", headers={"X-Admin-Token": admin_tok})
+    assert r.status_code == 200
+    assert client.post("/api/platform/device-auth", json={"machineCode": m1}).status_code == 404
+    assert client.get("/api/platform/me", headers=h1).status_code == 401
+    r = client.post("/api/platform/login", json={"code": c1, "password": "123456", "machineCode": m2})
+    assert r.status_code == 200 and r.json()["user"]["machineCode"] == m2
+    assert client.post("/api/platform/device-auth", json={"machineCode": m2}).status_code == 200
+    assert client.post("/api/platform/device-auth", json={"machineCode": m1}).status_code == 404
 
 
 def test_login_rate_limit(env):
@@ -214,7 +288,7 @@ def test_works_and_assets_isolated_between_users(client):
     asset = _upload(client, tok_a, "image", "store.png", b"\x89PNG fake image")
     # 预览素材仅本人可取（头部令牌 / 查询参数令牌均可，供 <img>/<video> 使用）
     assert client.get(asset["previewUrl"], headers=_headers(tok_a)).status_code == 200
-    assert client.get(asset["previewUrl"] + "?t=" + tok_a.split(" ", 1)[1]).status_code == 200
+    assert client.get(asset["previewUrl"] + "?t=" + tok_a.split(" ", 1)[1] + "&m=" + _TOKEN_MACHINE[tok_a]).status_code == 200
     assert client.get(asset["previewUrl"], headers=_headers(tok_b)).status_code == 404
 
     gen_a = client.post(

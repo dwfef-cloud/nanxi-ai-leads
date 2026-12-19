@@ -87,6 +87,8 @@ def _cfg(**extra) -> dict:
            "selectedAccounts": [CHECKER, TARGET_A],
            "visibilityDetectionMethod": "window",
            "visibilitySampleSource": "local",
+           "visibilityProxyMode": "dynamic",
+           "visibilityProxyExtractUrl": "http://127.0.0.1:7890/proxy/extract",
            "visibilityLocalSampleIds": {TARGET_A: []},
            "visibilityLocalSampleKinds": ["main"]}
     cfg.update(extra)
@@ -113,16 +115,24 @@ def _patch_browser(monkeypatch, result):
 # 启动校验
 # --------------------------------------------------------------------------
 def test_config_problem_accepts_backend_api_selfcheck():
-    """高速模式按 UI 口径是「自检」：1 个账号即可，本地样本来源。"""
-    assert vis.config_problem({"visibilityDetectionMethod": "backend_api",
-                               "visibilitySampleSource": "local",
-                               "selectedAccounts": ["a"]}) is None
-    assert "本地评论" in vis.config_problem({"visibilityDetectionMethod": "backend_api",
-                                            "visibilitySampleSource": "recommend",
+    """高速模式按 UI 口径是「自检」：1 个账号 + 代理（与前端口径一致），本地样本来源。"""
+    ok = {"visibilityDetectionMethod": "backend_api",
+          "visibilitySampleSource": "local",
+          "visibilityProxyMode": "dynamic",
+          "visibilityProxyExtractUrl": "http://127.0.0.1:7890/proxy/extract",
+          "selectedAccounts": ["a"]}
+    assert vis.config_problem(ok) is None
+    assert "动态代理提取链接" in vis.config_problem({**ok, "visibilityProxyExtractUrl": ""})
+    assert "高速模式使用的代理地址" in vis.config_problem(
+        {**ok, "visibilityProxyMode": "static", "visibilityProxyAddress": ""})
+    assert vis.config_problem({**ok, "visibilityProxyMode": "static",
+                               "visibilityProxyAddress": "1.2.3.4:1080",
+                               "visibilityProxyExtractUrl": ""}) is None
+    assert "本地评论" in vis.config_problem({**ok, "visibilitySampleSource": "recommend",
                                             "selectedAccounts": ["a"]})
-    assert "1 个被检账号" in vis.config_problem({"visibilityDetectionMethod": "backend_api",
-                                                "visibilitySampleSource": "local",
-                                                "selectedAccounts": []})
+    assert "1 个被检账号" in vis.config_problem({**ok, "selectedAccounts": []})
+    # 前端口径：本地样本类型不能空
+    assert "本地评论类型" in vis.config_problem({**ok, "visibilityLocalSampleKinds": []})
 
 
 def test_config_problem_recommend_requires_persona_binding():
@@ -577,7 +587,7 @@ def test_selfcheck_no_sample_target(tmp_path, monkeypatch):
     db = _make_db(tmp_path)
     cfg = _cfg(visibilityDetectionMethod="backend_api",
                selectedAccounts=[TARGET_A],
-               visibilityLocalSampleIds={TARGET_A: []})
+               visibilityLocalSampleIds={})
     ctx, calls = _run_selfcheck(tmp_path, monkeypatch, db, cfg, _read_result([]))
     assert calls == []
     con = sqlite3.connect(db)

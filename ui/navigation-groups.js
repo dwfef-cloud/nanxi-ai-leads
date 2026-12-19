@@ -7,7 +7,7 @@
     { label: "线索管理", iconFrom: "线索库", items: ["线索采集", "线索库"] },
     { label: "账号运营", iconFrom: "账号池", items: ["账号池", "账号数据"] },
     /* order -7：整数槽位（CSS order 只认整数）。落在「养号」(-9)、「行业获客方案库」(-8) 、「评论获客」(-6) 之间 */
-    { label: "内容获客", iconFrom: "创作聚合", items: ["视频创作", "作品发布", "创作聚合"], order: -7 },
+    { label: "内容获客", iconFrom: "创作聚合", items: ["AI创作平台", "视频创作", "作品发布", "创作聚合"], order: -7 },
     { label: "互动与口碑", iconFrom: "消息聚合", items: ["消息聚合", "自动回复", "评论点赞", "舆评检测"] },
     { label: "任务监控", iconFrom: "监控任务", items: ["监控任务"] },
   ];
@@ -223,8 +223,9 @@
       items.set(menuItemLabel(item), item);
     });
 
+    var platform = document.body.classList.contains("platform-pane-open") && items.get("AI创作平台");
     var coze = document.body.classList.contains("coze-pane-open") && items.get("视频创作");
-    var active = coze || Array.from(items.values()).find(function (item) { return item.classList.contains("active"); });
+    var active = platform || coze || Array.from(items.values()).find(function (item) { return item.classList.contains("active"); });
     if (active) {
       var activeLabel = menuItemLabel(active);
       document.body.dataset.navModule = activeLabel === "线索库" ? "leads" : active.id === "industry-playbook-nav-entry" ? "industry-playbook" : activeLabel;

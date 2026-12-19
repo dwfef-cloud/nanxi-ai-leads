@@ -9,10 +9,58 @@
  * 不暴露 Node 能力、不暴露远程模块；数据通道仍走页面自己的 fetch（同源 /ipc）。
  */
 const { contextBridge, ipcRenderer } = require("electron");
+const os = require("os");
+const crypto = require("crypto");
+const { execFileSync } = require("child_process");
+
+/**
+ * 本机机器码（平台激活一机一码绑定）。
+ * 优先用 Windows MachineGuid（重装本软件、换网卡、改主机名都不变），
+ * 取不到时退回主机名 + 平台 + CPU + 网卡 MAC 的哈希；渲染进程经 window.__desktopShell.machineCode 读取。
+ */
+function computeMachineCode() {
+  try {
+    var seed = "";
+    if (process.platform === "win32") {
+      try {
+        var out = execFileSync(
+          "reg",
+          ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
+          { encoding: "utf8", windowsHide: true, timeout: 1500 },
+        );
+        var mm = /MachineGuid\s+REG_SZ\s+([0-9a-fA-F-]+)/.exec(String(out || ""));
+        if (mm) seed = "machine-guid:" + mm[1].toLowerCase();
+      } catch (e) { /* 受限环境退回硬件组合 */ }
+    }
+    if (!seed) {
+      var parts = ["host:" + os.hostname(), "plat:" + process.platform + ":" + process.arch];
+      try { var cpus = os.cpus() || []; if (cpus[0]) parts.push("cpu:" + (cpus[0].model || "")); } catch (e) {}
+      try {
+        var macs = [];
+        var ifs = os.networkInterfaces() || {};
+        Object.keys(ifs).forEach(function (k) {
+          (ifs[k] || []).forEach(function (ni) {
+            if (ni && ni.mac && ni.mac !== "00:00:00:00:00:00" && !ni.internal) macs.push(String(ni.mac).toLowerCase());
+          });
+        });
+        if (macs.length) parts.push("mac:" + macs.sort().join(","));
+      } catch (e) {}
+      seed = parts.join("|");
+    }
+    var hex = crypto.createHash("sha256").update(seed).digest("hex").toUpperCase().slice(0, 16);
+    return "MC-" + hex.slice(0, 4) + "-" + hex.slice(4, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16);
+  } catch (e) {
+    return "";
+  }
+}
+
+var MACHINE_CODE = computeMachineCode();
 
 contextBridge.exposeInMainWorld("__DESKTOP_SHELL__", true);
 contextBridge.exposeInMainWorld("__desktopShell", {
   version: "1.0.0",
+  machineCode: MACHINE_CODE,
+  getMachineCode: function () { return MACHINE_CODE; },
   commentLikeReal: true,
   leadgenReal: true,
   leadgenPlanVersion: 4,

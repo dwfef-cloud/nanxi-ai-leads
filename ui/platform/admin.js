@@ -3,7 +3,7 @@
   "use strict";
   var ADMIN_API = "/api/platform/admin";
   var TOKEN_KEY = "platform_admin_token_v1";
-  var A = { token: "", section: "overview", data: {} };
+  var A = { token: "", section: "overview", data: {}, free: false };
   try { A.token = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { /* ignore */ }
 
   function $(s, r) { return (r || document).querySelector(s); }
@@ -21,12 +21,34 @@
     clearTimeout(toastTimer); toastTimer = setTimeout(function () { el.hidden = true; }, err ? 4200 : 2400);
   }
 
-  async function rawFetch(url, opts) {
+  /* 本机免密登录：后端仅放行本机回环直连（或 ADMIN_FREE_LOGIN=1），失败则回退口令登录 */
+  async function autoLogin() {
+    try {
+      var res = await fetch("/admin/api/auto-login", { method: "POST", headers: { "X-Admin-Auto": "1" } });
+      if (!res.ok) return "";
+      var d = await res.json();
+      if (!d || !d.token) return "";
+      A.token = d.token; A.free = true;
+      try { localStorage.setItem(TOKEN_KEY, A.token); } catch (e) { /* ignore */ }
+      return A.token;
+    } catch (e) { return ""; }
+  }
+
+  async function rawFetch(url, opts, retried) {
     var res;
     try { res = await fetch(url, opts); } catch (e) { throw new Error("网络错误，请稍后重试"); }
     var data = null; try { data = await res.json(); } catch (e) { data = null; }
     if (res.status === 401 && url.indexOf("/admin/api/login") < 0) {
-      clearToken(); renderLogin("登录已过期，请重新登录");
+      if (!retried) {
+        clearToken();
+        var nt = await autoLogin();
+        if (nt) {
+          opts = opts || {};
+          opts.headers = Object.assign({}, opts.headers, { "X-Admin-Token": nt });
+          return rawFetch(url, opts, true);
+        }
+      }
+      clearToken(); A.free = false; renderLogin("登录已过期，请重新登录");
       throw new Error("登录已过期");
     }
     if (!res.ok) throw new Error((data && (data.detail || data.message)) || ("请求失败 HTTP " + res.status));
@@ -67,7 +89,7 @@
   /* ---------------- 外壳 ---------------- */
   var SECTIONS = [
     ["overview", "概览"], ["codes", "激活码"], ["users", "用户与余额"], ["orders", "充值订单"],
-    ["packages", "充值套餐"], ["redeem", "充值卡密"], ["prices", "价目表"], ["keys", "上游 Key"], ["settings", "收款设置"]
+    ["packages", "充值套餐"], ["redeem", "充值卡密"], ["prices", "价目表"], ["keys", "上游 Key"], ["upstream", "上游账户"], ["settings", "收款设置"]
   ];
   function renderShell() {
     $("#admRoot").innerHTML =
@@ -75,7 +97,7 @@
         '<div class="brand"><span class="logo">运</span><span>创作平台 · 运营后台</span></div>' +
         '<span class="sp"></span>' +
         '<a class="btn ghost sm" href="./index.html" target="_blank">打开客户门户 ↗</a>' +
-        '<button type="button" class="btn ghost sm" id="admLogout">退出</button>' +
+        (A.free ? '' : '<button type="button" class="btn ghost sm" id="admLogout">退出</button>') +
       '</header>' +
       '<div class="adm-layout">' +
         '<nav class="adm-nav" id="admNav">' + SECTIONS.map(function (s) {
@@ -83,35 +105,97 @@
         }).join("") + '</nav>' +
         '<div class="adm-main" id="admMain"></div>' +
       '</div>';
-    $("#admLogout").addEventListener("click", async function () {
+    var lo = $("#admLogout");
+    if (lo) lo.addEventListener("click", async function () {
       try { await rawFetch("/admin/api/logout", { method: "POST", headers: { "X-Admin-Token": A.token } }); } catch (e) { /* ignore */ }
-      clearToken(); renderLogin("");
+      clearToken(); A.free = false; renderLogin("");
     });
   }
   function loadSection() {
     $$("#admNav [data-sec]").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-sec") === A.section); });
     var main = $("#admMain");
     main.innerHTML = '<div class="empty">加载中…</div>';
-    var fn = { overview: loadOverview, codes: loadCodes, users: loadUsers, orders: loadOrders, packages: loadPackages, redeem: loadRedeem, prices: loadPrices, keys: loadKeys, settings: loadSettings }[A.section];
+    var fn = { overview: loadOverview, codes: loadCodes, users: loadUsers, orders: loadOrders, packages: loadPackages, redeem: loadRedeem, prices: loadPrices, keys: loadKeys, upstream: loadUpstream, settings: loadSettings }[A.section];
     if (fn) fn();
   }
 
   /* ---------------- 概览 ---------------- */
   async function loadOverview() {
     var o = await adm("/overview");
+    var bal = o.upstreamBalance || {};
+    var balTxt = bal.ok
+      ? (Number(bal.points).toFixed(0) + ' <span class="tiny muted">积分</span>')
+      : '<span style="font-size:15px;color:#f87171">' + esc(bal.error || "未获取") + '</span>';
+    var costSub = o.pointPrice > 0
+      ? '<div class="tiny muted">上游积分 ' + Number(o.upstreamCostPoints || 0).toFixed(2) + ' · ¥' + o.pointPrice + '/百积分</div>'
+      : '<div class="tiny muted" style="color:#fcd34d">未设置积分成本单价，成本按 0 计</div>';
+    var profitColor = o.grossProfitCents < 0 ? "#f87171" : "#4ade80";
+    var marginTxt = o.totalConsumedCents > 0
+      ? '<div class="tiny muted">毛利率 ' + (o.grossProfitCents / o.totalConsumedCents * 100).toFixed(1) + '%</div>' : "";
+    var alerts = "";
+    if (o.lowBalance) {
+      alerts += '<div class="work-err">上游熊猫积分余额偏低：当前 ' + Math.round(bal.points) + ' 积分，低于预警阈值 ' + o.lowBalancePoints + ' 积分。请尽快到 ggai.quantv.com 充值，否则客户生成会全部失败（费用会自动退回客户）。</div>';
+    }
+    if (!bal.ok && bal.error) {
+      alerts += '<div class="notice">上游余额：' + esc(bal.error) + ' → 到「上游账户」里配置令牌 / 刷新余额。</div>';
+    }
+    if ((o.succeededWorks || 0) > (o.costedWorks || 0)) {
+      alerts += '<div class="notice">有 ' + ((o.succeededWorks || 0) - (o.costedWorks || 0)) + ' 个已成功作品没有上游扣分记录（上游回调未带 chargePoints），这部分成本按 0 计，毛利偏高。</div>';
+    }
     $("#admMain").innerHTML =
       '<div class="row"><h2>平台概览</h2><span class="sp"></span><button type="button" class="btn ghost sm" data-aa="reload">刷新</button></div>' +
+      alerts +
       '<div class="stat-grid">' +
-        '<div class="stat"><div class="k">注册账号</div><div class="v">' + o.users + ' <span class="tiny muted">（启用 ' + o.activeUsers + '）</span></div></div>' +
         '<div class="stat"><div class="k">用户余额合计</div><div class="v">' + money(o.totalBalanceCents) + '</div></div>' +
         '<div class="stat"><div class="k">累计充值（订单+卡密）</div><div class="v">' + money(o.totalRechargedCents) + '</div></div>' +
         '<div class="stat"><div class="k">累计消费（净）</div><div class="v">' + money(o.totalConsumedCents) + '</div></div>' +
+        '<div class="stat"><div class="k">上游成本（积分折算）</div><div class="v">' + money(o.upstreamCostCents) + '</div>' + costSub + '</div>' +
+        '<div class="stat"><div class="k">毛利（消费 − 成本）</div><div class="v" style="color:' + profitColor + '">' + money(o.grossProfitCents) + '</div>' + marginTxt + '</div>' +
+        '<div class="stat"><div class="k">上游熊猫积分余额</div><div class="v" style="color:' + (o.lowBalance ? "#f87171" : "") + '">' + balTxt + '</div><div class="tiny muted">预警阈值 ' + Number(o.lowBalancePoints || 0).toFixed(0) + ' 积分</div></div>' +
+        '<div class="stat"><div class="k">注册账号</div><div class="v">' + o.users + ' <span class="tiny muted">（启用 ' + o.activeUsers + '）</span></div></div>' +
         '<div class="stat"><div class="k">待确认充值订单</div><div class="v" style="color:' + (o.pendingOrders ? "#fcd34d" : "#fff") + '">' + o.pendingOrders + '</div></div>' +
         '<div class="stat"><div class="k">作品总数</div><div class="v">' + o.works + '</div></div>' +
         '<div class="stat"><div class="k">未使用激活码</div><div class="v">' + o.unusedActivationCodes + '</div></div>' +
         '<div class="stat"><div class="k">未使用卡密</div><div class="v">' + o.unusedRedeemCodes + '</div></div>' +
       '</div>' +
-      '<div class="notice">差价模式：客户在平台按价目表付费充值 → 平台用统一上游 Key（熊猫 AI）批量充值/消耗 → 后台「价目表」控制每个功能的售价，即为毛利空间。待确认订单请到「充值订单」里核对到账后点确认。</div>';
+      '<div class="notice">差价模式：客户在平台按价目表付费充值 → 平台用统一上游 Key（熊猫 AI，你的 VIP 号）批量消耗 → 后台「价目表」控制每个功能的售价，售价 − 上游积分成本 = 毛利。成本单价和低余额预警在「上游账户」里设置。待确认订单请到「充值订单」里核对到账后点确认。</div>';
+  }
+
+  /* ---------------- 上游账户（熊猫积分余额 / 成本单价 / 低余额预警） ---------------- */
+  async function loadUpstream() {
+    var a = await adm("/upstream-account");
+    var bal = a.balance || {};
+    var low = a.lowBalance;
+    var tokBad = a.hasToken && bal.code === "wrong_token";
+    var balHtml = bal.ok
+      ? '<div style="font-size:28px;font-weight:800;color:' + (low ? "#f87171" : "#4ade80") + '">' + Number(bal.points).toFixed(0) + ' <span class="tiny muted">积分</span></div>'
+      : '<div class="work-err" style="margin:0">' + esc(bal.error || "尚未获取余额") + '</div>';
+    $("#admMain").innerHTML =
+      '<div class="row"><h2>上游账户（熊猫 AI）</h2><span class="sp"></span><button type="button" class="btn ghost sm" data-aa="refresh-upstream">刷新余额</button></div>' +
+      (low ? '<div class="work-err">余额偏低：当前 ' + Math.round(bal.points) + ' 积分，低于预警阈值 ' + a.lowBalancePoints + ' 积分，请尽快到 ggai.quantv.com 充值！</div>' : "") +
+      '<div class="stat-grid">' +
+        '<div class="stat" style="grid-column:span 2"><div class="k">熊猫账户积分余额</div><div class="v">' + balHtml + '</div>' +
+          '<div class="tiny muted">' + (bal.fetchedAt ? "更新于 " + esc(fmtTime(bal.fetchedAt)) + "（缓存 2 分钟，点右上角可强制刷新）" : "未查询过") + '</div></div>' +
+        '<div class="stat"><div class="k">低余额预警阈值</div><div class="v">' + Number(a.lowBalancePoints || 0).toFixed(0) + ' <span class="tiny muted">积分</span></div></div>' +
+        '<div class="stat"><div class="k">积分成本单价（VIP 实付）</div><div class="v">' + (a.pointPrice > 0 ? '¥' + a.pointPrice + ' <span class="tiny muted">/ 100 积分</span>' : '<span style="color:#fcd34d;font-size:15px">未设置</span>') + '</div></div>' +
+      '</div>' +
+      '<div class="card card-pad">' +
+        '<div class="row"><b>余额查询令牌（熊猫网页端登录态）</b><span class="badge ' + (a.hasToken ? (tokBad ? "warn" : "ok") : "") + '">' + (a.hasToken ? (tokBad ? "格式不对：存的是 API Key" : "已配置 " + esc(a.tokenMasked || "")) : "未配置") + '</span><span class="sp"></span><a class="btn ghost sm" href="https://ggai.quantv.com/" target="_blank" rel="noopener">打开熊猫平台登录 ↗</a></div>' +
+        '<div class="tiny muted">熊猫的 API Key（sk_ 开头）只能提交生成、不能查余额（会返回 401）。查余额要用 ggai.quantv.com <b>网页登录后</b>的 token：浏览器打开 ggai.quantv.com 登录 → 按 F12 → Application → Local Storage → 点 https://ggai.quantv.com → 复制 <code>token</code> 的值（eyJ 开头的一长串，不是 refreshToken）整串粘贴到下面。令牌只存服务端库，不下发客户、不回显。</div>' +
+        '<div class="form-row">' +
+          '<div class="field"><label>粘贴新的登录令牌（eyJ 开头；留空则不改）</label><input class="input" id="uaToken" type="password" autocomplete="off" placeholder="eyJhbGciOi..."></div>' +
+          '<button type="button" class="btn ghost sm" data-aa="clear-upstream-token">' + (a.hasToken ? "清除令牌" : "无令牌") + '</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card card-pad">' +
+        '<b>成本与预警设置</b>' +
+        '<div class="tiny muted">上游成本 = 每件成功作品熊猫实际扣的积分（chargePoints）× 积分单价；毛利 = 客户消费 − 上游成本。积分单价按你 VIP 实际充值价折算：例如 100 元买 1200 积分 → 100 × 100 ÷ 1200 ≈ 8.33 元/100 积分（填 8.33）。修改单价后历史作品的成本会自动重算。</div>' +
+        '<div class="form-row">' +
+          '<div class="field narrow"><label>每 100 积分成本（元）</label><input class="input" id="uaPrice" type="number" step="0.01" min="0" value="' + (a.pointPrice > 0 ? a.pointPrice : "") + '" placeholder="如 8.33"></div>' +
+          '<div class="field narrow"><label>低余额阈值（积分）</label><input class="input" id="uaLow" type="number" step="1" min="0" value="' + Number(a.lowBalancePoints || 0) + '"></div>' +
+          '<button type="button" class="btn" data-aa="save-upstream">保存并查询余额</button>' +
+        '</div>' +
+      '</div>';
   }
 
   /* ---------------- 激活码 ---------------- */
@@ -126,7 +210,7 @@
           '<div class="field"><label>备注（客户名 / 渠道）</label><input class="input" id="codeNote" placeholder="例如：张三 / 抖音引流"></div>' +
           '<button type="button" class="btn" data-aa="gen-codes">生成激活码</button>' +
         '</div>' +
-        '<div class="tiny muted">一个激活码只能激活一个账号（账号登录名就是激活码）；把激活码发给客户，客户在门户「首次激活」里自己设密码。</div>' +
+        '<div class="tiny muted">一个激活码绑定一台电脑（激活时自动记录本机机器码）；激活后该电脑再次打开软件自动进入，不再显示登录页。客户换电脑时在「用户与余额」里点「解绑设备」。</div>' +
       '</div>' +
       '<div class="card card-pad"><div class="tbl-wrap"><table class="table"><thead><tr><th>激活码</th><th>状态</th><th>备注</th><th>使用账号</th><th>生成时间</th><th>操作</th></tr></thead><tbody>' +
       (rows.length ? rows.map(function (r) {
@@ -145,17 +229,19 @@
       '<div class="row"><h2>用户与余额</h2><span class="sp"></span>' +
         '<input class="input" id="userQ" style="width:200px" placeholder="搜索激活码 / 昵称" value="' + esc(q || "") + '">' +
         '<button type="button" class="btn ghost sm" data-aa="search-users">搜索</button></div>' +
-      '<div class="card card-pad"><div class="tbl-wrap"><table class="table"><thead><tr><th>昵称</th><th>激活码</th><th class="num">余额</th><th class="num">累计充值</th><th class="num">累计消费</th><th class="num">作品</th><th>状态</th><th>注册时间</th><th>操作</th></tr></thead><tbody>' +
+      '<div class="card card-pad"><div class="tbl-wrap"><table class="table"><thead><tr><th>昵称</th><th>激活码</th><th>绑定机器码</th><th class="num">余额</th><th class="num">累计充值</th><th class="num">累计消费</th><th class="num">作品</th><th>状态</th><th>注册时间</th><th>操作</th></tr></thead><tbody>' +
       (rows.length ? rows.map(function (u) {
         return '<tr><td>' + esc(u.name) + '</td><td><span class="code-cell" data-copy="' + esc(u.code) + '">' + esc(u.code) + '</span></td>' +
+          '<td>' + (u.machineCode ? '<span class="code-cell" data-copy="' + esc(u.machineCode) + '" title="点击复制">' + esc(u.machineCode) + '</span>' : '<span class="muted">未绑定</span>') + '</td>' +
           '<td class="num"><b>' + money(u.balanceCents) + '</b></td><td class="num">' + money(u.totalRechargeCents) + '</td><td class="num">' + money(u.totalConsumedCents) + '</td><td class="num">' + u.worksCount + '</td>' +
           '<td>' + (u.status === "active" ? '<span class="badge ok">正常</span>' : '<span class="badge err">已停用</span>') + '</td><td>' + esc(fmtTime(u.createdAt)) + '</td>' +
-          '<td><div class="row" style="gap:5px">' +
+          '<td><div class="row" style="gap:5px;flex-wrap:wrap">' +
             '<button type="button" class="btn ghost sm" data-aa="adjust" data-id="' + esc(u.id) + '" data-name="' + esc(u.name) + '">调余额</button>' +
             '<button type="button" class="btn ghost sm" data-aa="toggle-user" data-id="' + esc(u.id) + '" data-status="' + esc(u.status) + '">' + (u.status === "active" ? "停用" : "启用") + '</button>' +
             '<button type="button" class="btn ghost sm" data-aa="reset-pw" data-id="' + esc(u.id) + '" data-name="' + esc(u.name) + '">重置密码</button>' +
+            (u.machineCode ? '<button type="button" class="btn ghost sm" data-aa="unbind" data-id="' + esc(u.id) + '" data-name="' + esc(u.name) + '">解绑设备</button>' : '') +
           '</div></td></tr>';
-      }).join("") : '<tr><td colspan="9" class="muted" style="text-align:center;padding:16px">暂无用户</td></tr>') +
+      }).join("") : '<tr><td colspan="10" class="muted" style="text-align:center;padding:16px">暂无用户</td></tr>') +
       '</tbody></table></div></div>';
   }
 
@@ -284,18 +370,28 @@
   }
 
   /* ---------------- 收款设置 ---------------- */
+  function qrAdminGrid(s) {
+    var qrs = s.qrs || [];
+    if (!qrs.length) return "";
+    return '<div class="qr-grid">' + qrs.map(function (q) {
+      return '<div class="qr-item"><div class="qr-box"><img src="' + esc(q.url) + '" alt="收款码"></div>' +
+        '<button type="button" class="btn ghost sm" data-aa="del-qr" data-qid="' + esc(q.id) + '">删除这张</button></div>';
+    }).join("") + '</div>';
+  }
   async function loadSettings() {
     var s = await adm("/settings");
+    var qrs = s.qrs || [];
+    var maxQrs = s.maxQrs || 9;
     $("#admMain").innerHTML =
       '<div class="row"><h2>收款与门户设置</h2><span class="sp"></span><button type="button" class="btn ghost sm" data-aa="reload">刷新</button></div>' +
       '<div class="card card-pad">' +
         '<div class="field"><label>平台名称</label><input class="input" id="stName" value="' + esc(s.platformName || "") + '"></div>' +
         '<div class="field"><label>充值说明</label><textarea class="input" id="stInfo" style="min-height:70px">' + esc(s.rechargeInfo || "") + '</textarea></div>' +
         '<div class="field"><label>收款方式 / 账号（展示给客户）</label><textarea class="input" id="stAccounts" style="min-height:84px" placeholder="例如：微信转账：wx_xxx（备注激活码后四位）&#10;支付宝：xxx@qq.com">' + esc(s.paymentAccounts || "") + '</textarea></div>' +
-        '<div class="row"><label class="btn ghost sm upload-btn" style="position:relative;overflow:hidden">＋ 上传收款码图片<input type="file" id="stQr" accept="image/*" style="position:absolute;inset:0;opacity:0"></label>' +
-          '<span class="tiny muted" id="stQrMsg">' + (s.hasQr ? "已上传收款码（客户下单时可见）" : "未上传收款码") + '</span>' +
+        '<div class="row"><label class="btn ghost sm upload-btn" style="position:relative;overflow:hidden">＋ 上传收款码图片（可多选）<input type="file" id="stQr" accept="image/*" multiple style="position:absolute;inset:0;opacity:0"></label>' +
+          '<span class="tiny muted" id="stQrMsg">' + (s.hasQr ? "已上传 " + qrs.length + " 张收款码（客户下单时可见，最多 " + maxQrs + " 张）" : "未上传收款码（可一次选多张，最多 " + maxQrs + " 张）") + '</span>' +
           '<span class="sp"></span><button type="button" class="btn" data-aa="save-settings">保存设置</button></div>' +
-        (s.hasQr ? '<div class="qr-box"><img src="/api/platform/recharge/qr?v=' + encodeURIComponent(s.qrVersion || "") + '" alt="收款码"></div>' : "") +
+        qrAdminGrid(s) +
       '</div>';
   }
 
@@ -344,6 +440,12 @@
         if (next === "disabled" && !confirm("停用该账号后客户将无法登录，确定？")) return;
         await adm("/users/" + btn.getAttribute("data-id") + "/status", { method: "POST", body: { status: next } });
         toast(next === "active" ? "已启用" : "已停用"); loadUsers($("#userQ") ? ($("#userQ").value || "").trim() : ""); return;
+      }
+      if (aa === "unbind") {
+        var ubName = btn.getAttribute("data-name");
+        if (!confirm("解绑「" + ubName + "」绑定的电脑？解绑后原电脑立即失效，客户需在新电脑用激活码+密码重新激活绑定。")) return;
+        await adm("/users/" + btn.getAttribute("data-id") + "/unbind", { method: "POST" });
+        toast("已解绑设备"); loadUsers($("#userQ") ? ($("#userQ").value || "").trim() : ""); return;
       }
       if (aa === "reset-pw") {
         var pw = prompt("给「" + btn.getAttribute("data-name") + "」设置新密码（6 位以上）：", "");
@@ -430,6 +532,36 @@
         await adm("/upstream-keys/" + btn.getAttribute("data-id"), { method: "DELETE" });
         toast("已删除"); loadKeys(); return;
       }
+      if (aa === "refresh-upstream") {
+        var rs = await adm("/upstream-account/refresh", { method: "POST" });
+        var rb = rs.balance || {};
+        toast(rb.ok ? "余额已刷新：" + Math.round(rb.points) + " 积分" : (rb.error || "查询失败"), !rb.ok);
+        loadUpstream(); return;
+      }
+      if (aa === "save-upstream") {
+        var ub = {
+          pointPrice: parseFloat($("#uaPrice").value || "0") || 0,
+          lowBalancePoints: parseFloat($("#uaLow").value || "0") || 0
+        };
+        var tk = ($("#uaToken").value || "").trim();
+        if (tk) ub.sessionToken = tk;
+        var ru = await adm("/upstream-account", { method: "PUT", body: ub });
+        var rub = ru.balance || {};
+        toast(rub.ok ? "已保存，当前余额 " + Math.round(rub.points) + " 积分" : "已保存" + (rub.error ? "（余额：" + rub.error + "）" : ""), !rub.ok && !!tk);
+        loadUpstream(); return;
+      }
+      if (aa === "clear-upstream-token") {
+        if (!confirm("清除已保存的熊猫登录令牌？清除后将无法查询余额。")) return;
+        await adm("/upstream-account", { method: "PUT", body: {
+          clearToken: true, pointPrice: parseFloat($("#uaPrice").value || "0") || 0, lowBalancePoints: parseFloat($("#uaLow").value || "0") || 0
+        }});
+        toast("已清除令牌"); loadUpstream(); return;
+      }
+      if (aa === "del-qr") {
+        if (!confirm("删除这张收款码？删除后客户将看不到它。")) return;
+        await adm("/settings/qr/" + encodeURIComponent(btn.getAttribute("data-qid") || ""), { method: "DELETE" });
+        toast("已删除收款码"); loadSettings(); return;
+      }
       if (aa === "save-settings") {
         await adm("/settings", { method: "PUT", body: {
           platformName: ($("#stName").value || "").trim(), rechargeInfo: ($("#stInfo").value || "").trim(), paymentAccounts: ($("#stAccounts").value || "").trim()
@@ -440,17 +572,28 @@
   });
   root.addEventListener("change", async function (ev) {
     var t = ev.target;
-    if (t && t.id === "stQr" && t.files && t.files[0]) {
-      try {
-        await rawFetch(ADMIN_API + "/settings/qr", { method: "POST", headers: { "X-Admin-Token": A.token, "Content-Type": t.files[0].type || "image/png" }, body: t.files[0] });
-        toast("收款码已上传"); loadSettings();
-      } catch (e) { toast(e.message || "上传失败", true); }
+    if (t && t.id === "stQr" && t.files && t.files.length) {
+      var files = Array.prototype.slice.call(t.files);
+      t.value = "";
+      var ok = 0, fail = "";
+      for (var i = 0; i < files.length; i++) {
+        try {
+          await rawFetch(ADMIN_API + "/settings/qr", { method: "POST", headers: { "X-Admin-Token": A.token, "Content-Type": files[i].type || "image/png" }, body: files[i] });
+          ok++;
+        } catch (e) { fail = (e && e.message) || "上传失败"; break; }
+      }
+      if (ok && !fail) toast(files.length > 1 ? "已上传 " + ok + " 张收款码" : "收款码已上传");
+      else if (ok && fail) toast("已上传 " + ok + " 张，" + fail, true);
+      else toast(fail || "上传失败", true);
+      loadSettings();
     }
   });
 
   /* ---------------- 启动 ---------------- */
   async function boot() {
-    if (!A.token) { renderLogin(""); return; }
+    if (!A.token) {
+      if (!(await autoLogin())) { renderLogin(""); return; }
+    }
     try {
       await rawFetch("/admin/api/me", { headers: { "X-Admin-Token": A.token } });
       renderShell();

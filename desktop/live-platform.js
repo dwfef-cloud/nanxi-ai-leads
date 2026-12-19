@@ -267,6 +267,7 @@ async function typeCommentHuman(text, io, active) {
 function ownCommentProbe(text, nickname) {
   return `(() => {
     const normalize = value => String(value || '')
+      .replace(/[\\u200b-\\u200f\\u202a-\\u202e\\u2060\\ufeff]/g, '')
       .split(String.fromCharCode(160)).join(' ').replace(/\\s+/g, ' ').trim();
     const want = normalize(${JSON.stringify(String(text || ""))});
     const me = normalize(${JSON.stringify(String(nickname || ""))});
@@ -285,8 +286,9 @@ function ownCommentProbe(text, nickname) {
         .replace(/\\s*(?:作者赞过|作者已赞|作者)$/, '');
       const info = own('.comment-item-info-wrap');
       const cEl = (info && info.nextElementSibling) || own(
-        '[data-e2e="comment-level-1"], [class*="comment-content"], [class*="CommentContent"]');
-      const content = normalize((cEl && cEl.innerText) || '');
+        '[data-e2e="comment-level-1"], [class*="comment-content"], [class*="CommentContent"], .FduGc_lz, .Sh1Da424');
+      let content = normalize((cEl && cEl.innerText) || '');
+      if (!content) content = normalize(String(row.innerText || '').split('\\n').slice(1, 4).join(' '));
       if (!content || !content.includes(want)) continue;
       hits.push({author, exact: content === want});
     }
@@ -407,7 +409,11 @@ const SUBMIT_JS = `(() => {
   const safeHit=hit && (hit===el || el.contains(hit) ||
     (container.contains(hit) && hit.contains(el) &&
       hit.matches('button,[role="button"],.commentInput-right-ct,[class*="send"],[class*="submit"]')));
-  return safeHit ? {x,y} : null;
+  if(!safeHit)return null;
+  return {x,y,tag:el.tagName,cls:String(el.className||'').slice(0,80),
+    w:Math.round(r.width),h:Math.round(r.height),
+    source:named.length?'named':preferred.length?'preferred':iconPreferred.length?'icon':"text",
+    hitTag:hit?hit.tagName:''};
 })()`;
 
 const SUBMIT_DIAG_JS = `(() => {
@@ -422,7 +428,15 @@ const SUBMIT_DIAG_JS = `(() => {
       return {tag:el.tagName,className:String(el.className||'').slice(0,80),role:el.getAttribute('role')||'',
         label:['发送','评论','发布'].includes(text)?text:'',disabled:!!el.disabled||el.getAttribute('aria-disabled')==='true',visible:visible(el)};
     });
-  return {editorTag:editor?.tagName||'',editorClass:String(editor?.className||'').slice(0,100),container:true,controls};
+  const spans=Array.from(container.querySelectorAll('.commentInput-right-ct span')).slice(0,12).map(el=>{
+    const r=el.getBoundingClientRect(),cs=getComputedStyle(el);
+    return {cls:String(el.className||'').slice(0,60),w:Math.round(r.width),h:Math.round(r.height),
+      x:Math.round(r.left),y:Math.round(r.top),display:cs.display,opacity:cs.opacity,
+      svg:!!el.querySelector('svg'),text:String(el.innerText||'').replace(/\\s+/g,' ').trim().slice(0,12)};
+  });
+  return {editorTag:editor?.tagName||'',editorClass:String(editor?.className||'').slice(0,100),container:true,controls,spans,
+    activeTag:document.activeElement?.tagName||'',activeClass:String(document.activeElement?.className||'').slice(0,80),
+    docVisible:document.visibilityState};
 })()`;
 
 function stateProbe(action, {feedVideoId} = {}) {
@@ -690,13 +704,20 @@ async function executeLive(command, io) {
     // 没有这个基线，别人发过同样的模板评论就会被当成「我发出去了」——
     // 用户在 2026-11-19 明确点名过这个假成功隐患。
     const ownBefore = await io.evaluate(ownCommentProbe(command.text,scope.nickname)).catch(()=>null);
+    // 点发送前再取一次实时控件：等待循环里的坐标可能已过时（按钮刚显示/布局变化），
+    // 点空只会让输入框失焦收起，平台请求一条都不会发出。
+    const freshSubmit=await io.evaluate(SUBMIT_JS).catch(()=>null);
+    if(freshSubmit)submit=freshSubmit;
+    try{diagTrace('comment-submit-ready',JSON.stringify({...submit,cmd:command.type,video:videoIdOf(command.videoUrl),
+      docVisible:await io.evaluate('document.visibilityState').catch(()=>''),before:ownBefore}));}catch(_){}
     submitted=true;
     await io.click(submit.x,submit.y);
+    let ownAfter=ownBefore, clickRetried=false;
+    const expected={videoId:videoIdOf(command.videoUrl),text:command.text.trim(),commentId:command.commentId||"",imageUri,
+      stickerId:command.stickerId||'',mentions:extras.targets(command)};
     for(let i=0;i<16;i++) {
       await io.sleep(700);
-      const receipts=await io.evaluate(`(window.__commentReceipts||[]).filter(e=>e.seq>${Number(seq)})`);
-      const expected={videoId:videoIdOf(command.videoUrl),text:command.text.trim(),commentId:command.commentId||"",imageUri,
-        stickerId:command.stickerId||'',mentions:extras.targets(command)};
+      const receipts=await io.evaluate(`(window.__commentReceipts||[]).filter(e=>e.seq>${Number(seq)})`).catch(()=>[]);
       const result=classifyCommentReceipts(receipts,expected);
       // 回执带 cid 且视频/文案全对上，就是平台自己认了这次提交，不需要 DOM 再凑一份证据。
       // 旧写法要求「回执 + 页面可见」双证据，评论区虚拟列表一滚走就判 uncertain，
@@ -715,18 +736,51 @@ async function executeLive(command, io) {
           error:`平台拒绝本次评论（HTTP ${failure.platformHttp}，平台错误码 ${failure.platformCode}）；该条不再重试，冷却 5 分钟后自动恢复写入`,
           text:command.text.trim(),videoUrl:command.videoUrl,...(imageUri?{imageUri}:{})};
       }
+      // 没回执时轮询页面上的「自己署名 + 同文案」评论：评论区是懒加载的，
+      // 提交后列表可能在几秒后才出现新评论，只在最后看一次会漏判成功。
+      if(i>=1 && i%2===1) {
+        const seen=await io.evaluate(ownCommentProbe(command.text,scope.nickname)).catch(()=>null);
+        if(seen && (!ownAfter || seen.mine>ownAfter.mine || seen.total>ownAfter.total)) ownAfter=seen;
+        if(seen && (!ownBefore || seen.mine>ownBefore.mine) && seen.mine>0 && !receipts.length) {
+          const cleared=await io.evaluate(`(() => { const ed=document.querySelector('.comment-input-inner-container [contenteditable="true"]'); return !ed || !String(ed.innerText||'').trim(); })()`).catch(()=>false);
+          if(cleared) return {ok:true,status:"sent_ok",code:"visible_own_comment_verified",
+            text:command.text.trim(),videoUrl:command.videoUrl,visible:true,...(imageUri?{imageUri}:{})};
+        }
+      }
+      // 点完约 1.5s 仍停在同一个已聚焦、文案未变且发送按钮仍可点的编辑器上：
+      // 多半是点击没落到按钮上（点空会失焦，失焦后不会命中这里）。平台自己有
+      // 提交中锁，同一次提交重复触发不会重复发两条，所以只补点一次。
+      if(i===2 && !clickRetried) {
+        const still=await io.evaluate(`(() => {
+          const ed=document.activeElement;
+          if(!ed || !ed.matches('[contenteditable="true"]'))return null;
+          if(!ed.closest('.comment-input-inner-container'))return null;
+          const text=String(ed.innerText||'').split(String.fromCharCode(160)).join(' ').trim();
+          return text===${JSON.stringify(command.text.trim())}?{text}:null;
+        })()`).catch(()=>null);
+        if(still) {
+          const again=await io.evaluate(SUBMIT_JS).catch(()=>null);
+          if(again) {
+            clickRetried=true;
+            try{diagTrace('comment-submit-retry',JSON.stringify({...again,video:videoIdOf(command.videoUrl)}));}catch(_){}
+            await io.click(again.x,again.y);
+          }
+        }
+      }
     }
     // 回执钩子包装的是 window.fetch，只认 URL 里的 /comment/publish|/comment/post。
     // 平台换接口路径、改走 XHR，钩子就永远是空的 —— 真机上已经出现过
     // 「评论其实发出去了、回执却一条没有」，把成功判成 comment_receipt_missing。
     // 所以回执为空时再看一眼页面上到底有没有这段文字：有就是发出去了。
-    const ownAfter = await io.evaluate(ownCommentProbe(command.text,scope.nickname)).catch(()=>null);
+    const ownFinal = await io.evaluate(ownCommentProbe(command.text,scope.nickname)).catch(()=>null);
+    if(ownFinal && (!ownAfter || ownFinal.mine>ownAfter.mine || ownFinal.total>ownAfter.total)) ownAfter=ownFinal;
     const editorState = await io.evaluate(`(() => {
       const ed=document.querySelector('[contenteditable="true"],textarea');
       const btn=document.querySelector('[data-e2e="comment-publish"],[data-e2e="comment-submit"]');
-      return {self:!!ed, text:ed?String(ed.value||ed.innerText||'').slice(0,40):'',
+      return {self:!!ed, text:ed?String(ed.value||ed.innerText||'').slice(0,60):'',
         btn:!!btn, disabled:!!(btn&&(btn.disabled||btn.getAttribute('aria-disabled')==='true')),
-        guard:!!document.querySelector('#captcha_container,[data-e2e="verify-dialog"]')};
+        guard:!!document.querySelector('#captcha_container,[data-e2e="verify-dialog"]'),
+        docVisible:document.visibilityState, items:document.querySelectorAll('[data-e2e="comment-item"]').length};
     })()`).catch(()=>null);
     // 判据：①同文案的可见条数比提交前多 ②多出来的那条署名是当前账号。
     // 只满足①不满足② = 页面上多出来的那条是别人发的同款模板，不能算我成功。
@@ -734,7 +788,7 @@ async function executeLive(command, io) {
     const mineGrew = !!ownBefore && !!ownAfter && ownAfter.mine > ownBefore.mine;
     const unmatchedCommentRequests = await io.evaluate('window.__commentUnmatchedRequests || []').catch(()=>[]);
     try{require('./diag-log').trace('reply-diag',
-      JSON.stringify({receipts:0,before:ownBefore,after:ownAfter,editor:editorState,
+      JSON.stringify({receipts:0,before:ownBefore,after:ownAfter,editor:editorState,submit,retried:clickRetried,
         unmatchedCommentRequests:Array.isArray(unmatchedCommentRequests)?unmatchedCommentRequests.slice(-8):[]}));}catch(_){}
     if(grew && ownAfter.mine > 0) return {ok:true,status:"sent_ok",code:"visible_own_comment_verified",
       text:command.text.trim(),videoUrl:command.videoUrl,visible:true,...(imageUri?{imageUri}:{})};

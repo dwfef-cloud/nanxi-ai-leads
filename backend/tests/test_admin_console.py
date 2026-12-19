@@ -239,3 +239,32 @@ def test_local_demo_code_still_works(monkeypatch, tmp_path):
     demo = ll.issue_demo_code(ttl_hours=1)["code"]
     assert ll.activate(demo)["success"] is True
     assert ll.auth_overlay()["entitlementVerified"] is True
+
+
+# ---------------- 本机免密登录 ----------------
+def test_auto_login_local_issues_working_token():
+    r = client.post("/admin/api/auto-login", headers={"X-Admin-Auto": "1"})
+    assert r.status_code == 200, r.text
+    tok = r.json()["token"]
+    assert client.get("/admin/api/me", headers={"X-Admin-Token": tok}).status_code == 200
+    assert client.get("/admin/api/overview", headers={"X-Admin-Token": tok}).status_code == 200
+
+
+def test_auto_login_requires_marker_header():
+    # 缺 X-Admin-Auto 自定义头（跨站表单无法伪造）→ 拒绝
+    assert client.post("/admin/api/auto-login").status_code == 403
+
+
+def test_auto_login_policy_rejects_remote_and_proxied(monkeypatch):
+    from app.admin import auth as admin_auth
+    monkeypatch.delenv("ADMIN_FREE_LOGIN", raising=False)
+    assert admin_auth.auto_login_allowed("127.0.0.1", "") is True
+    assert admin_auth.auto_login_allowed("::1", "") is True
+    assert admin_auth.auto_login_allowed("testclient", "") is True
+    assert admin_auth.auto_login_allowed("192.168.1.20", "") is False
+    assert admin_auth.auto_login_allowed("203.0.113.9", "") is False
+    # 本机反代转发的远端请求：TCP 是回环但 XFF 是远端 → 拒绝
+    assert admin_auth.auto_login_allowed("127.0.0.1", "203.0.113.9") is False
+    # 显式开关可放开（自担风险）
+    monkeypatch.setenv("ADMIN_FREE_LOGIN", "1")
+    assert admin_auth.auto_login_allowed("203.0.113.9", "") is True
