@@ -847,7 +847,6 @@ def active_automation_tasks(_: dict | None = None) -> list[dict]:
         account_id = str(item.get("accountId") or "").strip()
         if not account_id or account_id in seen:
             continue
-        seen.add(account_id)
         kind = str(item.get("kind") or "")
         task_kind = _UI_TASK_KIND.get(kind, "entity_leadgen")
         rec = _task_record(kind, str(item.get("taskId") or ""))
@@ -858,26 +857,43 @@ def active_automation_tasks(_: dict | None = None) -> list[dict]:
 
             if runners.is_auto_reply_config(runners.task_config(rec)):
                 task_kind = "self_warmup"
-        acc = _account_row(account_id)
         cfg = rec.get("configSnapshot") if isinstance(rec.get("configSnapshot"), dict) else {}
-        entry = {
-            "id": account_id,
-            "accountId": account_id,
-            "taskId": str(item.get("taskId") or rec.get("taskId") or ""),
-            "taskKind": task_kind,
-            "viewKey": f"{_VIEW_PREFIX.get(task_kind, 'douyin')}_{account_id}",
-            "platform": str(acc.get("platform") or rec.get("platform") or "douyin"),
-            "name": str(rec.get("name") or acc.get("name") or item.get("name") or ""),
-            "nickname": str(rec.get("nickname") or acc.get("nickname") or ""),
-            "status": "running",
-            "startedAt": item.get("startedAt"),
-            "stats": dict(item.get("stats") or rec.get("stats") or {}),
-            "isSessionFinished": False,
-        }
-        if task_kind == "nurture":
-            entry["durationMin"] = cfg.get("nurtureDurationMin") or cfg.get("durationMin")
-            entry["durationMax"] = cfg.get("nurtureDurationMax") or cfg.get("durationMax")
-        out.append(entry)
+        # 吞评检测常规互检：所选账号全员互相检测（A 检 B、B 检 A），大屏按每个
+        # 互检账号各出一张卡片。以前只按 runtime 线程的执行账号出 1 张，
+        # 勾了 2 个互检账号时大屏只看得到 1 个（2026-12-19 用户反馈）。
+        account_ids = [account_id]
+        srcs = cfg.get("sourceTypes") if isinstance(cfg.get("sourceTypes"), list) else []
+        if (kind == "entity"
+                and any(str(s) in ("comment_visibility", "entity_comment_visibility")
+                        for s in srcs)
+                and str(cfg.get("visibilityDetectionMethod") or "window") != "backend_api"):
+            sel = [str(a or "").strip() for a in (cfg.get("selectedAccounts") or [])
+                   if str(a or "").strip()]
+            if len(sel) > 1:
+                account_ids = sel
+        for aid in account_ids:
+            if aid in seen:
+                continue
+            seen.add(aid)
+            acc = _account_row(aid)
+            entry = {
+                "id": aid,
+                "accountId": aid,
+                "taskId": str(item.get("taskId") or rec.get("taskId") or ""),
+                "taskKind": task_kind,
+                "viewKey": f"{_VIEW_PREFIX.get(task_kind, 'douyin')}_{aid}",
+                "platform": str(acc.get("platform") or rec.get("platform") or "douyin"),
+                "name": str(rec.get("name") or acc.get("name") or item.get("name") or ""),
+                "nickname": str(acc.get("nickname") or rec.get("nickname") or ""),
+                "status": "running",
+                "startedAt": item.get("startedAt"),
+                "stats": dict(item.get("stats") or rec.get("stats") or {}),
+                "isSessionFinished": False,
+            }
+            if task_kind == "nurture":
+                entry["durationMin"] = cfg.get("nurtureDurationMin") or cfg.get("durationMin")
+                entry["durationMax"] = cfg.get("nurtureDurationMax") or cfg.get("durationMax")
+            out.append(entry)
     return out
 
 

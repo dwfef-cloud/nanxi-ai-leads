@@ -13,15 +13,16 @@ const source = fs.readFileSync(SRC, 'utf8');
 const m = source.match(/const COMMENT_EXTRACT_JS = `([\s\S]*?)`;\n\nfunction commentExtractScript/);
 assert.ok(m, 'COMMENT_EXTRACT_JS not found');
 
-function makeScript({ limit = 60, rounds = 12, windowMinutes = 0 } = {}) {
+function makeScript({ limit = 60, rounds = 12, windowMinutes = 0, thorough = false } = {}) {
   // m[1] 是源码文本，反斜杠是双写的（模板字符串字面量），用 eval 还原成运行时真实文本
   const tpl = eval('`' + m[1] + '`');
   return tpl
     .replace(/__COMMENT_WINDOW_MINUTES__/g, String(windowMinutes))
     .replace(/__EXPAND_SUB_COMMENTS__/g, 'false')
+    .replace(/__COMMENT_THOROUGH__/g, thorough ? 'true' : 'false')
     .replace(/__COMMENT_SCROLL_ROUNDS__/g, String(rounds))
     .replace(/__COMMENT_LIMIT__/g, String(limit))
-    .replace(/__COMMENT_EXTRACT_CAP__/g, String(Math.min(limit, 120)));
+    .replace(/__COMMENT_EXTRACT_CAP__/g, String(Math.min(limit, thorough ? 200 : 120)));
 }
 
 // 最小 DOM：模拟 20 条评论的虚拟列表。querySelectorAll('[data-e2e="comment-item"]')
@@ -130,4 +131,14 @@ test('累积去重：同一条评论在相邻视口重复出现只记一次', as
   const res = await run(script, dom);
   const keys = res.comments.map(c => c.nickname + '|' + c.text);
   assert.equal(new Set(keys).size, keys.length, '出现重复评论');
+});
+
+test('生产函数 commentExtractScript 不留未替换占位符（回归：CAP 只换第一处）', () => {
+  const fm = source.match(/function commentExtractScript\(options = \{\}\) \{[\s\S]*?\n\}/);
+  assert.ok(fm, 'commentExtractScript not found');
+  const tpl = eval('`' + m[1] + '`');
+  const build = new Function('COMMENT_EXTRACT_JS', fm[0] + '; return commentExtractScript;')(tpl);
+  const out = build({ limit: 60, expandSubComments: true, commentWindowMinutes: 30 });
+  assert.equal(/__[A-Z][A-Z0-9_]+__/.test(out), false,
+    '生成脚本里残留未替换占位符：' + String(out.match(/__[A-Z][A-Z0-9_]+__/)));
 });

@@ -261,26 +261,59 @@ def test_run_visibility_empty_comment_area_is_inconclusive(tmp_path, monkeypatch
 
 
 def test_run_visibility_no_sample_target(tmp_path, monkeypatch):
+    """两个互检账号都没勾选样本：各自记一条 no_sample，不冒充结论。"""
     db = _make_db(tmp_path)
     cfg = _cfg(visibilityLocalSampleIds={TARGET_A: []})
     ctx = _run(tmp_path, monkeypatch, db, cfg, _read_result([]))
     con = sqlite3.connect(db)
-    row = con.execute("SELECT visibility_status,comment FROM leads").fetchone()
-    assert row[0] == "no_sample"
-    assert ctx.stats["visibilitySampleCounts"]["missing"] == 1
-    assert ctx.stats["visibilityAccounts"][0]["status"] == "no_sample"
+    rows = con.execute("SELECT visibility_status FROM leads").fetchall()
+    assert rows and all(r[0] == "no_sample" for r in rows)
+    assert ctx.stats["visibilitySampleCounts"]["missing"] == 2
+    assert all(r["status"] == "no_sample" for r in ctx.stats["visibilityAccounts"])
 
 
-def test_run_visibility_respects_per_target_cap(tmp_path, monkeypatch):
+def test_run_visibility_local_checks_all_selected_samples(tmp_path, monkeypatch):
+    """本地评论模式：勾了几条就检几条，不被 visibilitySamplesPerTarget（推荐页口径）截断。
+
+    2026-12-19 真机：勾了 5 条评论，配置默认 visibilitySamplesPerTarget=1，
+    每账号只检第一条样本，后面的都没核对（只出 1 条结论）。
+    """
+    from app import comment_likes
+
     db = _make_db(tmp_path)
     _seed_sample(db, TARGET_A, "样本一")
     _seed_sample(db, TARGET_A, "样本二")
-    key = _sample_key(db, TARGET_A)
-    cfg = _cfg(visibilityLocalSampleIds={TARGET_A: [key, key]},
+    page = comment_likes.service(db).candidates({"accountId": TARGET_A})
+    keys = [it["id"] for it in page["items"]]
+    assert len(keys) >= 2
+    cfg = _cfg(visibilityLocalSampleIds={TARGET_A: keys},
                visibilitySamplesPerTarget=1)
     ctx = _run(tmp_path, monkeypatch, db, cfg,
                _read_result([{"nickname": "被检A", "text": "样本一"}]))
-    assert ctx.stats["visibilitySampleCounts"]["requested"] == 1
+    counts = ctx.stats["visibilitySampleCounts"]
+    assert counts["requested"] == 2
+    assert counts["normal"] == 1 and counts["abnormal"] == 1
+
+
+def test_run_visibility_mutual_check_covers_both_accounts(tmp_path, monkeypatch):
+    """2 个互检账号两个都要被检：A 检 B、B 检 A，读取各用对方账号的会话。"""
+    db = _make_db(tmp_path)
+    _seed_sample(db, CHECKER, "检测号的样本")
+    _seed_sample(db, TARGET_A, "被检A的样本")
+    cfg = _cfg(selectedAccounts=[CHECKER, TARGET_A],
+               visibilityLocalSampleIds={CHECKER: [_sample_key(db, CHECKER)],
+                                         TARGET_A: [_sample_key(db, TARGET_A)]})
+    calls = _patch_browser_calls(monkeypatch, _read_result(
+        [{"nickname": "路人", "text": "别的评论"}]))
+    ctx = _make_ctx(tmp_path, db)
+    monkeypatch.setattr("app.runtime.runners.log", lambda *a, **k: None)
+    vis.run_visibility(ctx, {"id": ctx.task_id, "name": "吞评检测"}, cfg)
+
+    assert sorted(c[1].get("account_id") for c in calls) == sorted([CHECKER, TARGET_A])
+    accts = {r["accountId"] for r in ctx.stats["visibilityAccounts"]}
+    assert accts == {CHECKER, TARGET_A}
+    assert ctx.stats["visibilitySampleCounts"]["requested"] == 2
+    assert ctx.stats["visibilitySampleCounts"]["abnormal"] == 2
 
 
 def test_run_visibility_rejects_inside_runner(tmp_path, monkeypatch):
@@ -307,7 +340,8 @@ def test_run_visibility_same_sample_rerun_refreshes(tmp_path, monkeypatch):
     _run(tmp_path, monkeypatch, db, cfg,
          _read_result([{"nickname": "别人", "text": "评论没了"}]))
     con = sqlite3.connect(db)
-    rows = con.execute("SELECT visibility_status FROM leads").fetchall()
+    rows = con.execute("SELECT visibility_status FROM leads "
+                       "WHERE visibility_status != 'no_sample'").fetchall()
     assert len(rows) == 1
     assert rows[0][0] == "not_visible"
 
@@ -595,3 +629,26 @@ def test_selfcheck_no_sample_target(tmp_path, monkeypatch):
     assert row[0] == "no_sample"
     assert ctx.stats["visibilitySampleCounts"]["missing"] == 1
     assert ctx.stats["visibilityAccounts"][0]["status"] == "no_sample"
+
+
+def test_active_automation_tasks_expands_visibility_accounts(monkeypatch):
+    """实况大屏：吞评检测常规互检按所选账号各出一张卡片（不再只有执行账号 1 个）。"""
+    from app.api import aggregate, task_runner
+    from app.runtime import registry
+
+    monkeypatch.setattr(registry, "active", lambda kind="": [{
+        "kind": "entity", "taskId": "vis_t1", "runId": "r1", "accountId": CHECKER,
+        "name": "", "trigger": "manual", "startedAt": 1, "stats": {}}])
+    monkeypatch.setattr(task_runner, "active_records", lambda: [])
+    monkeypatch.setattr(aggregate, "_task_record", lambda kind, tid: {
+        "id": tid, "name": "吞评检测 测试", "configSnapshot": {
+            "sourceTypes": ["comment_visibility"],
+            "selectedAccounts": [CHECKER, TARGET_A],
+            "visibilityDetectionMethod": "window"}})
+    monkeypatch.setattr(aggregate, "_account_row", lambda aid: {
+        "id": aid, "name": "名-" + aid, "nickname": "昵-" + aid, "platform": "douyin"})
+
+    rows = aggregate.active_automation_tasks({})
+    assert [r["accountId"] for r in rows] == [CHECKER, TARGET_A]
+    assert [r["nickname"] for r in rows] == ["昵-" + CHECKER, "昵-" + TARGET_A]
+    assert all(r["taskKind"] == "entity_leadgen" for r in rows)

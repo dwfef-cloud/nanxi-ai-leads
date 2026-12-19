@@ -374,6 +374,10 @@ const COMMENT_EXTRACT_JS = `(async () => {
   const restoreTop = wideLayout ? videoTop : commentTop;
   const scrollMaxRounds = __COMMENT_SCROLL_ROUNDS__;
   const wantItems = __COMMENT_LIMIT__;
+  // thorough：吞评检测专用。按 wantItems 一直滚到读够或评论区到底，
+  // 不走下面「瞄一眼/扫一圈/驻足」的真人浏览档位（scan 档默认读 25-30 条就停，
+  // 样本评论排在 30 名以后就会被误判成 «疑似吞评»）。
+  const THOROUGH = __COMMENT_THOROUGH__;
   const jitter = (min, max) => min + Math.floor(Math.random() * Math.max(1, max - min + 1));
   // 档位（2026-11-20 全网行为数据口径）：真人大多数只扫一眼热评就走——
   // 视线研究实测「每次打开评论区平均只停 2.71 秒、每次会话平均 5.5 次滚动」，
@@ -405,7 +409,10 @@ const COMMENT_EXTRACT_JS = `(async () => {
   let tierName = 'scan';
   let stopItems = wantItems;
   let tierBudgetS = jitter(8, 20);
-  if (railCount != null && railCount < 20) {
+  if (THOROUGH) {
+    // 审核口径：评论多的视频也要读到本次上限为止（时间只受 timeout 约束）
+    tierName = 'thorough'; stopItems = wantItems; tierBudgetS = 600;
+  } else if (railCount != null && railCount < 20) {
     tierName = 'glance'; stopItems = Math.min(wantItems, 8); tierBudgetS = jitter(1, 4);
   } else if (railCount != null && railCount > 500) {
     tierName = 'stay'; tierBudgetS = jitter(20, 40);
@@ -564,9 +571,10 @@ const COMMENT_EXTRACT_JS = `(async () => {
     try { scroller.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (e) {}
     await sleep(jitter(800, 1500));
     // 视线被某条评论「停住」：高赞/有意思的内容会多看 1.5-3 秒（视线研究口径）
-    if (Math.random() < 0.2) { pauses += 1; await sleep(jitter(1500, 3000)); }
+    // thorough 审核模式不模拟驻足（200 条要滚几十屏，停顿会把 90s 预算耗光）
+    if (!THOROUGH && Math.random() < 0.2) { pauses += 1; await sleep(jitter(1500, 3000)); }
     // 每滚三屏算「看了一段」：停下来多读一会，再继续往下
-    if ((i + 1) % 3 === 0) { pauses += 1; await sleep(jitter(2000, 3000)); }
+    if (!THOROUGH && (i + 1) % 3 === 0) { pauses += 1; await sleep(jitter(2000, 3000)); }
     // 追加内容时虚拟列表可能重建容器：每轮重新确认一次
     if (!canScroll(scroller)) scroller = findScroller() || scroller;
     // 每屏都把当前可见评论并入累积集（必须在回翻顶部前抓，回收前留住）。
@@ -635,13 +643,21 @@ function commentExtractScript(options = {}) {
   // 滚动轮数与抽取上限跟着本次要的条数走：只取 4 条时没必要滚 10 屏，
   // 要 60 条时又必须多滚几轮（实测 37 条要滚 7 轮）。
   const limit = Math.max(4, Math.min(parseInt(options.limit, 10) || 40, 200));
-  const rounds = Math.max(5, Math.min(12, Math.ceil(limit / 6) + 3));
+  const thorough = options.thorough === true;
+  // 每屏约 6-8 条：thorough 要 200 条得滚 ~35 轮（上限 40），普通浏览最多 12 轮。
+  const maxRounds = thorough ? 40 : 12;
+  const rounds = Math.max(5, Math.min(maxRounds, Math.ceil(limit / 5) + 4));
+  const cap = Math.min(limit, thorough ? 200 : 120);
   return COMMENT_EXTRACT_JS
     .replace('__COMMENT_WINDOW_MINUTES__', String(safeMinutes))
     .replace('__EXPAND_SUB_COMMENTS__', options.expandSubComments === true ? 'true' : 'false')
+    .replace('__COMMENT_THOROUGH__', thorough ? 'true' : 'false')
     .replace('__COMMENT_SCROLL_ROUNDS__', String(rounds))
     .replace('__COMMENT_LIMIT__', String(limit))
-    .replace('__COMMENT_EXTRACT_CAP__', String(Math.min(limit, 120)));
+    // 模板里 __COMMENT_EXTRACT_CAP__ 出现两处（harvest 与最终返回各一处），
+    // 字符串 replace 只换第一处，第二处会留成未定义变量在页面脚本里抛
+    // ReferenceError —— 必须用全局替换。
+    .replace(/__COMMENT_EXTRACT_CAP__/g, String(cap));
 }
 
 /** 搜索结果页：视频 + 作者（线索采集要的是「谁在发什么」，不只是链接） */
@@ -4050,7 +4066,9 @@ async function readComments(cmd) {
                    click: panelState.click || null } };
         // 90s：人式翻阅要「滚一段停一下、每三屏多停一会、再分段往上翻」，
         // 60 条上限时实测约 30s，留够余量给慢网络下的懒加载。
-        let page = await evaluate(view, commentExtractScript({ ...cmd, limit }), 90000);
+        // thorough（吞评检测）要滚几十屏读满 200 条，90s 不够，放宽到 240s
+        const extractTimeout = cmd.thorough === true ? 240000 : 90000;
+        let page = await evaluate(view, commentExtractScript({ ...cmd, limit }), extractTimeout);
         // 兜底：窗口明明 show 了但被别的窗口盖住（远程桌面 / 息屏唤醒常见），
         // Chromium 仍判 hidden，懒加载照样不触发。这时短暂真显示 + 置顶逼它认一帧，
         // 重读一次；置顶立即还回去，不挡用户。
@@ -4058,7 +4076,7 @@ async function readComments(cmd) {
           try { if (typeof view.showForCheck === "function") view.showForCheck(); } catch (_) {}
           await new Promise((r) => setTimeout(r, 450));
           try { if (typeof view.releaseTopmost === "function") view.releaseTopmost(); } catch (_) {}
-          page = await evaluate(view, commentExtractScript({ ...cmd, limit }), 90000);
+          page = await evaluate(view, commentExtractScript({ ...cmd, limit }), extractTimeout);
         }
         if (immersiveFeed) {
           const panelAfterRead = await readPanel();
@@ -5253,6 +5271,14 @@ async function runCommand(cmd) {
     return await require("./system-settings").handleShellCommand(cmd);
   }
   workerRunIds.set(accountKey(cmd.accountId), String(cmd.runId || ""));
+  // 自动回复任务开始时主动把执行画面弹到实况大屏（2026-12-19）。
+  // 只读轻量命令：不碰页面、不写作用域、不安全门禁，只让页面侧 focusLiveTask
+  // 把该账号执行视图挂到大屏并把主窗切到「实况大屏」导航项。
+  if (cmd.type === "focus-automation") {
+    const done = typeof liveDashboardHooks?.focus === "function"
+      ? liveDashboardHooks.focus(cmd) : false;
+    return { ok: !!done, code: done ? "dashboard_focus_requested" : "dashboard_hook_unavailable" };
+  }
   try {
     // 直播间动作走自己的执行器：目标是 live.douyin.com/<roomId>，没有 videoId，
     // 与「视频页动作」那套（live-platform）不是同一条路径。
@@ -5311,10 +5337,15 @@ async function runCommand(cmd) {
     if (cmd.type === "send-dm-chat") {
       // 自动回复的私信发送：目标不是某个视频里的人，而是私信列表里的某个会话，
       // 所以不走 live-platform / live-room 那两条路由（它们都要求视频或直播间地址）。
-      const view = getLiveWindow(cmd.accountId);
+      // 2026-12-19：改用 getWorker 共用 surface（大屏挂的就是它），不再用屏幕外
+      // 独立窗口 —— 这样私信会话在实况大屏里可见。surface 默认 park 在隐藏宿主，
+      // 所以用 visibleForAction 先安静显示并等一帧，可信点击才进得去页面。
+      const view = getWorker(cmd.accountId);
       liveViews.add(view);
       try {
         await loadPage(view, DM_CHAT_URL, 9000);
+        const actionable = await visibleForAction(view);
+        if (!actionable) return { ok: false, status: "skipped", code: "dm_view_not_visible" };
         const io = {
           evaluate: (code, ms) => evaluate(view, code, ms || 20000),
           click: async (x, y) => {
@@ -5331,6 +5362,7 @@ async function runCommand(cmd) {
         return await require("./autoreply-dm").send(cmd, io);
       } finally {
         liveViews.delete(view);
+        if (typeof view.hideQuiet === "function") { try { view.hideQuiet(); } catch (_) {} }
       }
     }
     if (cmd.type === "sample-dom") return await sampleDom(cmd);

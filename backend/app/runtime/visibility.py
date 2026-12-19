@@ -3,8 +3,10 @@
 语义（与壳页面口径一致）
 ------------------
 - 检测方式「常规互检 / 账号窗口检测」（visibilityDetectionMethod=window）：
-  检测账号（selectedAccounts[0]）逐个打开被检账号的样本视频，读取评论区，
-  按昵称 + 正文核对样本评论是否还在 → visible / not_visible /
+  所选账号全员互检——每个账号勾选的本地评论样本都会被核对，由另一个账号的
+  登录会话打开其样本视频、读取评论区（thorough 模式，每视频最多读
+  READ_LIMIT=200 条，不走「真人浏览档位」的 25-30 条截断），按昵称 + 正文
+  核对样本评论是否还在 → visible / not_visible /
   inconclusive（读取失败或评论区为空，无法判定）。
 - 检测方式「高速模式」（backend_api）：**不是平台接口**，按壳页面文案它
   是「自检」——不需要互检账号，被检账号用自己的登录会话读自己视频的
@@ -52,7 +54,7 @@ CONFIG_SOURCES = (SOURCE, FRONTEND_SOURCE)
 SAMPLE_KINDS = ("main", "reply", "profile")
 DEFAULT_SAMPLE_KINDS = ("main", "profile")
 MAX_SAMPLES_PER_TARGET = 100
-READ_LIMIT = 60          # 常规互检每条视频读取的评论条数（与评论读取器一致）
+READ_LIMIT = 200         # 常规互检每条视频最多读取的评论条数（与壳侧 read-comments 上限一致）
 SELF_CHECK_LIMIT = 200   # 高速自检每条视频最多读取条数（壳侧单次上限）
 VIDEO_COOLDOWN = (1.2, 2.5)   # 逐视频之间的随机间隔（秒），读动作保持克制
 
@@ -157,7 +159,13 @@ def _account_name(accounts: dict, account_id: str) -> str:
 
 
 def _resolve_samples(db_path, cfg: dict, target: str) -> list[dict]:
-    """把某被检账号勾选的本地样本解析成 [{videoUrl, authorName, content, kind}]。"""
+    """把某被检账号勾选的本地样本解析成 [{videoUrl, authorName, content, kind}]。
+
+    本地评论模式：用户勾了几条就检几条（上限 MAX_SAMPLES_PER_TARGET）。
+    visibilitySamplesPerTarget 是「推荐页随机评论」模式的发表条数，壳页面只在
+    推荐页模式显示该输入框（默认值 1）；本地模式若也按它截断，用户勾的 5 条
+    会被悄悄截成 1 条——只检第一条、后面的都不看（2026-12-19 真机实锤）。
+    """
     selected = cfg.get("visibilityLocalSampleIds") or {}
     ids = selected.get(target)
     if not isinstance(ids, list) or not ids:
@@ -177,8 +185,7 @@ def _resolve_samples(db_path, cfg: dict, target: str) -> list[dict]:
         if not page.get("hasMore"):
             break
         cursor = int(page.get("nextCursor") or cursor + 50)
-    cap = _per_target_cap(cfg)
-    return items[:cap] if cap else items[:MAX_SAMPLES_PER_TARGET]
+    return items[:MAX_SAMPLES_PER_TARGET]
 
 
 def _per_target_cap(cfg: dict) -> int:
@@ -212,7 +219,10 @@ def _match_comment(comments: list[dict], sample: dict) -> dict | None:
 
 def _read_video(ctx: Ctx, url: str, *, account_id: str = "", limit: int = READ_LIMIT,
                 expand_replies: bool = False) -> tuple[list[dict], str]:
-    cmd: dict = {"type": "read-comments", "videoUrls": [url], "limit": limit}
+    # thorough：吞评检测要把评论区读够才能核对样本，不走「真人浏览档位」的
+    # 条数/时间截断（scan 档默认读 25-30 条就走，样本排在后面会被误判吞评）。
+    cmd: dict = {"type": "read-comments", "videoUrls": [url], "limit": limit,
+                 "thorough": True}
     if expand_replies:
         # 样本里有楼中楼回复时才展开：展开会多点「展开 N 条回复」，纯主评
         # 样本保持旧行为（不点、不拖慢）。
@@ -379,29 +389,24 @@ def run_visibility(ctx: Ctx, rec: dict, cfg: dict) -> None:
     if str(cfg.get("visibilitySampleSource") or "local") == "recommend":
         return _run_recommend(ctx, cfg, accounts, selected)
 
-    checker, targets = selected[0], selected[1:]
-    if checker not in accounts:
-        _fail(ctx, f"检测账号 {checker} 不在账号池中，请重新选择")
-        _finish_visibility(ctx, "")
-        return
-    unknown = [t for t in targets if t not in accounts]
+    checker = selected[0]
+    unknown = [a for a in selected if a not in accounts]
     if unknown:
-        _fail(ctx, f"被检账号已失效：{'、'.join(unknown)}，请重新选择")
+        _fail(ctx, f"互检账号已失效：{'、'.join(unknown)}，请重新选择")
         _finish_visibility(ctx, "")
         return
 
-    checker_name = _account_name(accounts, checker)
+    names = "、".join(_account_name(accounts, a) for a in selected)
 
     plans: dict[str, list[dict]] = {}
-    for target in targets:
-        plans[target] = _resolve_samples(ctx.db_path, cfg, target)
+    for acc in selected:
+        plans[acc] = _resolve_samples(ctx.db_path, cfg, acc)
 
     total_samples = sum(len(v) for v in plans.values())
     log(ctx, f"吞评检测参数（运行 {(ctx.run_id or '')[-6:]}）：常规互检，"
-             f"检测账号 {checker_name}，被检账号 {len(targets)} 个，"
-             f"样本 {total_samples} 条（每账号上限 "
-             f"{_per_target_cap(cfg) or '不限'}），每视频读取前 {READ_LIMIT} 条",
-             "normal")
+             f"互检账号 {len(selected)} 个（{names}），"
+             f"样本 {total_samples} 条（按各账号勾选的评论全部核对），"
+             f"每视频最多读取 {READ_LIMIT} 条", "normal")
     if not total_samples:
         log(ctx, "没有任何可用样本：请在建单页为被检账号勾选本地已发表的评论"
                  "（只统计确认发表成功的记录）", "warning")
@@ -412,15 +417,26 @@ def run_visibility(ctx: Ctx, rec: dict, cfg: dict) -> None:
     account_rows: list[dict] = []
     rows_written = 0
 
-    for target in targets:
+    # 真正的互检：每个所选账号都要被检，由另一个账号的登录会话去读它的评论区
+    # （2 个账号时 A 检 B、B 检 A；3 个及以上轮流配对，A 检其余、B 检 A……）。
+    # 以前只把 selectedAccounts[0] 当「检测账号」、其余才是被检账号——勾 2 个
+    # 账号时第 1 个账号的样本永远不检、实况大屏也只出现 1 个被检账号
+    # （2026-12-19 用户反馈：两个互检账号只显示 1 个、勾选的 5 条只检 1 条）。
+    # 有勾选样本的账号先检，没样本的账号（只当读者）排后面出「无样本」交代
+    ordered = ([a for a in selected if plans.get(a)]
+               + [a for a in selected if not plans.get(a)])
+    for target in ordered:
         if ctx.stop.is_set():
             break
         target_name = _account_name(accounts, target)
+        peers = [a for a in selected if a != target]
+        peer = peers[0] if peers else ctx.account_id   # 读取用的会话（检方账号）
         rows_written += _check_target(ctx, target, target_name,
-                                      plans.get(target) or [], checker,
-                                      checker_name, counts, account_rows)
+                                      plans.get(target) or [], peer,
+                                      _account_name(accounts, peer),
+                                      counts, account_rows, account_id=peer)
 
-    _wrap_up(ctx, checker_name, counts, account_rows, rows_written)
+    _wrap_up(ctx, names, counts, account_rows, rows_written)
 
 
 def _run_selfcheck(ctx: Ctx, cfg: dict, accounts: dict, selected: list[str]) -> None:
@@ -895,8 +911,8 @@ def _record(ctx: Ctx, counts: dict, per: dict, sample: dict, status: str,
 def _finish_visibility(ctx: Ctx, checker_name: str) -> None:
     counts = ctx.stats.get("visibilitySampleCounts") or {}
     account_total = len(ctx.stats.get("visibilityAccounts") or [])
-    summary = (f"吞评检测结束：检测账号 {checker_name or '未指定'}，"
-               f"被检账号 {account_total} 个，"
+    who = f"互检账号 {checker_name}，" if checker_name else ""
+    summary = (f"吞评检测结束：{who}被检账号 {account_total} 个，"
                f"样本 {counts.get('requested', 0)} 条，"
                f"正常 {counts.get('normal', 0)}、疑似吞评 {counts.get('abnormal', 0)}、"
                f"未完成 {counts.get('inconclusive', 0)}、无样本 {counts.get('missing', 0)}，"
