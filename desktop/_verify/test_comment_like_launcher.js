@@ -3,7 +3,7 @@ const {createCommentLikeLauncher}=require('../comment-like-launcher');
 function fixture(overrides={}){
  const calls=[];
  const targets=[{videoUrl:'video',authorName:'作者',content:'评论',commentId:'123456789'}];
- const io={runtime:async()=>({taskIds:[]}),preview:async id=>({taskId:id,attempts:targets.length,targetCount:targets.length,binding:'reviewed',targets}),
+ const io={runtime:async()=>({taskIds:[]}),preview:async id=>({taskId:id,accounts:[{accountId:'a',nickname:'测试账号'}],attempts:targets.length,targetCount:targets.length,binding:'reviewed',targets}),
  confirm:async()=>{throw Error('confirmation dialog must not be called');},
  prepare:async(id,binding)=>{calls.push(['prepare',id,binding]);return 'exact-approved-file';},
  activate:async file=>calls.push(['activate',file]),start:async id=>{calls.push(['start',id]);return {success:true,mode:'live'};},...overrides};
@@ -15,8 +15,8 @@ test('native preflight launches only the reviewed task without a confirmation di
 });
 test('launcher rejects incomplete or oversized preflight manifests',async()=>{
  for(const preview of [
-  {taskId:'comment_like_one',attempts:2,targetCount:2,binding:'x',targets:[{}]},
-  {taskId:'comment_like_one',attempts:101,targetCount:101,binding:'x',targets:Array.from({length:101},()=>({}))},
+  {taskId:'comment_like_one',accounts:[{accountId:'a'}],attempts:2,targetCount:2,binding:'x',targets:[{}]},
+  {taskId:'comment_like_one',accounts:[{accountId:'a'}],attempts:101,targetCount:101,binding:'x',targets:Array.from({length:101},()=>({}))},
  ]){
   const {run,calls}=fixture({preview:async()=>preview});
   assert.equal((await run('comment_like_one')).success,false);assert.deepEqual(calls,[]);
@@ -31,14 +31,20 @@ test('changed selection or blocked history never activates or starts',async()=>{
 });
 test('second click cannot replace the scope while preflight is pending',async()=>{
  let release;const pending=new Promise(r=>release=r);
- const {run,calls}=fixture({preview:async id=>{await pending;return {taskId:id,attempts:1,targetCount:1,binding:'reviewed',targets:[{}]};}});
+ const {run,calls}=fixture({preview:async id=>{await pending;return {taskId:id,accounts:[{accountId:'a'}],attempts:1,targetCount:1,binding:'reviewed',targets:[{}]};}});
  const first=run('comment_like_one');
  assert.equal((await run('comment_like_two')).success,false);release();await first;
  assert.deepEqual(calls,[['prepare','comment_like_one','reviewed'],['activate','exact-approved-file'],['start','comment_like_one']]);
 });
 test('invalid task or substituted preview cannot start',async()=>{
- const {run,calls}=fixture({preview:async()=>({taskId:'other',attempts:1,binding:'x'})});
+ const {run,calls}=fixture({preview:async()=>({taskId:'other',accounts:[{accountId:'a'}],attempts:1,targetCount:1,binding:'x',targets:[{}]})});
  assert.equal((await run('../scope')).success,false);assert.equal((await run('comment_like_one')).success,false);assert.deepEqual(calls,[]);
+});
+test('multi-account preview with multiple comments per account can launch',async()=>{
+ const targets=[{commentId:'1'},{commentId:'2'}];
+ const preview=async id=>({taskId:id,accounts:[{accountId:'a'},{accountId:'b'}],targets,attempts:4,targetCount:4,binding:'reviewed'});
+ const {run,calls}=fixture({preview});assert.deepEqual(await run('comment_like_one'),{success:true,mode:'live'});
+ assert.deepEqual(calls,[['prepare','comment_like_one','reviewed'],['activate','exact-approved-file'],['start','comment_like_one']]);
 });
 test('default task projection never promotes offline completions or counters',async()=>{
  const fs=require('node:fs'),path=require('node:path');

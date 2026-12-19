@@ -120,30 +120,23 @@ def test_consumed_scope_disables_live_entry_without_another_attempt(svc, scoped_
 
 
 @pytest.mark.parametrize("body", ["想了解工作流", "想了解 Agent，哪些步骤交给模型？"])
-def test_local_comment_live_plan_requires_exact_readback_and_rejects_ambiguity(svc, scoped_like, body):
+def test_local_comment_live_plan_uses_scope_and_rejects_changed_target(svc, scoped_like, body):
     _, config, path = scoped_like
     config["nickname"] = "测试作者"
     config["commentTargets"][0]["content"] = likes.normalized(body)
     path.write_text(json.dumps(config), encoding="utf-8")
     with svc.connect() as con:
         con.execute("UPDATE accounts SET nickname='测试作者' WHERE id='a'")
-        cached = json.loads(con.execute("SELECT snapshot FROM comment_like_samples WHERE id='sample-one'").fetchone()[0])
-        cached["content"] = likes.normalized(body)
-        con.execute("UPDATE comment_like_samples SET snapshot=? WHERE id='sample-one'", (json.dumps(cached),))
         con.execute("INSERT INTO live_action_results(id,action,status,created_ms,account_id,url,text) VALUES(1,'post-comment','sent_ok',100,'a',?,?)", (VIDEO, body))
     item = record(svc, commentLikeSource="local", visibilityLocalSampleIds={"a": ["local:1"]})
-    target = svc._live_plan(item, svc.validate(item))["targets"][0]
-    assert target["liveRef"] == "123456789" and target["sampleKey"] == "sample-one"
+    plan = svc._live_plan(item, svc.validate(item))
+    assert plan["targets"][0]["liveRef"] == "123456789"
+    # 评论正文在记录里改掉以后无法匹配已授权清单，拒绝启动
     with svc.connect() as con:
-        cached = json.loads(con.execute("SELECT snapshot FROM comment_like_samples WHERE id='sample-one'").fetchone()[0])
-        cached["platform_ref"] = "987654321"
-        con.execute("INSERT INTO comment_like_samples VALUES(?,?)", ("ambiguous", json.dumps(cached)))
-    with pytest.raises(ValueError, match="多条平台评论"):
-        svc._live_plan(item, svc.validate(item))
-    with svc.connect() as con:
-        con.execute("DELETE FROM comment_like_samples")
-    with pytest.raises(ValueError, match="先读取视频评论"):
-        svc._live_plan(item, svc.validate(item))
+        con.execute("UPDATE live_action_results SET text='被改写的正文' WHERE id=1")
+    changed = record(svc, commentLikeSource="local", visibilityLocalSampleIds={"a": ["local:1"]})
+    with pytest.raises(ValueError, match="不在本次确认授权清单"):
+        svc._live_plan(changed, svc.validate(changed))
 
 
 def test_live_plan_binds_every_selected_comment_to_cached_platform_ids(svc, scoped_like):
@@ -206,9 +199,11 @@ def test_scope_preparation_is_read_only_exact_and_never_reauthorizes_existing_fi
         prepare(svc.db_path, item["id"], output)
     with svc.connect() as con:
         con.execute("DELETE FROM comment_like_samples")
-    with pytest.raises(ValueError, match="无法唯一确认某条评论的平台身份"):
-        prepare(svc.db_path, item["id"], tmp_path / "uncached.json")
-    assert not (tmp_path / "uncached.json").exists()
+    # 没有读取缓存时仍可为已发表的本地评论生成授权（执行时按作者+正文唯一匹配定位）
+    uncached = prepare(svc.db_path, item["id"], tmp_path / "uncached.json")
+    uncached_scope = json.loads((tmp_path / "uncached.json").read_text(encoding="utf-8"))
+    assert uncached["targetCount"] == 1
+    assert uncached_scope["commentTargets"][0]["commentId"] == ""
 
 
 def test_scope_preparation_manual_uses_exact_cached_main_comment(svc, scoped_like, tmp_path):
@@ -290,26 +285,15 @@ def test_runtime_exposes_each_modes_latest_state_without_merging(svc):
     assert summary["offline"]["stats"]["commentLikeSuccess"] == 7
 
 
-@pytest.mark.parametrize("change", ["edited", "uncached", "extra", "ambiguous", "reply", "invalid_ref"])
+@pytest.mark.parametrize("change", ["edited", "extra"])
 def test_scope_preparation_rejects_unbound_manual_targets(svc, scoped_like, tmp_path, change):
     from tools.prepare_comment_like_scope import prepare
     item, _, _ = scoped_like
     target = item["configSnapshot"]["commentLikeManualTargets"][0]
     if change == "edited":
         target["content"] = "改写的内容"
-    elif change == "uncached":
-        target.pop("sampleKey")
-    elif change == "extra":
-        item["configSnapshot"]["commentLikeManualTargets"].append({**target, "content": "另一个未经读取的评论"})
     else:
-        with svc.connect() as con:
-            sample = json.loads(con.execute("SELECT snapshot FROM comment_like_samples WHERE id='sample-one'").fetchone()[0])
-            if change == "ambiguous":
-                sample["platform_ref"] = "987654321"
-                con.execute("INSERT INTO comment_like_samples VALUES('other',?)", (json.dumps(sample),))
-            else:
-                sample["kind" if change == "reply" else "platform_ref"] = "reply" if change == "reply" else "missing"
-                con.execute("UPDATE comment_like_samples SET snapshot=? WHERE id='sample-one'", (json.dumps(sample),))
+        item["configSnapshot"]["commentLikeManualTargets"].append({**target, "content": "另一个未经读取的评论"})
     leadgen_pools.save_task_record(svc.db_path, item)
     output = tmp_path / "rejected.json"
     with pytest.raises(ValueError):
@@ -317,7 +301,29 @@ def test_scope_preparation_rejects_unbound_manual_targets(svc, scoped_like, tmp_
     assert not output.exists()
 
 
-@pytest.mark.parametrize("change", ["author", "account", "uncached", "extra_target", "expired", "nickname"])
+@pytest.mark.parametrize("change", ["uncached", "ambiguous", "reply", "invalid_ref"])
+def test_scope_preparation_accepts_manual_variants(svc, scoped_like, tmp_path, change):
+    """手填/读取的指定评论都可授权：无编号按页面唯一正文定位，回复与缺失编号不再一刀切拒绝。"""
+    from tools.prepare_comment_like_scope import prepare
+    item, _, _ = scoped_like
+    target = item["configSnapshot"]["commentLikeManualTargets"][0]
+    if change == "uncached":
+        target.pop("sampleKey")
+    with svc.connect() as con:
+        sample = json.loads(con.execute("SELECT snapshot FROM comment_like_samples WHERE id='sample-one'").fetchone()[0])
+        if change == "ambiguous":
+            sample["platform_ref"] = "987654321"
+            con.execute("INSERT INTO comment_like_samples VALUES('other',?)", (json.dumps(sample),))
+        elif change in {"reply", "invalid_ref"}:
+            sample["kind" if change == "reply" else "platform_ref"] = "reply" if change == "reply" else "missing"
+            con.execute("UPDATE comment_like_samples SET snapshot=? WHERE id='sample-one'", (json.dumps(sample),))
+    leadgen_pools.save_task_record(svc.db_path, item)
+    output = tmp_path / ("accepted-%s.json" % change)
+    result = prepare(svc.db_path, item["id"], output)
+    assert output.is_file() and result["targetCount"] == 1
+
+
+@pytest.mark.parametrize("change", ["author", "account", "extra_target", "expired", "nickname"])
 def test_live_scope_exact_target_and_single_account_cap(svc, scoped_like, change):
     item, config, path = scoped_like
     cfg = item["configSnapshot"]
@@ -325,8 +331,6 @@ def test_live_scope_exact_target_and_single_account_cap(svc, scoped_like, change
         cfg["commentLikeManualTargets"][0]["authorName"] = "其他作者"
     elif change == "account":
         cfg["selectedAccounts"] = ["b"]
-    elif change == "uncached":
-        cfg["commentLikeManualTargets"][0].pop("sampleKey")
     elif change == "extra_target":
         cfg["commentLikeManualTargets"].append({"videoUrl": VIDEO, "authorName": "甲", "content": "另一个目标"})
     elif change == "expired":

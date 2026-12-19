@@ -51,29 +51,41 @@ def video_url(value):
 
 
 def _nick_key(value):
-    return normalized(value).casefold()
+    key = normalized(value).casefold()
+    return ("n:" + key) if len(key) >= 2 else ""
+
+
+def _remark_key(value):
+    """「王炸2号--实验室」「获客王炸2号」这类本地备注：换号重建后序号不变。"""
+    text = normalized(value).replace("获客", "")
+    match = re.search(r"([\u4e00-\u9fff]{1,4}\d{1,3}号)", text)
+    return ("t:" + match.group(1)) if match else ""
 
 
 def account_aliases(con):
-    """Map current account id → all historical ids sharing the same Douyin nickname.
+    """Map current account id → all historical ids of the same Douyin account.
 
     Account rows can be re-created (new local id) while the Douyin login is the
-    same person, which orphans old live_action_results rows. Nickname is the
-    only stable identity available offline, so we recover it from task payloads
-    that store accountId + nickname pairs.
+    same person, which orphans old live_action_results rows. Two offline
+    identities are available: the profile nickname stored in historical
+    payloads, and the numbered local remark (王炸N号) that survives rebuilds.
+    Both keys are unioned so a renamed account still finds its old records.
     """
     pairs = {}
 
-    def add(account_id, nickname):
-        account_id, key = str(account_id or "").strip(), _nick_key(nickname)
-        if account_id and len(key) >= 2:
-            pairs.setdefault(key, set()).add(account_id)
+    def add(account_id, nickname=None, remark=None):
+        account_id = str(account_id or "").strip()
+        if not account_id:
+            return
+        for key in (_nick_key(nickname), _remark_key(remark)):
+            if key:
+                pairs.setdefault(key, set()).add(account_id)
 
     try:
         con.row_factory = sqlite3.Row
         for row in con.execute("SELECT * FROM accounts"):
             data = dict(row)
-            add(data.get("id"), data.get("nickname") or data.get("name"))
+            add(data.get("id"), data.get("nickname"), data.get("name"))
     except sqlite3.Error:
         pass
 
@@ -85,9 +97,10 @@ def account_aliases(con):
             item = stack.pop()
             if isinstance(item, dict):
                 aid = item.get("accountId") or item.get("account_id")
-                nick = item.get("nickname") or item.get("accountName") or item.get("account_name")
-                if aid and nick:
-                    add(aid, nick)
+                nick = (item.get("nickname") or item.get("accountName")
+                        or item.get("account_name"))
+                if aid:
+                    add(aid, nick, item.get("name"))
                 stack.extend(item.values())
             elif isinstance(item, list):
                 stack.extend(item)
@@ -108,11 +121,26 @@ def account_aliases(con):
             except (ValueError, TypeError):
                 continue
 
-    aliases = {}
-    for key, ids in pairs.items():
-        for account_id in ids:
-            aliases.setdefault(account_id, set()).update(ids)
-    return aliases
+    # 同一个账号可以同时带「昵称」与「备注序号」两个键，用并查集把交叠的键连成一个组。
+    parent = {}
+
+    def find(node):
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    for ids in pairs.values():
+        ordered = sorted(ids)
+        for other in ordered[1:]:
+            ra, rb = find(ordered[0]), find(other)
+            if ra != rb:
+                parent[ra] = rb
+    groups = {}
+    for node in list(parent):
+        groups.setdefault(find(node), set()).add(node)
+    return {node: groups[find(node)] for node in parent}
 
 
 def _row_kind(row):
