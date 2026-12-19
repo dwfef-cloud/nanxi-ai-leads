@@ -844,6 +844,42 @@ def test_active_automation_tasks_ignores_stale_db_rows(db):
     assert aggregate.active_automation_tasks({}) == []
 
 
+def test_active_automation_tasks_marks_auto_reply_as_self_warmup(db, monkeypatch):
+    """自动回复（与养号共用 warmup 运行时）在实况大屏必须报 self_warmup，不能报 nurture。"""
+    from app.api import aggregate, task_runner
+    from app.runtime import registry
+
+    monkeypatch.setattr(registry, "active", lambda kind="": [{
+        "kind": "warmup", "taskId": "self_warmup_1", "runId": "r1",
+        "accountId": "acct-1", "name": "自动回复", "trigger": "manual",
+        "startedAt": 1, "stats": {}}])
+    monkeypatch.setattr(task_runner, "active_records", lambda: [])
+    monkeypatch.setattr(aggregate, "_task_record", lambda kind, tid: {
+        "id": tid, "name": "自动回复",
+        "configSnapshot": {"enableAutoActions": True, "watchMessages": False}})
+    monkeypatch.setattr(aggregate, "_account_row", lambda aid: {
+        "id": aid, "name": "账号", "nickname": "账号", "platform": "douyin"})
+    rows = aggregate.active_automation_tasks({})
+    assert [r["taskKind"] for r in rows] == ["self_warmup"]
+
+
+def test_active_automation_tasks_missing_record_is_not_nurture(db, monkeypatch):
+    """任务记录一时读不到时也不能默认当养号（真机恢复时误显示「养号运行中」的根因之一）。"""
+    from app.api import aggregate, task_runner
+    from app.runtime import registry
+
+    monkeypatch.setattr(registry, "active", lambda kind="": [{
+        "kind": "warmup", "taskId": "self_warmup_2", "runId": "r2",
+        "accountId": "acct-1", "name": "", "trigger": "manual",
+        "startedAt": 1, "stats": {}}])
+    monkeypatch.setattr(task_runner, "active_records", lambda: [])
+    monkeypatch.setattr(aggregate, "_task_record", lambda kind, tid: {})
+    monkeypatch.setattr(aggregate, "_account_row", lambda aid: {
+        "id": aid, "name": "账号", "nickname": "账号", "platform": "douyin"})
+    rows = aggregate.active_automation_tasks({})
+    assert [r["taskKind"] for r in rows] == ["self_warmup"]
+
+
 # ------------------------------------------- 养号日志要「能读、能对账」
 def _warmup_logs(db, task_id="warm_1") -> list[str]:
     from app.api import task_logs

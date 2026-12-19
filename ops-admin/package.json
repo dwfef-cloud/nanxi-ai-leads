@@ -1,0 +1,57 @@
+{
+  "name": "nanxi-ops-admin",
+  "version": "1.2.0",
+  "private": true,
+  "description": "红豆铺AI获客 · 运营后台独立桌面软件（打开 doudouai.top 运营后台网页）",
+  "author": "Nanxi AI",
+  "license": "MIT",
+  "main": "main.js",
+  "scripts": {
+    "start": "node ../desktop/node_modules/electron/cli.js .",
+    "build:win": "node ../desktop/node_modules/electron-builder/cli.js --win --x64"
+  },
+  "devDependencies": {
+    "electron": "33.4.11",
+    "electron-builder": "25.1.8"
+  },
+  "build": {
+    "appId": "com.nanxi.ops-admin",
+    "productName": "运营后台",
+    "copyright": "Copyright © 2026 Nanxi AI",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "offline.html",
+      "auth.html",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "executableName": "运营后台",
+      "artifactName": "${productName}-${version}-setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "运营后台",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico"
+    }
+  }
+}

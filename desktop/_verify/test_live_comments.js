@@ -114,7 +114,8 @@ test('send control fallback finds a visible enabled label when the old selector 
     return vm.runInNewContext(live.SUBMIT_JS,{document:{activeElement:editor,elementFromPoint:()=>button},
       innerWidth:800,innerHeight:800,Set,Array,String});
   };
-  assert.deepEqual(JSON.parse(JSON.stringify(probe(false))),{x:120,y:110});
+  const hit=JSON.parse(JSON.stringify(probe(false)));
+  assert.equal(hit.x,120);assert.equal(hit.y,110);assert.equal(hit.source,'named');
   assert.equal(probe(true),null);
 });
 
@@ -127,9 +128,9 @@ test('send control accepts an in-composer wrapper as the hit-tested click target
     selector==='.commentInput-right-ct > div > span:last-child'?[span]:
     selector==='span,div'?[span]:[]};
   const editor={matches:()=>true,closest:()=>container};
-  const result=vm.runInNewContext(live.SUBMIT_JS,{document:{activeElement:editor,elementFromPoint:()=>wrapper},
-    innerWidth:800,innerHeight:800,Set,Array,String});
-  assert.deepEqual(JSON.parse(JSON.stringify(result)),{x:120,y:110});
+  const result=JSON.parse(JSON.stringify(vm.runInNewContext(live.SUBMIT_JS,{document:{activeElement:editor,elementFromPoint:()=>wrapper},
+    innerWidth:800,innerHeight:800,Set,Array,String})));
+  assert.equal(result.x,120);assert.equal(result.y,110);assert.equal(result.source,'preferred');
 });
 
 test('video-like also waits for the verified visible live screen',async t=>{

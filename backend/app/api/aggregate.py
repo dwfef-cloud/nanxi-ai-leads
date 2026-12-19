@@ -853,9 +853,11 @@ def active_automation_tasks(_: dict | None = None) -> list[dict]:
         if kind == "warmup":
             # warmup 里同时存着养号和自动回复：自动回复必须报 self_warmup，
             # 否则启动恢复/实况大屏会把它当养号卡片（标签错、停止走错通道）。
+            # 读不到任务记录时也不能当成养号：宁可标 self_warmup，不能让自动回复
+            # 在实况大屏上显示成「养号运行中」（2026-12-19 真机：恢复时误判）。
             from app.runtime import runners
 
-            if runners.is_auto_reply_config(runners.task_config(rec)):
+            if not rec or runners.is_auto_reply_config(runners.task_config(rec)):
                 task_kind = "self_warmup"
         cfg = rec.get("configSnapshot") if isinstance(rec.get("configSnapshot"), dict) else {}
         # 吞评检测常规互检：所选账号全员互相检测（A 检 B、B 检 A），大屏按每个

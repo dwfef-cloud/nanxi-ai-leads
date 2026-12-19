@@ -353,3 +353,36 @@ sudo chmod 640 /etc/nginx/.htpasswd
 先从 Ubuntu 检查它能经 Tailscale 访问 Windows 的 8899，再通过域名打开 `/ui/`。若看到 502，通常是 Windows 服务未启动、Tailscale 地址填错或防火墙未允许 Ubuntu 的 Tailscale IP；若看到 401/403，检查令牌是否一致。外网只能访问 Ubuntu 的 80/443，不应能直连 Windows 的 8899。
 
 > 这是单用户远程入口的基础保护（HTTPS + 网关 Basic Auth + 私网 + 后端令牌），不是面向公众注册使用的多租户认证系统。开放给其他用户前还需设计账号、权限和审计隔离。
+
+### 4. 外发客户版：放行 /api/platform/（1.0.20 起）
+
+打包版桌面壳启动本地后端时默认注入 `ADMIN_SERVER_URL=https://doudouai.top` 与 `PLATFORM_REMOTE_BASE=https://doudouai.top`：
+
+- 客户机首次打开软件 → 启动门禁调用本机 `/api/platform/device-auth|activate` → 本机后端反代到 `https://doudouai.top/api/platform/*`（集中在发行方本机的 platform.db 校验激活码/账号/扣费）；上传、图片/视频、Range 播放都走该反代。
+- 发行方本机（本地 `platform.db` 已有 users 记录）自动保持本地直连，不回环公网；也可显式设环境变量 `PLATFORM_REMOTE_BASE=local` 强制本地。
+- 反代会把 `Authorization: Bearer` 复制成 `X-Platform-Token` 头发给上游（网关会清空 Authorization），且只代理 `/api/platform/*`，不代理 `/api/platform/admin/*`（运营后台仍只在本机用）。
+
+当前 nginx 对整个站点开了 Basic Auth（只单独放行了 `/admin/api/activate`、`/admin/api/heartbeat`），所以必须在 Ubuntu 上为 `/api/platform/` 增加免 Basic Auth 的反代 location（放在 `server` 块里、通用 `location /` 之前），否则客户端会收到 401：
+
+```nginx
+location ^~ /api/platform/ {
+    auth_basic off;
+    client_max_body_size 500m;
+    proxy_pass http://<WINDOWS_TAILSCALE_IP>:8899;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Authorization "";
+    proxy_set_header X-Leads-Bridge-Token "<与 Windows 相同的随机长令牌>";
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+}
+```
+
+改完 `sudo nginx -t && sudo systemctl reload nginx`，外网自检：`curl -s https://doudouai.top/api/platform/config` 应返回 `{"platformName": ...}`（此前是 nginx 401 HTML）。前提：Windows 发行方机常开、桌面壳/后端在线、Tailscale 正常。
+
+> 客户版数据都在发行方 `platform.db` 与 `platform_files/`，客户机不保存平台账号数据；发行方机器或网关离线时，客户机平台接口返回「平台服务暂不可用」，激活/登录/刷新会停在门禁页。

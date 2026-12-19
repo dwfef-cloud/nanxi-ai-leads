@@ -251,6 +251,14 @@ def test_reply_outside_lookback_is_skipped(tmp_path, monkeypatch):
     assert got["scanned"] == 0 and steps == []
 
 
+def test_reply_older_than_one_day_is_skipped_even_with_long_lookback(tmp_path, monkeypatch):
+    """任务回溯范围 7 天，但「评论回复」只回最近一天内的（2026-12-19 用户口径）。"""
+    cfg = _cfg(initialLookbackValue=7, initialLookbackUnit="day")
+    got, steps, _ = _run(tmp_path, monkeypatch,
+                         [_top(), _mine(), _other(ageMinutes=2000)], cfg=cfg)
+    assert got["scanned"] == 0 and steps == []
+
+
 def test_unresolvable_parent_index_is_skipped(tmp_path, monkeypatch):
     """认不出父评论（下标越界）就不动：宁可漏，也不能对错人。"""
     got, steps, _ = _run(tmp_path, monkeypatch,

@@ -263,3 +263,39 @@ test("leadgen comment likes use the current video without switching to the recom
   assert.equal(moves, 0);
   assert.equal(fs.existsSync(path.join(dir, "attempts")), false);
 });
+
+test("multi-account comment-like scope bundle is discovered and sliced per account",t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"leads-multi-scope-"));
+  const previous=process.env.LEADS_COMMENT_LIKE_SCOPE;
+  t.after(()=>{
+    if(previous===undefined)delete process.env.LEADS_COMMENT_LIKE_SCOPE;
+    else process.env.LEADS_COMMENT_LIKE_SCOPE=previous;
+    fs.rmSync(dir,{recursive:true,force:true});
+  });
+  const video="https://www.douyin.com/video/7400000000000000001";
+  const secret="x".repeat(40);
+  const commentTargets=[{videoUrl:video,commentId:"123456789",authorName:"作者甲",content:"想了解工作流"}];
+  const scope={secret,version:2,leadgenTaskId:"task-multi",expiresAt:Date.now()/1000+60,accounts:{
+    a:{scopeId:"scope-a",nickname:"账号甲",videoUrls:[video],actions:{"like-comment":1},commentTargets},
+    b:{scopeId:"scope-b",nickname:"账号乙",videoUrls:[video],actions:{"like-comment":1},commentTargets},
+  }};
+  const file=path.join(dir,"multi.json");
+  fs.writeFileSync(file,JSON.stringify(scope));
+  process.env.LEADS_COMMENT_LIKE_SCOPE=file;
+  const signed=(account,scopeId=scope.accounts[account]?.scopeId||"missing")=>{
+    const command={type:"like-comment",accountId:account,leadgenTaskId:"task-multi",videoUrl:video,
+      commentId:"123456789",text:"想了解工作流",scopeId,
+      commentAuthor:"作者甲",deadlineAt:Date.now()+60000};
+    const fields=["type","accountId","leadgenTaskId","videoUrl","commentId","text","scopeId","deadlineAt","commentAuthor"];
+    command.acceptanceSignature=crypto.createHmac("sha256",secret)
+      .update(JSON.stringify(fields.map(key=>String(command[key]||"")))).digest("hex");
+    return command;
+  };
+  const foundA=live.scopeFor(signed("a"));
+  assert.ok(foundA);
+  assert.equal(foundA.accountId,"a");assert.equal(foundA.nickname,"账号甲");assert.equal(foundA.file,file);
+  const foundB=live.scopeFor(signed("b"));
+  assert.ok(foundB);assert.equal(foundB.scopeId,"scope-b");assert.equal(foundB.nickname,"账号乙");
+  assert.equal(live.scopeFor({...signed("a"),scopeId:"scope-b"}),null);
+  assert.equal(live.scopeFor(signed("c")),null);
+});

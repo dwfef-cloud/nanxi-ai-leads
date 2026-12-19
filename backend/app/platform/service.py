@@ -835,6 +835,435 @@ def _refund_usage(conn: Any, usage_id: str, memo: str) -> bool:
 
 
 # ======================================================================
+# AI 辅助能力（超级编导 / 探店AI分析 / 生成脚本 / 爆款文案 / 标题标签关键词 / 云端配音）
+# 全部经平台上游 Key 池调用熊猫 /models-api，按平台价目表（ai:*）预扣，失败自动退回。
+# ======================================================================
+PANDA_TTS_MODEL_ID = "cmp6k3hqn0000f215msp92ry5"
+_AI_TASK_LOCK = threading.RLock()
+_AI_TASKS: dict[str, dict[str, Any]] = {}
+_AI_VOICES_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_AI_VOICES_TTL = 600.0
+_AI_KEYWORDS_DEFAULT = ["重点词/成语词", "描述词", "行动词", "情感词"]
+
+
+def _ai_rule(conn: Any, rule_key: str) -> Any:
+    row = conn.execute("SELECT * FROM price_rules WHERE key=? AND enabled=1", (rule_key,)).fetchone()
+    if row is None:
+        raise PlatformError(400, "平台未配置该 AI 功能的计费规则，请联系运营")
+    return row
+
+
+def _ai_hold(user_id: str, rule_key: str) -> tuple[str, int]:
+    """校验余额并预扣一次 AI 调用费用，返回 (usage_id, 扣费分)。"""
+    store.ensure_db()
+    with store.tx() as conn:
+        rule = _ai_rule(conn, rule_key)
+        price = int(rule["price_cents"] or 0)
+        if price <= 0:
+            raise PlatformError(400, "该 AI 功能的计费规则价格无效，请联系运营")
+        bal = _balance(conn, user_id)
+        if bal < price:
+            raise PlatformError(402, f"余额不足：本次需 {money(price)}，当前余额 {money(bal)}，请先到「账户充值」充值")
+        usage_id = "us_" + secrets.token_hex(8)
+        conn.execute(
+            "INSERT INTO usage_records(id,user_id,module,action,rule_key,label,units,unit_price_cents,amount_cents,status,work_id,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (usage_id, user_id, "ai", "ai", rule_key, rule["label"], 1.0, price, price, "held", "", store.now_iso()),
+        )
+        _append_ledger(conn, user_id, "consume", -price, ref=usage_id, memo=f"{rule['label']} × 1{rule['unit']}")
+    return usage_id, price
+
+
+def _ai_refund(usage_id: str, memo: str) -> None:
+    try:
+        with store.tx() as conn:
+            _refund_usage(conn, usage_id, "退回：" + (memo or "AI 调用失败")[:80])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ai_settle(usage_id: str) -> None:
+    try:
+        with store.tx() as conn:
+            _settle_usage(conn, usage_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ai_upstream_err(exc: UpstreamError, default: str) -> PlatformError:
+    status = exc.status if 400 <= int(exc.status or 0) < 600 else 502
+    if status in (401, 403):
+        status = 502
+    return PlatformError(status, exc.message or default)
+
+
+def _ai_asset_ids(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for x in raw:
+        s = str(x or "").strip()
+        if s.startswith("asset:"):
+            s = s[6:]
+        if s:
+            out.append(s)
+    return out
+
+
+def _ai_asset_urls(conn: Any, user_id: str, raw_ids: Any, kind: str = "image", max_n: int = 9) -> list[str]:
+    ids = _ai_asset_ids(raw_ids)
+    if len(ids) > max_n:
+        raise PlatformError(400, f"参考素材最多 {max_n} 个")
+    urls: list[str] = []
+    for aid in ids:
+        arow = conn.execute("SELECT * FROM assets WHERE id=?", (aid,)).fetchone()
+        if arow is None or arow["user_id"] != user_id:
+            raise PlatformError(400, "参考素材不存在或无权使用，请重新上传")
+        if arow["kind"] != kind:
+            raise PlatformError(400, "参考素材类型不符")
+        if not arow["upstream_url"]:
+            raise PlatformError(400, "参考素材尚未就绪，请重新上传")
+        urls.append(str(arow["upstream_url"]))
+    return urls
+
+
+def _ai_text(payload: dict[str, Any], key: str, max_len: int = 4000) -> str:
+    s = str(payload.get(key) or "").strip()
+    if len(s) > max_len:
+        raise PlatformError(400, f"{key} 最多 {max_len} 字")
+    return s
+
+
+def ai_prices() -> dict[str, Any]:
+    """公开 AI 辅助能力的当前价目（分），供门户按钮展示价格。"""
+    store.ensure_db()
+    with store.read() as conn:
+        rows = conn.execute("SELECT key, price_cents FROM price_rules WHERE module='ai' AND enabled=1").fetchall()
+    return {"prices": {str(r["key"]): int(r["price_cents"] or 0) for r in rows}}
+
+
+def ai_video_script(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """视频创作 · 超级编导：调熊猫 /ai-video/script-generate（按创作方向预设 + 参考图 + 语言/时长生成完整脚本）。"""
+    payload = payload if isinstance(payload, dict) else {}
+    prompt = _ai_text(payload, "prompt", 4000)
+    ids = _ai_asset_ids(payload.get("assetIds"))
+    if not prompt and not ids:
+        raise PlatformError(400, "请先输入脚本描述或上传参考图")
+    with store.read() as conn:
+        urls = _ai_asset_urls(conn, user_id, ids, "image", 6)
+    lang = str(payload.get("language") or "").strip()
+    if lang not in ("中文", "英文"):
+        lang = "中文"
+    usage_id, price = _ai_hold(user_id, "ai:video_script")
+    body: dict[str, Any] = {"prompt": prompt, "mode": "config", "bill": True, "language": lang}
+    if urls:
+        body["images"] = urls
+    wpid = str(payload.get("writePresetId") or "").strip()
+    if wpid and re.fullmatch(r"[A-Za-z0-9_-]{4,64}", wpid):
+        body["writePresetId"] = wpid
+    try:
+        dur = int(payload.get("durationSeconds") or 0)
+    except (TypeError, ValueError):
+        dur = 0
+    if dur > 0:
+        body["durationSeconds"] = dur
+    try:
+        data = upstream.ai_post("/ai-video/script-generate", body, timeout=180.0)
+        script = str((data or {}).get("script") or "").strip() if isinstance(data, dict) else ""
+        if not script:
+            raise UpstreamError("AI 未返回脚本内容，请重试", 502)
+    except UpstreamError as exc:
+        _ai_refund(usage_id, exc.message)
+        raise _ai_upstream_err(exc, "AI 脚本生成失败，请稍后重试") from exc
+    except Exception as exc:  # noqa: BLE001
+        _ai_refund(usage_id, "脚本生成异常")
+        raise PlatformError(502, "AI 脚本生成失败，请稍后重试") from exc
+    _ai_settle(usage_id)
+    out: dict[str, Any] = {"script": script, "chargedCents": price}
+    if isinstance(data, dict) and data.get("costPoints") is not None:
+        out["costPoints"] = data.get("costPoints")
+    return out
+
+
+def ai_store_analyze(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """探店视频 · AI分析：调熊猫 /store-visit-video/analyze-product（需先上传门店参考图）。"""
+    payload = payload if isinstance(payload, dict) else {}
+    ids = _ai_asset_ids(payload.get("assetIds"))
+    if not ids:
+        raise PlatformError(400, "请先上传门店 / 菜品参考图，再使用 AI 分析")
+    with store.read() as conn:
+        urls = _ai_asset_urls(conn, user_id, ids, "image", 9)
+    usage_id, price = _ai_hold(user_id, "ai:store_analyze")
+    try:
+        data = upstream.ai_post("/store-visit-video/analyze-product", {"images": urls, "bill": True}, timeout=180.0)
+        result = str((data or {}).get("result") or "").strip() if isinstance(data, dict) else ""
+        if not result:
+            raise UpstreamError("AI 未返回分析结果，请重试", 502)
+    except UpstreamError as exc:
+        _ai_refund(usage_id, exc.message)
+        raise _ai_upstream_err(exc, "AI 分析失败，请稍后重试") from exc
+    except Exception as exc:  # noqa: BLE001
+        _ai_refund(usage_id, "AI 分析异常")
+        raise PlatformError(502, "AI 分析失败，请稍后重试") from exc
+    _ai_settle(usage_id)
+    out: dict[str, Any] = {"result": result, "chargedCents": price}
+    if isinstance(data, dict) and data.get("costPoints") is not None:
+        out["costPoints"] = data.get("costPoints")
+    return out
+
+
+def ai_store_script(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """探店视频 · 生成脚本：调熊猫 /store-visit-video/script-generate。"""
+    payload = payload if isinstance(payload, dict) else {}
+    prompt = _ai_text(payload, "prompt", 6000)
+    if not prompt:
+        raise PlatformError(400, "请先完成 AI 分析或填写门店信息 / 补充说明，再生成脚本")
+    ids = _ai_asset_ids(payload.get("assetIds"))
+    with store.read() as conn:
+        urls = _ai_asset_urls(conn, user_id, ids, "image", 9)
+    usage_id, price = _ai_hold(user_id, "ai:store_script")
+    body: dict[str, Any] = {"prompt": prompt, "bill": True}
+    if urls:
+        body["images"] = urls
+    try:
+        data = upstream.ai_post("/store-visit-video/script-generate", body, timeout=180.0)
+        script = str((data or {}).get("script") or "").strip() if isinstance(data, dict) else ""
+        if not script:
+            raise UpstreamError("AI 未返回脚本内容，请重试", 502)
+    except UpstreamError as exc:
+        _ai_refund(usage_id, exc.message)
+        raise _ai_upstream_err(exc, "脚本生成失败，请稍后重试") from exc
+    except Exception as exc:  # noqa: BLE001
+        _ai_refund(usage_id, "脚本生成异常")
+        raise PlatformError(502, "脚本生成失败，请稍后重试") from exc
+    _ai_settle(usage_id)
+    out: dict[str, Any] = {"script": script, "chargedCents": price}
+    if isinstance(data, dict) and data.get("costPoints") is not None:
+        out["costPoints"] = data.get("costPoints")
+    return out
+
+
+def _ai_avatar_profile(payload: dict[str, Any]) -> dict[str, str]:
+    def pick(k: str, max_len: int = 600) -> str:
+        return str(payload.get(k) or "").strip()[:max_len]
+    return {
+        "videoType": pick("videoType", 40) or "口播文案",
+        "copyType": pick("copyType", 40) or "人设型",
+        "language": pick("language", 40) or "中文（普通话）",
+        "industryPersona": pick("industryPersona"),
+        "productBusiness": pick("productBusiness"),
+        "sellingPoint": pick("sellingPoint"),
+        "otherRequirements": pick("otherRequirements"),
+    }
+
+
+def ai_avatar_copy(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """数字人 · 生成爆款文案：调熊猫 /digital-human/ai-generate（异步任务）。"""
+    payload = payload if isinstance(payload, dict) else {}
+    prof = _ai_avatar_profile(payload)
+    try:
+        tw = int(payload.get("targetWords") or 0)
+    except (TypeError, ValueError):
+        tw = 0
+    if 60 <= tw <= 3000:
+        extra = f"目标字数：约 {tw} 字"
+        prof["otherRequirements"] = (prof["otherRequirements"] + "；" + extra).strip("；")[:600]
+    if not (prof["industryPersona"] or prof["productBusiness"] or prof["sellingPoint"] or prof["otherRequirements"]):
+        raise PlatformError(400, "请先填写「行业+人设」「产品/业务」或「卖点+价格」")
+    usage_id, price = _ai_hold(user_id, "ai:avatar_copy")
+    try:
+        data = upstream.ai_post("/digital-human/ai-generate", prof, timeout=60.0)
+        tid = str((data or {}).get("taskId") or "").strip() if isinstance(data, dict) else ""
+        if not tid:
+            raise UpstreamError("AI 未返回任务编号，请重试", 502)
+    except UpstreamError as exc:
+        _ai_refund(usage_id, exc.message)
+        raise _ai_upstream_err(exc, "文案生成失败，请稍后重试") from exc
+    except Exception as exc:  # noqa: BLE001
+        _ai_refund(usage_id, "文案生成异常")
+        raise PlatformError(502, "文案生成失败，请稍后重试") from exc
+    with _AI_TASK_LOCK:
+        _AI_TASKS[tid] = {"usage_id": usage_id, "user_id": user_id, "kind": "copy"}
+    return {"taskId": tid, "chargedCents": price}
+
+
+def ai_avatar_meta(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """数字人 · 标题标签关键词：调熊猫 /digital-human/ai-title-tags-keywords（异步任务）。"""
+    payload = payload if isinstance(payload, dict) else {}
+    source = _ai_text(payload, "sourceText", 6000)
+    if not source:
+        raise PlatformError(400, "请先在视频文案编辑中填写口播文案")
+    prof = _ai_avatar_profile(payload)
+    cats_raw = payload.get("keywordCategories")
+    cats: list[dict[str, str]] = []
+    if isinstance(cats_raw, list):
+        for c in cats_raw[:12]:
+            if isinstance(c, dict):
+                label = str(c.get("label") or c.get("value") or "").strip()[:30]
+                val = str(c.get("value") or c.get("label") or "").strip()[:30]
+                if label and val:
+                    cats.append({"label": label, "value": val})
+    if not cats:
+        cats = [{"label": k, "value": k} for k in _AI_KEYWORDS_DEFAULT]
+    body = dict(prof)
+    body.update({"sourceText": source, "keywordCategories": cats})
+    usage_id, price = _ai_hold(user_id, "ai:avatar_meta")
+    try:
+        data = upstream.ai_post("/digital-human/ai-title-tags-keywords", body, timeout=60.0)
+        tid = str((data or {}).get("taskId") or "").strip() if isinstance(data, dict) else ""
+        if not tid:
+            raise UpstreamError("AI 未返回任务编号，请重试", 502)
+    except UpstreamError as exc:
+        _ai_refund(usage_id, exc.message)
+        raise _ai_upstream_err(exc, "标题标签关键词生成失败，请稍后重试") from exc
+    except Exception as exc:  # noqa: BLE001
+        _ai_refund(usage_id, "标题标签关键词生成异常")
+        raise PlatformError(502, "标题标签关键词生成失败，请稍后重试") from exc
+    with _AI_TASK_LOCK:
+        _AI_TASKS[tid] = {"usage_id": usage_id, "user_id": user_id, "kind": "meta"}
+    return {"taskId": tid, "chargedCents": price}
+
+
+def ai_task(user_id: str, task_id: str) -> dict[str, Any]:
+    """轮询数字人 AI 任务（文案 / 标题标签关键词）：完成结算，失败退回。"""
+    tid = str(task_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{2,80}", tid):
+        raise PlatformError(400, "任务编号不正确")
+    with _AI_TASK_LOCK:
+        ent = _AI_TASKS.get(tid)
+    if ent and ent.get("user_id") != user_id:
+        raise PlatformError(404, "任务不存在")
+    try:
+        data = upstream.ai_get("/digital-human/ai-tasks/" + tid, timeout=30.0)
+    except UpstreamError as exc:
+        raise _ai_upstream_err(exc, "查询 AI 任务失败，请稍后重试") from exc
+    if not isinstance(data, dict):
+        raise PlatformError(502, "上游任务返回异常")
+    status = str(data.get("status") or "").strip().lower()
+    result = data.get("result")
+    err = str(data.get("errorMsg") or data.get("error") or "").strip()
+    if status in ("failed", "error", "canceled", "cancelled"):
+        status = "failed"
+    elif status in ("completed", "succeeded", "success"):
+        status = "completed"
+    if ent and status in ("completed", "failed"):
+        with _AI_TASK_LOCK:
+            _AI_TASKS.pop(tid, None)
+        if status == "completed":
+            _ai_settle(str(ent.get("usage_id") or ""))
+        else:
+            _ai_refund(str(ent.get("usage_id") or ""), err or "AI 生成失败")
+    return {"taskId": tid, "status": status, "result": result if result is not None else "", "errorMsg": err}
+
+
+def ai_tts_voices() -> dict[str, Any]:
+    """熊猫官方音色列表（KFish 语音模型，只读）。"""
+    now = time.time()
+    cached = _AI_VOICES_CACHE.get("data")
+    if cached is not None and now - float(_AI_VOICES_CACHE.get("ts") or 0) < _AI_VOICES_TTL:
+        return cached
+    try:
+        raw = upstream.ai_get("/voice-library?modelId=" + PANDA_TTS_MODEL_ID + "&isOfficial=true", timeout=30.0)
+    except UpstreamError as exc:
+        raise _ai_upstream_err(exc, "获取音色列表失败，请稍后重试") from exc
+    items = raw if isinstance(raw, list) else ((raw or {}).get("items") if isinstance(raw, dict) else []) or []
+    voices: list[dict[str, Any]] = []
+    for v in items:
+        if not isinstance(v, dict):
+            continue
+        ref = str(v.get("referenceId") or "").strip()
+        if not ref:
+            continue
+        voices.append({
+            "id": str(v.get("id") or ""),
+            "key": ref,
+            "label": str(v.get("name") or ref),
+            "name": str(v.get("name") or ref),
+            "referenceId": ref,
+            "audioUrl": str(v.get("audioUrl") or ""),
+        })
+    data = {"modelId": PANDA_TTS_MODEL_ID, "voices": voices}
+    if voices:
+        _AI_VOICES_CACHE.update({"ts": now, "data": data})
+    return data
+
+
+def ai_avatar_tts(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """数字人 · 云端配音：调熊猫 /digital-human/generate-tts（KFish 语音），完成后转存为平台音频素材。"""
+    payload = payload if isinstance(payload, dict) else {}
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        raise PlatformError(400, "请先填写或生成视频文案，再生成语音")
+    if len(text) > 6000:
+        raise PlatformError(400, "配音文案不能超过 6000 字")
+    voice = str(payload.get("voice") or "").strip()
+    if not voice:
+        raise PlatformError(400, "请选择音色")
+    try:
+        rate = int(payload.get("rate") or 100)
+    except (TypeError, ValueError):
+        rate = 100
+    speed = 0.5 if rate <= 85 else (2 if rate >= 115 else 1)
+    try:
+        vol = int(payload.get("volume") or 100)
+    except (TypeError, ValueError):
+        vol = 100
+    volume = 1 if vol >= 110 else (-1 if vol <= 90 else 0)
+    usage_id, price = _ai_hold(user_id, "ai:avatar_tts")
+    tid = ""
+    try:
+        data = upstream.ai_post(
+            "/digital-human/generate-tts",
+            {"modelId": PANDA_TTS_MODEL_ID, "params": {"reference_id": voice, "text": text, "speed": speed, "volume": volume}},
+            timeout=60.0,
+        )
+        if not isinstance(data, dict):
+            raise UpstreamError("上游未返回配音任务", 502)
+        tid = str(data.get("id") or data.get("taskId") or "").strip()
+        if not tid:
+            raise UpstreamError(str(data.get("message") or data.get("error") or "上游未返回配音任务"), 502)
+        url = ""
+        task = data
+        for i in range(60):
+            status = str(task.get("status") or "").strip().lower()
+            if status in ("completed", "succeeded", "success"):
+                urls = _extract_urls(task)
+                url = urls[0] if urls else ""
+                break
+            if status in ("failed", "error", "canceled", "cancelled", "refunded"):
+                raise UpstreamError(str(task.get("errorMsg") or "云端配音生成失败"), 502)
+            if status in ("pending", "processing", "queued", "running", "") and i == 0 and data.get("results") and _extract_urls(data):
+                url = _extract_urls(data)[0]
+                break
+            time.sleep(1.5)
+            task = upstream.get_task(tid)
+        if not url:
+            raise UpstreamError("云端配音超时或未返回音频地址，请重试", 502)
+        if url.startswith("mock://"):
+            raw_bytes = b"ID3mock-audio"
+        else:
+            try:
+                r = httpx.get(url, timeout=httpx.Timeout(90.0, connect=10.0), follow_redirects=True)
+            except Exception as exc:  # noqa: BLE001
+                raise UpstreamError(f"下载合成音频失败：{exc}", 502) from exc
+            if r.status_code >= 400 or not r.content:
+                raise UpstreamError("下载合成音频失败（HTTP %s）" % r.status_code, 502)
+            raw_bytes = r.content
+        asset = save_upload(user_id, "audio", f"云端配音_{int(time.time())}.mp3", "audio/mpeg", raw_bytes)
+    except UpstreamError as exc:
+        _ai_refund(usage_id, exc.message)
+        raise _ai_upstream_err(exc, "云端配音失败，请稍后重试") from exc
+    except PlatformError as exc:
+        _ai_refund(usage_id, exc.message)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _ai_refund(usage_id, "云端配音异常")
+        raise PlatformError(502, "云端配音失败，请稍后重试") from exc
+    _ai_settle(usage_id)
+    return {"asset": asset, "taskId": tid, "chargedCents": price}
+
+
+# ======================================================================
 # 作品（生成 / 查询 / 转存 / 拼接）
 # ======================================================================
 def _work_row(work_id: str) -> Any:
@@ -1344,6 +1773,15 @@ def admin_overview() -> dict[str, Any]:
             "SELECT COALESCE(SUM(-amount_cents),0) FROM ledger WHERE kind IN ('consume','refund')"
         ).fetchone()[0]
         pending_orders = conn.execute("SELECT COUNT(*) FROM recharge_orders WHERE status IN ('pending','submitted')").fetchone()[0]
+        pending_amount = conn.execute(
+            "SELECT COALESCE(SUM(amount_cents + bonus_cents),0) FROM recharge_orders WHERE status IN ('pending','submitted')"
+        ).fetchone()[0]
+        recharge_order = conn.execute(
+            "SELECT COALESCE(SUM(amount_cents),0) FROM ledger WHERE kind='recharge'"
+        ).fetchone()[0]
+        recharge_redeem = conn.execute(
+            "SELECT COALESCE(SUM(amount_cents),0) FROM ledger WHERE kind='redeem'"
+        ).fetchone()[0]
         works = conn.execute("SELECT COUNT(*) FROM works").fetchone()[0]
         unused_codes = conn.execute("SELECT COUNT(*) FROM activation_codes WHERE status='unused'").fetchone()[0]
         unused_redeem = conn.execute("SELECT COUNT(*) FROM redeem_codes WHERE status='unused'").fetchone()[0]
@@ -1358,7 +1796,9 @@ def admin_overview() -> dict[str, Any]:
     return {
         "users": int(users), "activeUsers": int(active_users), "totalBalanceCents": int(total_bal),
         "totalRechargedCents": int(recharged), "totalConsumedCents": consumed_cents,
-        "pendingOrders": int(pending_orders), "works": int(works),
+        # 充值来源拆分（订单 / 卡密）与待确认订单涉及金额，供运营后台概览展示
+        "rechargeOrderCents": int(recharge_order), "rechargeRedeemCents": int(recharge_redeem),
+        "pendingOrders": int(pending_orders), "pendingAmountCents": int(pending_amount), "works": int(works),
         "unusedActivationCodes": int(unused_codes), "unusedRedeemCodes": int(unused_redeem),
         # 上游成本 / 毛利（差价模式）
         "upstreamCostCents": cost_cents,
@@ -1510,8 +1950,30 @@ def admin_save_upstream_account(data: dict[str, Any]) -> dict[str, Any]:
     return admin_upstream_account()
 
 
+# 四档版本（与客户端授权中心「版本权益对比」表一致）：
+# 内部码与发行方后台一致，旧数据默认 standard → 基础版。
+PLAN_LABELS = {"basic": "试用版", "standard": "基础版", "pro": "升级版", "ultimate": "旗舰版"}
+PLAN_ORDER = ("basic", "standard", "pro", "ultimate")
+
+
+def _normalize_plan(plan: Any) -> str:
+    p = str(plan or "").strip()
+    if not p:
+        return "standard"
+    if p in PLAN_LABELS:
+        return p
+    for code, label in PLAN_LABELS.items():
+        if p == label:
+            return code
+    if p.lower() in PLAN_LABELS:
+        return p.lower()
+    raise PlatformError(400, "未知版本类型，可选：试用版 / 基础版 / 升级版 / 旗舰版")
+
+
 def admin_create_codes(count: int = 1, plan: str = "standard", note: str = "", created_by: str = "admin") -> list[dict[str, Any]]:
     store.ensure_db()
+    plan = _normalize_plan(plan)
+    note = str(note or "")[:100]
     try:
         n = max(1, min(int(count or 1), 200))
     except (TypeError, ValueError):
@@ -1528,9 +1990,9 @@ def admin_create_codes(count: int = 1, plan: str = "standard", note: str = "", c
                 raise PlatformError(500, "生成激活码失败，请重试")
             conn.execute(
                 "INSERT INTO activation_codes(code,plan,status,note,created_by,created_at) VALUES(?,?,?,?,?,?)",
-                (code, str(plan or "standard")[:20], "unused", str(note or "")[:100], created_by, now),
+                (code, plan, "unused", note, created_by, now),
             )
-            out.append({"code": code, "plan": plan, "status": "unused", "note": note, "createdAt": now})
+            out.append({"code": code, "plan": plan, "planLabel": PLAN_LABELS[plan], "status": "unused", "note": note, "createdAt": now})
     return out
 
 
@@ -1553,11 +2015,27 @@ def admin_list_codes(status: str | None = None, q: str = "", limit: int = 200) -
     with store.read() as conn:
         rows = conn.execute(sql, args).fetchall()
     return [
-        {"code": r["code"], "plan": r["plan"], "status": r["status"], "note": r["note"],
+        {"code": r["code"], "plan": r["plan"],
+         "planLabel": PLAN_LABELS.get(str(r["plan"] or ""), str(r["plan"] or "")),
+         "status": r["status"], "note": r["note"],
          "createdAt": r["created_at"], "usedAt": r["used_at"], "userId": r["user_id"] or "",
          "userName": r["user_name"] or ""}
         for r in rows
     ]
+
+
+def admin_update_code(code: str, plan: str | None = None, note: str | None = None) -> dict[str, Any]:
+    """编辑激活码的版本 / 备注（不改激活码本身，已使用的码也允许修正版本）。"""
+    store.ensure_db()
+    c = _normalize_code(code)
+    with store.tx() as conn:
+        row = conn.execute("SELECT * FROM activation_codes WHERE code=?", (c,)).fetchone()
+        if row is None:
+            raise PlatformError(404, "激活码不存在")
+        new_plan = _normalize_plan(plan) if plan is not None else str(row["plan"] or "standard")
+        new_note = str(note)[:100] if note is not None else str(row["note"] or "")
+        conn.execute("UPDATE activation_codes SET plan=?, note=? WHERE code=?", (new_plan, new_note, c))
+    return {"ok": True, "code": c, "plan": new_plan, "planLabel": PLAN_LABELS.get(new_plan, new_plan), "note": new_note}
 
 
 def admin_disable_code(code: str) -> dict[str, Any]:
@@ -1571,6 +2049,87 @@ def admin_disable_code(code: str) -> dict[str, Any]:
             raise PlatformError(400, "激活码已被使用，不能停用（可停用对应账号）")
         conn.execute("UPDATE activation_codes SET status='disabled' WHERE code=?", (c,))
     return {"ok": True}
+
+
+def _normalize_code_list(codes: Any, limit: int = 500) -> list[str]:
+    """批量操作的激活码归一化：去重、去空白；拒绝空列表与超量。"""
+    if not isinstance(codes, (list, tuple)):
+        raise PlatformError(400, "codes 必须是激活码列表")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in codes:
+        c = _normalize_code(raw)
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        out.append(c)
+    if not out:
+        raise PlatformError(400, "请先选择至少一个激活码")
+    if len(out) > limit:
+        raise PlatformError(400, f"一次最多批量处理 {limit} 个激活码")
+    return out
+
+
+def admin_batch_update_codes(codes: Any, plan: Any = None, note: Any = None) -> dict[str, Any]:
+    """批量修改激活码的版本 / 备注（同一事务；已使用的码也允许修正版本）。
+
+    plan=None 表示不改版本；note=None 表示不改备注（note="" 表示清空备注）。
+    """
+    store.ensure_db()
+    norm = _normalize_code_list(codes)
+    if plan is None and note is None:
+        raise PlatformError(400, "没有需要修改的内容")
+    new_plan = _normalize_plan(plan) if plan is not None else None
+    new_note = str(note)[:100] if note is not None else None
+    sets: list[str] = []
+    params: list[Any] = []
+    if new_plan is not None:
+        sets.append("plan=?")
+        params.append(new_plan)
+    if new_note is not None:
+        sets.append("note=?")
+        params.append(new_note)
+    ph = ",".join("?" for _ in norm)
+    with store.tx() as conn:
+        rows = conn.execute(f"SELECT code FROM activation_codes WHERE code IN ({ph})", norm).fetchall()
+        existing = [str(r["code"]) for r in rows]
+        if not existing:
+            raise PlatformError(404, "激活码不存在")
+        found = set(existing)
+        skipped = [c for c in norm if c not in found]
+        conn.execute(
+            f"UPDATE activation_codes SET {', '.join(sets)} WHERE code IN ({','.join('?' for _ in existing)})",
+            params + existing,
+        )
+    out: dict[str, Any] = {"ok": True, "updated": len(existing), "skipped": skipped}
+    if new_plan is not None:
+        out["plan"] = new_plan
+        out["planLabel"] = PLAN_LABELS.get(new_plan, new_plan)
+    if new_note is not None:
+        out["note"] = new_note
+    return out
+
+
+def admin_batch_disable_codes(codes: Any) -> dict[str, Any]:
+    """批量停用激活码：仅未使用（unused）的码会被停用，已激活/已停用的自动跳过。"""
+    store.ensure_db()
+    norm = _normalize_code_list(codes)
+    ph = ",".join("?" for _ in norm)
+    with store.tx() as conn:
+        rows = conn.execute(f"SELECT code, status FROM activation_codes WHERE code IN ({ph})", norm).fetchall()
+        status_by_code = {str(r["code"]): str(r["status"]) for r in rows}
+        can = [c for c in norm if status_by_code.get(c) == "unused"]
+        if can:
+            conn.execute(
+                f"UPDATE activation_codes SET status='disabled' WHERE code IN ({','.join('?' for _ in can)})",
+                can,
+            )
+    return {
+        "ok": True,
+        "disabled": len(can),
+        "skipped": len(norm) - len(can),
+        "missing": [c for c in norm if c not in status_by_code],
+    }
 
 
 def admin_list_users(q: str = "", limit: int = 200) -> list[dict[str, Any]]:
@@ -1783,7 +2342,7 @@ def admin_upsert_price_rule(data: dict[str, Any]) -> dict[str, Any]:
     store.ensure_db()
     key = str(data.get("key") or "").strip()
     label = str(data.get("label") or "").strip()
-    if not re.fullmatch(r"(model:[A-Za-z0-9_-]{2,80}|[a-z]+:[a-z]+)", key):
+    if not re.fullmatch(r"(model:[A-Za-z0-9_-]{2,80}|[a-z]+:[a-z_]+)", key):
         raise PlatformError(400, "规则键格式应为 模块:类型（如 video:video）或 model:<模型ID>")
     if not label:
         raise PlatformError(400, "名称必填")
@@ -1864,6 +2423,7 @@ def admin_delete_upstream_key(key_id: int) -> dict[str, Any]:
 
 
 MAX_PAYMENT_QRS = 9
+MAX_QR_TITLE_LEN = 20
 
 
 def _qr_url(qid: str, fname: str) -> str:
@@ -1888,17 +2448,17 @@ def _qr_list() -> list[dict[str, str]]:
                     continue
                 qid = re.sub(r"[^a-zA-Z0-9_-]", "", str(it["id"]))
                 if qid:
-                    items.append({"id": qid, "file": fname})
+                    items.append({"id": qid, "file": fname, "title": str(it.get("title") or "").strip()[:MAX_QR_TITLE_LEN]})
     if not items:
         legacy = store.get_setting("payment_qr", "").strip()
         if legacy and "/" not in legacy and "\\" not in legacy and ".." not in legacy:
-            items = [{"id": "legacy", "file": legacy}]
+            items = [{"id": "legacy", "file": legacy, "title": ""}]
     root = store.platform_root()
     return [it for it in items if (root / it["file"]).is_file()]
 
 
 def _qr_public(items: list[dict[str, str]]) -> list[dict[str, str]]:
-    return [{"id": it["id"], "url": _qr_url(it["id"], it["file"])} for it in items]
+    return [{"id": it["id"], "url": _qr_url(it["id"], it["file"]), "title": it.get("title", "")} for it in items]
 
 
 def _save_qr_list(items: list[dict[str, str]]) -> None:
@@ -1931,8 +2491,8 @@ def admin_save_settings(data: dict[str, Any]) -> dict[str, Any]:
     return admin_get_settings()
 
 
-def admin_set_payment_qr(image_bytes: bytes, content_type: str) -> dict[str, Any]:
-    """上传一张收款码（追加到列表，最多 MAX_PAYMENT_QRS 张）。"""
+def admin_set_payment_qr(image_bytes: bytes, content_type: str, title: str = "") -> dict[str, Any]:
+    """上传一张收款码（追加到列表，最多 MAX_PAYMENT_QRS 张）。title 为可选标题（如「微信」）。"""
     store.ensure_db()
     if not image_bytes:
         raise PlatformError(400, "请选择收款码图片")
@@ -1952,7 +2512,25 @@ def admin_set_payment_qr(image_bytes: bytes, content_type: str) -> dict[str, Any
     qid = secrets.token_hex(4)
     fname = "payment_qr_%s%s" % (qid, ext)
     (root / fname).write_bytes(image_bytes)
-    items.append({"id": qid, "file": fname})
+    items.append({"id": qid, "file": fname, "title": str(title or "").strip()[:MAX_QR_TITLE_LEN]})
+    _save_qr_list(items)
+    return admin_get_settings()
+
+
+def admin_rename_payment_qr(qr_id: str, title: Any) -> dict[str, Any]:
+    """修改某张收款码的标题（如：微信 / 支付宝），允许置空。"""
+    store.ensure_db()
+    qid = str(qr_id or "").strip()
+    t = str(title or "").strip()[:MAX_QR_TITLE_LEN]
+    items = _qr_list()
+    hit = False
+    for it in items:
+        if it["id"] == qid:
+            it["title"] = t
+            hit = True
+            break
+    if not hit:
+        raise PlatformError(404, "收款码不存在或已删除")
     _save_qr_list(items)
     return admin_get_settings()
 

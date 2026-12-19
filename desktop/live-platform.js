@@ -40,7 +40,17 @@ function scopeFile(command) {
     command.type==='like-comment'&&process.env.LEADS_COMMENT_LIKE_SCOPE,
     process.env.LEADS_LEADGEN_SCOPE,process.env.LEADS_LIVE_ACCEPTANCE_SCOPE].filter(Boolean);
   return files.find(file=>{try{const s=JSON.parse(fs.readFileSync(file,'utf8'));
-    return s.accountId===command.accountId&&s.leadgenTaskId===command.leadgenTaskId&&s.scopeId===command.scopeId;
+    if(!s||typeof s!=='object'||s.leadgenTaskId!==command.leadgenTaskId)return false;
+    // 多账号评论点赞授权（version 2）：顶层只存 accounts 切片，scopeId/accountId
+    // 都在各账号切片里（prepare_comment_like_scope.py 多账号分支）。以前在这里
+    // 只看顶层 s.accountId/s.scopeId，多账号授权永远匹配不到文件 → scopeFor 返回
+    // null → 每条 like-comment 都被判 live_writes_disabled（2026-12-19 真机踩过：
+    // 5 个账号 × 4 条全部「验收授权已关闭或桌面会话不可用」）。
+    if(s.accounts&&typeof s.accounts==='object'){
+      const part=s.accounts[String(command.accountId||'')];
+      return !!part&&typeof part==='object'&&part.scopeId===command.scopeId;
+    }
+    return s.accountId===command.accountId&&s.scopeId===command.scopeId;
   }catch(_){return false;}});
 }
 

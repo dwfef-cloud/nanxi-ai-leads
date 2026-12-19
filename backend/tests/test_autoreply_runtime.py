@@ -132,6 +132,77 @@ def test_conversation_fingerprint_skips_unchanged_rounds(tmp_path, monkeypatch):
     assert frames.count("read-dm-threads") == 1
 
 
+def test_pending_conversations_beyond_first_batch_are_not_lost(tmp_path, monkeypatch):
+    """20:22 真机：22 个会话有新内容，本轮只读 8 个，剩下 14 个被提前记指纹永远漏掉。
+
+    现在只给真正读到的会话记指纹，下一轮必须接着读没轮到的。
+    """
+    ctx = _ctx(tmp_path)
+    _scope(monkeypatch, tmp_path, ctx, count=50)
+    rows = [(f"会话{i}", f"10:{i:02d}", f"在吗{i}") for i in range(10)]
+    read_batches: list[list[str]] = []
+
+    def fake_execute(cmd, **kwargs):
+        if cmd["type"] == "read-dm-conversations":
+            return _conversations(*rows)
+        if cmd["type"] == "read-dm-threads":
+            titles = list(cmd.get("titles") or [])
+            read_batches.append(titles)
+            return _threads(*[{"title": t, "found": True, "isGroup": False,
+                               "messages": [{"time": "10:00", "fromMe": False,
+                                             "text": f"在吗{t}"}]} for t in titles])
+        return {"ok": True, "status": "sent_ok", "code": "message_visible_in_conversation"}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    con = autoreply._connect(ctx.db_path)
+    try:
+        first = autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                                   86400, 50, {"send-dm-chat": 50})
+        second = autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                                    86400, 50, {"send-dm-chat": 50})
+        third = autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                                   86400, 50, {"send-dm-chat": 50})
+    finally:
+        con.close()
+    assert len(first_titles := read_batches[0]) == 8 and first_titles == [f"会话{i}" for i in range(8)]
+    assert read_batches[1] == ["会话8", "会话9"]
+    assert len(read_batches) == 2, "第三轮没有新会话，不应再下发 read-dm-threads"
+    assert first["scanned"] + second["scanned"] == 10
+    assert third["scanned"] == 0
+
+
+def test_read_failure_is_retried_next_round(tmp_path, monkeypatch):
+    """壳侧页面读取失败（SyntaxError/超时）不能把会话指纹记成已看，否则重试机制失效。"""
+    ctx = _ctx(tmp_path)
+    _scope(monkeypatch, tmp_path, ctx, count=50)
+    attempts = []
+
+    def fake_execute(cmd, **kwargs):
+        if cmd["type"] == "read-dm-conversations":
+            return _conversations(("小雨", "11:00", "你好"))
+        if cmd["type"] == "read-dm-threads":
+            attempts.append(1)
+            if len(attempts) == 1:
+                return _threads({"title": "小雨", "found": False,
+                                 "reason": "读取失败：Unexpected token 'if'"})
+            return _threads({"title": "小雨", "found": True, "isGroup": False,
+                             "messages": [{"time": "11:00", "fromMe": False, "text": "你好"}]})
+        return {"ok": True, "status": "sent_ok", "code": "message_visible_in_conversation"}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    con = autoreply._connect(ctx.db_path)
+    try:
+        first = autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                                   86400, 50, {"send-dm-chat": 50})
+        second = autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                                    86400, 50, {"send-dm-chat": 50})
+    finally:
+        con.close()
+    assert len(attempts) == 2, "第一轮读取失败后第二轮必须重读同一个会话"
+    assert first["scanned"] == 0
+    assert second["scanned"] == 1
+
+
 def test_lookback_never_gates_private_messages(tmp_path, monkeypatch):
     """页面原话「私信不受影响」：回溯窗口只约束通知，私信老会话照样要回。"""
     ctx = _ctx(tmp_path)
@@ -632,6 +703,135 @@ def test_comment_pass_respects_per_run_cap(tmp_path, monkeypatch):
         tmp_path, monkeypatch, comments=[_new_comment(commentId="7712345678901234999", text="多少钱")],
         caps={"like-comment": 1, "reply-comment": 0}, used={"like-comment": 1, "reply-comment": 0})
     assert [c["type"] for c in calls2] == ["reply-comment"], "点赞已达上限，只应回评论"
+
+
+def test_work_batch_size_covers_all_works_within_cycle_limit():
+    """2026-12-19：主页作品要全部能浏览到 —— 有限轮数时按轮均摊，而不是每轮只读前 4 篇。"""
+    assert autoreply._work_batch_size(10, 3) == 4
+    assert autoreply._work_batch_size(30, 3) == 10
+    assert autoreply._work_batch_size(5, 3) == 2
+    assert autoreply._work_batch_size(10, 0) == autoreply.COMMENT_VIDEOS_PER_PASS
+
+
+def test_comment_pass_rotates_through_all_works(tmp_path, monkeypatch):
+    """主页 10 篇作品 + 限 3 轮：三轮分别读 0-3 / 4-7 / 8-9+0-1，全部作品都浏览到。"""
+    urls = [f"https://www.douyin.com/video/77004968421061{i:02d}" for i in range(10)]
+    seen_batches: list[list[str]] = []
+    ctx = _ctx(tmp_path, task_id="ar-rot")
+    _scope_comment(monkeypatch, tmp_path, ctx)
+    monkeypatch.setattr(autoreply, "_own_works", lambda *a, **k: (
+        [{"videoId": u.rsplit("/", 1)[-1], "url": u} for u in urls], "AI学长"))
+
+    def fake_execute(cmd, **kwargs):
+        if cmd.get("type") == "read-comments":
+            seen_batches.append(list(cmd.get("videoUrls") or []))
+            return {"ok": True, "comments": []}
+        return {"ok": True}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    con = autoreply._connect(ctx.db_path)
+    try:
+        for _ in range(3):
+            autoreply._comment_pass(ctx.db_path, ctx, _cfg_comment(), con, ctx.account_id,
+                                    86400, {}, {"like-comment": 5, "reply-comment": 5},
+                                    {"like-comment": 0, "reply-comment": 0}, "AI学长",
+                                    batch_size=autoreply._work_batch_size(len(urls), 3))
+    finally:
+        con.close()
+    covered = {u for batch in seen_batches for u in batch}
+    assert covered == set(urls), "三轮内主页 10 篇作品都应被浏览到"
+    assert seen_batches[0] != seen_batches[1], "每轮换下一批，不能固定重复同一批"
+
+
+def test_comment_pass_caps_window_to_last_day(tmp_path, monkeypatch):
+    """任务回溯范围 7 天，但评论只回最近一天内的（2026-12-19 用户口径）。"""
+    ctx = _ctx(tmp_path, task_id="ar-window")
+    _scope_comment(monkeypatch, tmp_path, ctx)
+    monkeypatch.setattr(autoreply, "_own_works", lambda *a, **k: (
+        [{"videoId": "7700496842106146102",
+          "url": "https://www.douyin.com/video/7700496842106146102"}], "AI学长"))
+    calls: list[dict] = []
+
+    def fake_execute(cmd, **kwargs):
+        if cmd.get("type") == "read-comments":
+            return _comments(
+                _new_comment(publishedText="2天前", commentId="7712345678901234999"),
+                _new_comment(publishedText="3小时前", commentId="7712345678901234998"))
+        calls.append(cmd)
+        return {"ok": True, "status": "sent_ok", "code": "state_transition_verified"}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    monkeypatch.setattr(autoreply, "_action_delay", lambda *a, **k: None)
+    con = autoreply._connect(ctx.db_path)
+    try:
+        got = autoreply._comment_pass(ctx.db_path, ctx, _cfg_comment(), con, ctx.account_id,
+                                      7 * 86400, {}, {"reply-comment": 5},
+                                      {"reply-comment": 0}, "AI学长")
+    finally:
+        con.close()
+    assert got["scanned"] == 1
+    reply_calls = [c for c in calls if c.get("type") == "reply-comment"]
+    assert [c["commentId"] for c in reply_calls] == ["7712345678901234998"]
+
+
+def test_comment_pass_skips_comment_i_already_replied_in_thread(tmp_path, monkeypatch):
+    """楼中楼里已经有作者的回复（isAuthor 子项）→ 这条评论已回复过，不再重复回。"""
+    ctx, got, calls, _ = _run_comment(
+        tmp_path, monkeypatch,
+        comments=[
+            _new_comment(commentId="7712345678901234501"),
+            _new_comment(nickname="AI学长", text="谢谢关注", commentId="7712345678901234502",
+                         isAuthor=True, depth=1, parentIdx=0),
+        ])
+    assert got["scanned"] == 0 and got["acted"] == 0
+    assert calls == []
+
+
+def test_comment_pass_skips_replied_comment_by_parent_comment_id(tmp_path, monkeypatch):
+    """虚拟列表里父下标可能漂移：子回复带 parentCommentId 时按评论 id 认父评论。"""
+    ctx, got, calls, _ = _run_comment(
+        tmp_path, monkeypatch,
+        comments=[
+            _new_comment(commentId="7712345678901234511"),
+            _new_comment(nickname="AI学长", text="谢谢", commentId="7712345678901234512",
+                         isAuthor=True, depth=1, parentIdx=-1,
+                         parentCommentId="7712345678901234511"),
+        ])
+    assert got["scanned"] == 0 and got["acted"] == 0
+    assert calls == []
+
+
+def test_comment_reply_is_not_repeated_by_a_new_task(tmp_path, monkeypatch):
+    """换一个新任务（换 task_id、共享运行库）再扫到同一条评论，不能因为 seen 按任务
+    分表就再回一遍 —— 靠跨任务的 autoreply_replied 记录跳过。"""
+    ctx1, got1, calls1, _ = _run_comment(
+        tmp_path, monkeypatch, comments=[_new_comment(commentId="7712345678901239999")])
+    assert got1["acted"] == 2 and calls1
+
+    ctx2 = _ctx(tmp_path, task_id="ar-new-task")
+    _scope_comment(monkeypatch, tmp_path, ctx2)
+    calls2: list[dict] = []
+
+    def fake_execute(cmd, **kwargs):
+        kind = cmd.get("type")
+        if kind == "read-author-works":
+            return _works("https://www.douyin.com/video/7700496842106146102")
+        if kind == "read-comments":
+            return _comments(_new_comment(commentId="7712345678901239999"))
+        calls2.append(cmd)
+        return {"ok": True, "status": "sent_ok", "code": "state_transition_verified"}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    con = autoreply._connect(ctx2.db_path)
+    try:
+        again = autoreply._comment_pass(ctx2.db_path, ctx2, _cfg_comment(), con,
+                                        ctx2.account_id, 86400, {},
+                                        {"like-comment": 5, "reply-comment": 5},
+                                        {"like-comment": 0, "reply-comment": 0}, "AI学长")
+    finally:
+        con.close()
+    assert again["acted"] == 0
+    assert calls2 == [], "新任务看到已回复过的评论不应再执行点赞/回复"
 
 
 def test_dm_ai_five_tries_and_never_falls_back_to_template(tmp_path, monkeypatch):

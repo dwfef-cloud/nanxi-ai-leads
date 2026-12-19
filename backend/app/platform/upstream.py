@@ -301,11 +301,60 @@ def generate(model_id: str, params: dict[str, Any], source: str = "platform") ->
 
 def get_task(task_id: str) -> dict[str, Any]:
     if mode() == "mock":
+        if str(task_id).startswith("mock-tts"):
+            return {"id": task_id, "status": "completed", "results": json.dumps(["mock://gen/tts.mp3"])}
         return _mock_task(task_id)
     data = _with_key("GET", "/gen/tasks/" + str(task_id))
     if not isinstance(data, dict):
         raise UpstreamError("上游返回异常：任务信息无法解析", 502)
     return data
+
+
+# ---------------- 熊猫平台 AI 能力（超级编导 / AI分析 / 文案 / 标题关键词 / 云端配音） ----------------
+def ai_post(path: str, body: Any, timeout: float = 180.0) -> Any:
+    """带 Key 池调用熊猫 /models-api 的 AI 接口（POST）。"""
+    if mode() == "mock":
+        return _mock_ai_post(path, body)
+    return _with_key("POST", path, json_body=body, timeout=timeout)
+
+
+def ai_get(path: str, timeout: float = 60.0) -> Any:
+    """带 Key 池调用熊猫 /models-api 的 AI 接口（GET）。"""
+    if mode() == "mock":
+        return _mock_ai_get(path)
+    return _with_key("GET", path, timeout=timeout)
+
+
+def _mock_ai_post(path: str, body: Any) -> Any:
+    b = body if isinstance(body, dict) else {}
+    if path == "/ai-video/script-generate":
+        return {"script": "【示例脚本】" + str(b.get("prompt") or "根据素材生成的口播脚本")[:80], "costPoints": 0.1}
+    if path == "/store-visit-video/analyze-product":
+        return {"result": "一、门店基础视觉信息\n- 示例分析结果（mock）"}
+    if path == "/store-visit-video/script-generate":
+        return {"script": "今天带大家来打卡一家宝藏门店（mock 脚本）。"}
+    if path == "/digital-human/ai-generate":
+        return {"taskId": "mock-ai-copy-1"}
+    if path == "/digital-human/ai-title-tags-keywords":
+        return {"taskId": "mock-ai-meta-1"}
+    if path == "/digital-human/generate-tts":
+        return {"id": "mock-tts-1", "status": "processing"}
+    return {}
+
+
+def _mock_ai_get(path: str) -> Any:
+    if path.startswith("/voice-library"):
+        return [{"id": "mock-voice-1", "name": "示例音色", "referenceId": "mock-ref-1", "audioUrl": ""}]
+    if path.startswith("/digital-human/ai-tasks/mock-ai-meta"):
+        return {"taskId": "mock-ai-meta-1", "status": "completed", "result": json.dumps({
+            "title": "示例标题", "tags": "#示例标签 #好物分享",
+            "keywords": {"重点词/成语词": ["示例词"], "描述词": ["示例描述"], "行动词": ["试试"], "情感词": ["安心"]},
+        }, ensure_ascii=False)}
+    if path.startswith("/digital-human/ai-tasks/mock-ai-copy"):
+        return {"taskId": "mock-ai-copy-1", "status": "completed", "result": json.dumps(["这是 mock 生成的口播文案。"], ensure_ascii=False)}
+    if path.startswith("/digital-human/ai-tasks/"):
+        return {"taskId": path.rsplit("/", 1)[-1], "status": "completed", "result": ""}
+    return {}
 
 
 # ---------------- Mock 上游（开发 / 测试） ----------------

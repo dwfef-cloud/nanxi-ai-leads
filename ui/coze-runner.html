@@ -34,6 +34,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
   font-weight:600;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s}
 .enter:hover{background:var(--primary);border-color:var(--primary);color:#fff;box-shadow:0 4px 16px rgba(46,125,255,.34)}
 .enter:disabled{opacity:.55;cursor:default}
+.enter[hidden]{display:none}
 /* 熊猫AI 的三个内嵌页在主题注入完成前先不显示（.pending 透明），否则会先闪一下它的原始页面
    （炭黑配色 + 左侧图标栏 + 顶部返回条 + 小猫图标那版）再变成深海军蓝。等待期间露出与主系统同款的深海军蓝渐变。 */
 .frame-wrap{flex:1 1 auto;position:relative;min-height:0;
@@ -86,8 +87,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
     },
     dh: {
       title: '数字人口播',
-      src: 'https://ggai.quantv.com/digital-human',
-      remote: true
+      src: './dh-studio.html',
+      remote: false
     }
   };
   var ORDER = ['bokuan', 'creator', 'store', 'dh'];
@@ -113,7 +114,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
   function warmRemote(){
     if (warmStarted) return;
     warmStarted = true;
-    ['creator', 'store', 'dh'].forEach(function(k, i){
+    ['creator', 'store'].forEach(function(k, i){
       if (frames[k]) return;
       setTimeout(function(){
         if (!frames[k] && TABS[k] && TABS[k].remote) frameFor(k, true);

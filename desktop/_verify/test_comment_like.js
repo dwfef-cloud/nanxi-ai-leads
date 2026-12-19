@@ -8,19 +8,21 @@ const VIDEO='https://www.douyin.com/video/7400000000000000001';
 const command={type:'like-comment',accountId:'a',videoUrl:VIDEO,commentId:'123456789',commentAuthor:'作者',text:'想了解工作流'};
 
 function fixture(options={}) {
-  let liked=!!options.already,clicks=0,stopped=false,claimed=0,probes=0,reloads=0,seeked=0;
+  let liked=!!options.already,clicks=0,stopped=false,claimed=0,probes=0,reloads=0,seeked=0,downs=0;
   const row={querySelectorAll(selector){
     if(selector.startsWith('[id^='))return [marker];
-    if(selector.startsWith('[data-e2e="comment-username'))return options.fallbackAuthor?[]:[name];
-    if(selector==='span[class*="name"]')return options.fallbackAuthor?[name]:[];
-    if(selector==='.comment-item-info-wrap')return [{...own,nextElementSibling:body}];
+    if(selector.startsWith('[data-e2e="comment-username'))return options.fallbackAuthor||options.textOnly?[]:[name];
+    if(selector==='span[class*="name"]')return options.textOnly?[]:(options.fallbackAuthor?[name]:[]);
+    if(selector==='.comment-item-info-wrap')return options.textOnly?[]:[{...own,nextElementSibling:body}];
+    if(selector.includes('comment-level-1')||selector.includes('comment-content'))return options.textOnly?[]:[body];
     if(selector.startsWith('[data-e2e="comment-digg')){const other={...control,contains:e=>e===other};return options.ambiguousControl?[control,other]:[control];}
     return [];
   }};
   const own={closest:()=>row};
   const marker={...own,id:'tooltip_'+(options.wrongComment?'999999999':command.commentId)};
   const name={...own,innerText:options.wrongAuthor?'别人':'作者'};
-  const body={...own,innerText:options.wrongText?'不同正文':options.badge?command.text+' 作者赞过':command.text};
+  const body={...own,innerText:options.wrongText?'不同正文':options.badge?command.text+' 作者赞过':options.emoji?command.text+' 😊':command.text};
+  row.innerText=options.textOnly?[options.wrongAuthor?'别人':'作者',body.innerText,'2小时前','回复','分享'].join('\n'):'';
   const control={...own,contains:e=>e===control,scrollIntoView(){},
     matches:s=>options.platformDom && s==='p.VpA2NKl1',
     classList:{contains:s=>s==='tOgCrAK_' && liked},
@@ -44,7 +46,9 @@ function fixture(options={}) {
       if(options.changeBeforeClick&&probes===2)liked=true;
       if(options.stopBeforeClick&&probes===2)stopped=true;
     }
-    if(code.startsWith('(dir =>')) {seeked++;return {opened:false,scrollTop:0};}
+    if(code.startsWith('(dir =>')) {seeked++;if(code.includes("('down')"))downs++;return {opened:false,scrollTop:0};}
+    if(code.includes('const expected=')&&options.hiddenUntilScrolls&&seeked<options.hiddenUntilScrolls)
+      return {found:false,reason:'comment_not_found'};
     return vm.runInContext(code,context);
   };
   const io={evaluate,sleep:async()=>{},reload:async()=>{reloads++;if(options.lostAfterRefresh||options.delayedLikeAfterRefresh)liked=false;if(options.stopDuringRefresh)stopped=true;if(options.throwDuringRefresh)throw Error('reload failed');},click:async()=>{
@@ -62,7 +66,7 @@ function fixture(options={}) {
     }
   }};
   io.ensureLivePreview=async()=>true;
-  return {io,context,clicks:()=>clicks,claimed:()=>claimed,reloads:()=>reloads,seeked:()=>seeked,options:{active:()=>!stopped,
+  return {io,context,clicks:()=>clicks,claimed:()=>claimed,reloads:()=>reloads,seeked:()=>seeked,downs:()=>downs,options:{active:()=>!stopped,
     identityMatches:async()=>!options.wrongAccount,claim:()=>{claimed++;return !options.consumed;}}};
 }
 
@@ -202,4 +206,33 @@ test('live batch scope authorizes and claims each exact comment only once',()=>{
   assert.equal(live.claimAttempt(accepted[1],'like-comment',commands[1]),true);
   assert.equal(live.claimAttempt(accepted[1],'like-comment',commands[1]),false);
   assert.equal(live.claimAttempt(accepted[0],'like-comment',commands[1]),false);
+});
+
+test('text-only new comment DOM and emoji rendering differences still match author and content',async()=>{
+  // 2026-12-19 真机：新版评论项没有 info-wrap / comment-username-1，昵称与正文只在整行文本里；
+  // 平台把 🙂 渲染成 😊（或结尾标点不同），整段字符串比对会一直不命中。
+  const emoji=(options={})=>{const f=fixture({textOnly:true,...options});return f;};
+  for(const options of [{textOnly:true},{textOnly:true,emoji:true},{textOnly:true,badge:true}]){
+    const f=fixture(options);const result=await executeCommentLike(command,f.io,f.options);
+    assert.equal(result.status,'sent_ok',JSON.stringify(options));assert.equal(f.clicks(),1);
+  }
+  const f=emoji();assert.equal((await executeCommentLike({...command,text:'想了解工作流'},f.io,f.options)).status,'sent_ok');
+  for(const options of [{textOnly:true,wrongAuthor:true},{textOnly:true,wrongText:true}]){
+    const bad=fixture(options);assert.equal((await executeCommentLike(command,bad.io,bad.options)).status,'skipped');
+    assert.equal(bad.clicks(),0);
+  }
+  // 真正的正文不同不能因为去掉尾部表情而被放过。
+  const bad=fixture({textOnly:true});bad.context.window;const wrong={...command,text:'想了解完全不同的东西'};
+  const res=await executeCommentLike(wrong,bad.io,bad.options);assert.equal(res.status,'skipped');assert.equal(bad.clicks(),0);
+});
+
+test('virtual-list comment hidden below the fold is found by opening and scrolling the real scroller',async()=>{
+  // 目标评论排在首屏之外：旧逻辑滚的是不可滚的 comment-list，滚不动就一直 comment_not_found。
+  for(const hiddenUntilScrolls of [5,8,10]){
+    const f=fixture({hiddenUntilScrolls});
+    const result=await executeCommentLike(command,f.io,f.options);
+    assert.equal(result.status,'sent_ok',String(hiddenUntilScrolls));
+    assert.equal(f.clicks(),1);
+    assert.ok(f.downs()>0,'must scroll the comment container');
+  }
 });

@@ -134,3 +134,39 @@ def test_balance_rejects_api_key_as_session_token(client, ah, monkeypatch):
     assert acc["balance"]["ok"] is False and acc["balance"]["code"] == "wrong_token"
     assert "API Key" in acc["balance"]["error"]
     assert acc["hasToken"] is True
+
+
+def test_qr_title_upload_rename_and_public(client, ah):
+    from urllib.parse import quote
+
+    # 上传时可直接带标题（如「微信」）
+    r = client.post(
+        "/api/platform/admin/settings/qr?title=" + quote("微信"),
+        content=PNG,
+        headers={**ah, "Content-Type": "image/png"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["qrs"][0]["title"] == "微信"
+
+    # 再传一张不带标题 -> title 为空
+    r = client.post("/api/platform/admin/settings/qr", content=PNG, headers={**ah, "Content-Type": "image/png"})
+    body = r.json()
+    assert len(body["qrs"]) == 2 and body["qrs"][1]["title"] == ""
+    qid = body["qrs"][0]["id"]
+
+    # 改标题，客户门户可见
+    r = client.patch("/api/platform/admin/settings/qr/" + qid, json={"title": "支付宝"}, headers=ah)
+    assert r.status_code == 200, r.text
+    assert r.json()["qrs"][0]["title"] == "支付宝"
+    info = service.recharge_info("u-test")
+    assert info["qrs"][0]["title"] == "支付宝"
+
+    # 超长截断到 20 字；可置空
+    r = client.patch("/api/platform/admin/settings/qr/" + qid, json={"title": "字" * 30}, headers=ah)
+    assert len(r.json()["qrs"][0]["title"]) == service.MAX_QR_TITLE_LEN
+    r = client.patch("/api/platform/admin/settings/qr/" + qid, json={"title": "  "}, headers=ah)
+    assert r.json()["qrs"][0]["title"] == ""
+
+    # 不存在的图 / 未登录
+    assert client.patch("/api/platform/admin/settings/qr/nope", json={"title": "x"}, headers=ah).status_code == 404
+    assert client.patch("/api/platform/admin/settings/qr/" + qid, json={"title": "x"}).status_code == 401

@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+<title>运营后台</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: radial-gradient(1200px 600px at 50% -10%, #12315a 0%, #08192e 60%, #050f1d 100%);
+    color: #e6f0ff;
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    display: grid;
+    place-items: center;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .card {
+    width: min(430px, 88vw);
+    background: rgba(10, 37, 66, .82);
+    border: 1px solid rgba(120, 180, 255, .24);
+    border-radius: 16px;
+    padding: 32px 34px 28px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .45);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 22px; }
+  .logo {
+    width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center;
+    background: #0c2b4c; color: #4d9bff; font-weight: 800; font-size: 20px;
+    border: 1px solid rgba(120, 180, 255, .35);
+  }
+  .brand b { font-size: 18px; letter-spacing: .5px; }
+  h1 { font-size: 20px; margin: 0 0 6px; font-weight: 650; }
+  p { color: #9fbcd9; font-size: 13px; line-height: 1.7; margin: 0 0 18px; }
+  p code {
+    font-family: Consolas, ui-monospace, monospace; color: #9cc3ff;
+    background: rgba(46, 125, 255, .12); padding: 1px 6px; border-radius: 5px;
+  }
+  .field { margin-bottom: 14px; }
+  label { display: block; font-size: 12.5px; color: #b7d1ed; margin-bottom: 6px; }
+  input[type="text"], input[type="password"] {
+    width: 100%; box-sizing: border-box; height: 40px; padding: 0 12px;
+    border-radius: 9px; border: 1px solid rgba(120, 180, 255, .28);
+    background: rgba(5, 17, 33, .6); color: #e6f0ff; font-size: 14px; outline: none;
+    -webkit-user-select: text; user-select: text;
+  }
+  input[type="text"]:focus, input[type="password"]:focus { border-color: #4d9bff; box-shadow: 0 0 0 2px rgba(77, 155, 255, .18); }
+  .remember { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: #9fbcd9; margin: 4px 0 20px; }
+  .remember input { accent-color: #2e7dff; }
+  button {
+    appearance: none; border: 0; cursor: pointer; font-size: 14px; font-weight: 600;
+    width: 100%; height: 42px; border-radius: 9px; color: #fff;
+    background: linear-gradient(180deg, #2e7dff, #1d63e0);
+  }
+  button:active { transform: translateY(1px); }
+  button[disabled] { opacity: .6; cursor: default; }
+  .err {
+    display: none; margin: 0 0 16px; padding: 9px 12px; border-radius: 8px;
+    background: rgba(255, 96, 96, .12); border: 1px solid rgba(255, 120, 120, .35);
+    color: #ffb4b4; font-size: 12.5px; line-height: 1.6;
+  }
+  .err.show { display: block; }
+  .tip { font-size: 12px; color: #86a4c4; margin-top: 14px; line-height: 1.7; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand"><span class="logo">运</span><b>运营后台</b></div>
+    <h1>输入网关账号口令</h1>
+    <p><code id="hostText"></code> 受访问口令保护，输入一次即可进入运营后台。</p>
+    <div class="err" id="errBox"></div>
+    <form id="authForm">
+      <div class="field">
+        <label for="user">账号</label>
+        <input id="user" type="text" autocomplete="username" spellcheck="false" required />
+      </div>
+      <div class="field">
+        <label for="pass">口令</label>
+        <input id="pass" type="password" autocomplete="current-password" required />
+      </div>
+      <label class="remember"><input id="remember" type="checkbox" checked /> 记住账号口令（本机加密保存，下次自动进入）</label>
+      <button type="submit" id="submitBtn">进入运营后台</button>
+    </form>
+    <div class="tip">口令由系统加密保存在本机，只用于这个域名。忘记或要换账号可清除：<a href="#" id="forgetLink" style="color:#7fb3ff">清除已保存的账号口令</a></div>
+  </div>
+  <script>
+    (function () {
+      var q = {};
+      try {
+        var usp = new URLSearchParams(location.search || "");
+        q.host = usp.get("host") || "";
+        q.user = usp.get("user") || "";
+        q.msg = usp.get("msg") || "";
+      } catch (e) { q = {}; }
+      var $ = function (id) { return document.getElementById(id); };
+      $("hostText").textContent = q.host || "doudouai.top";
+      if (q.user) $("user").value = q.user;
+      if (q.msg) { $("errBox").textContent = q.msg; $("errBox").classList.add("show"); }
+      if (q.user) $("pass").focus(); else $("user").focus();
+
+      $("authForm").addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var user = $("user").value.trim();
+        var pass = $("pass").value;
+        if (!user || !pass) return;
+        var btn = $("submitBtn");
+        btn.disabled = true; btn.textContent = "正在进入…";
+        var done = function () { btn.disabled = false; btn.textContent = "进入运营后台"; };
+        if (window.opsAdminShell && typeof window.opsAdminShell.saveAuth === "function") {
+          window.opsAdminShell.saveAuth(user, pass, $("remember").checked).then(function (r) {
+            if (r && r.ok === false) {
+              $("errBox").textContent = (r && r.error) || "保存失败";
+              $("errBox").classList.add("show");
+            }
+            done();
+          }).catch(function () { done(); });
+        } else {
+          done();
+        }
+      });
+
+      $("forgetLink").addEventListener("click", function (ev) {
+        ev.preventDefault();
+        if (window.opsAdminShell && typeof window.opsAdminShell.forgetAuth === "function") {
+          window.opsAdminShell.forgetAuth().then(function () {
+            $("pass").value = "";
+            $("errBox").textContent = "已清除本机保存的账号口令";
+            $("errBox").classList.add("show");
+          });
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

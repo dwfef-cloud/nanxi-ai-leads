@@ -46,7 +46,7 @@ def test_activation_is_written_to_disk_and_survives_reload(ll, tmp_path):
     ov = ll.auth_overlay()
     assert ov["entitlementVerified"] is True
     assert ov["savedCode"] == code
-    assert "标准版" in ov["activationLabel"]
+    assert "基础版" in ov["activationLabel"]
 
 
 def test_reactivating_same_code_repairs_sticky_revoked(ll, monkeypatch):

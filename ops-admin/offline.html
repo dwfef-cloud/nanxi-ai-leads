@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+<title>运营后台</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: radial-gradient(1200px 600px at 50% -10%, #12315a 0%, #08192e 60%, #050f1d 100%);
+    color: #e6f0ff;
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    display: grid;
+    place-items: center;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .card {
+    width: min(520px, 88vw);
+    background: rgba(10, 37, 66, .82);
+    border: 1px solid rgba(120, 180, 255, .24);
+    border-radius: 16px;
+    padding: 34px 34px 28px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .45);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+  .logo {
+    width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center;
+    background: #0c2b4c; color: #4d9bff; font-weight: 800; font-size: 20px;
+    border: 1px solid rgba(120, 180, 255, .35);
+  }
+  .brand b { font-size: 18px; letter-spacing: .5px; }
+  h1 { font-size: 22px; margin: 0 0 10px; display: flex; align-items: center; gap: 10px; }
+  p { color: #b7d1ed; font-size: 14px; line-height: 1.8; margin: 0 0 8px; }
+  code {
+    font-family: Consolas, ui-monospace, monospace; color: #9cc3ff;
+    background: rgba(46, 125, 255, .12); padding: 1px 6px; border-radius: 5px;
+    word-break: break-all;
+  }
+  .row { display: flex; align-items: center; gap: 10px; margin-top: 22px; }
+  button {
+    appearance: none; border: 0; cursor: pointer; font-size: 14px; font-weight: 600;
+    padding: 10px 22px; border-radius: 9px; color: #fff;
+    background: linear-gradient(180deg, #2e7dff, #1d63e0);
+  }
+  button:active { transform: translateY(1px); }
+  .tip { font-size: 12.5px; color: #86a4c4; margin-top: 14px; line-height: 1.7; }
+  .spinner {
+    width: 16px; height: 16px; border-radius: 50%;
+    border: 2px solid rgba(120, 180, 255, .25); border-top-color: #4d9bff;
+    display: inline-block; animation: spin .8s linear infinite; flex: none;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .detail { color: #f3d79b; font-size: 13px; line-height: 1.7; margin: 6px 0 0; word-break: break-all; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand"><span class="logo">运</span><b>运营后台</b></div>
+    <h1><span class="spinner" id="spinner"></span><span id="headText">正在连接运营后台…</span></h1>
+    <p id="subText"></p>
+    <p class="detail hidden" id="detailText"></p>
+    <div class="row">
+      <button type="button" id="retryBtn">立即重试</button>
+      <span class="tip" style="margin-top:0">连接恢复后会自动进入运营后台</span>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var q = {};
+      try {
+        var usp = new URLSearchParams(location.search || "");
+        q.base = usp.get("base") || "";
+        q.detail = usp.get("detail") || "";
+      } catch (e) { q = {}; }
+      var $ = function (id) { return document.getElementById(id); };
+      var esc = function (s) {
+        return String(s || "").replace(/[<>&]/g, function (c) {
+          return { "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c];
+        });
+      };
+      $("subText").innerHTML = "正在等待 <code>" + esc(q.base) + "</code> 就绪…";
+      if (q.detail) {
+        $("detailText").textContent = "无法连接：" + q.detail;
+        $("detailText").classList.remove("hidden");
+      }
+      $("retryBtn").addEventListener("click", function () {
+        if (window.opsAdminShell && typeof window.opsAdminShell.retry === "function") {
+          window.opsAdminShell.retry();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

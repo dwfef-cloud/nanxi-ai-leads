@@ -387,6 +387,12 @@
   // ---------- 密钥管理 ----------
   var licState = { page: 1, size: 20, total: 0, status: '', plan: '', keyword: '' };
 
+  // 套餐展示名：与客户端「授权中心 · 版本权益对比」一致
+  var PLAN_LABELS = { basic: '试用版', standard: '基础版', pro: '升级版', ultimate: '旗舰版' };
+  function planLabel(plan, labeled) {
+    return PLAN_LABELS[plan] || labeled || plan || '—';
+  }
+
   function loadLicenses() {
     var qs = '?page=' + licState.page + '&size=' + licState.size +
       '&status=' + encodeURIComponent(licState.status) +
@@ -413,7 +419,7 @@
         return [
           '<span class="mono">' + esc(r.code) + '</span>' +
             '<button class="copy-btn" data-copy="' + esc(r.code) + '">复制</button>',
-          '<span class="badge b-plan">' + esc(r.plan) + '</span>',
+          '<span class="badge b-plan">' + esc(planLabel(r.plan, r.planLabel)) + '</span>',
           '<span>' + esc(r.customerName || '—') + '</span>' +
             (r.customerContact ? '<br><span class="muted">' + esc(r.customerContact) + '</span>' : ''),
           '<span class="badge ' + statusCls + '">' + esc(statusText(r.status)) + '</span>',
@@ -523,9 +529,9 @@
   $('licNewBtn').addEventListener('click', function () {
     openModal('生成密钥',
       '<div class="field"><span>套餐</span><select id="gPlan" class="input">' +
-        '<option value="basic">基础版</option>' +
-        '<option value="standard" selected>标准版</option>' +
-        '<option value="pro">专业版</option>' +
+        '<option value="basic">试用版</option>' +
+        '<option value="standard" selected>基础版</option>' +
+        '<option value="pro">升级版</option>' +
         '<option value="ultimate">旗舰版</option></select></div>' +
       '<div class="grid-2-inner">' +
         '<div class="field"><span>数量（1-200）</span><input id="gCount" type="number" value="1" min="1" max="200" /></div>' +

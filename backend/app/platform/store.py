@@ -260,6 +260,13 @@ DEFAULT_PRICE_RULES: list[dict[str, Any]] = [
     {"key": "avatar:video", "label": "数字人 · 口播成片", "module": "avatar", "unit": "分钟", "unit_field": "duration", "price_cents": 400, "sort": 40},
     {"key": "bokuan:video", "label": "爆款复刻 · 复刻分段", "module": "bokuan", "unit": "段", "unit_field": "", "price_cents": 1800, "sort": 50},
     {"key": "bokuan:stitch", "label": "爆款复刻 · 拼接成片", "module": "bokuan", "unit": "次", "unit_field": "", "price_cents": 100, "sort": 60},
+    # AI 辅助能力（走熊猫平台 Key，按次计费；可在后台价目表调整）
+    {"key": "ai:video_script", "label": "视频创作 · 超级编导", "module": "ai", "unit": "次", "unit_field": "", "price_cents": 30, "sort": 70},
+    {"key": "ai:store_analyze", "label": "探店视频 · AI分析", "module": "ai", "unit": "次", "unit_field": "", "price_cents": 20, "sort": 71},
+    {"key": "ai:store_script", "label": "探店视频 · 生成脚本", "module": "ai", "unit": "次", "unit_field": "", "price_cents": 20, "sort": 72},
+    {"key": "ai:avatar_copy", "label": "数字人 · 生成爆款文案", "module": "ai", "unit": "次", "unit_field": "", "price_cents": 50, "sort": 73},
+    {"key": "ai:avatar_meta", "label": "数字人 · 标题标签关键词", "module": "ai", "unit": "次", "unit_field": "", "price_cents": 30, "sort": 74},
+    {"key": "ai:avatar_tts", "label": "数字人 · 云端配音", "module": "ai", "unit": "次", "unit_field": "", "price_cents": 20, "sort": 75},
 ]
 
 DEFAULT_PACKAGES: list[dict[str, Any]] = [

@@ -22,6 +22,7 @@ from app.admin.store import (
     PLANS,
     AdminStore,
     now_iso,
+    plan_label,
     today_str,
 )
 
@@ -174,6 +175,7 @@ def _lic_out(row: dict) -> dict:
     return {
         "code": code,
         "plan": row.get("plan"),
+        "planLabel": plan_label(row.get("plan")),
         "planCode": parsed.get("plan"),
         "customerName": row.get("customer_name") or "",
         "customerContact": row.get("customer_contact") or "",
@@ -238,7 +240,7 @@ def create_licenses(
     if len(created) < count:
         raise HTTPException(status_code=500, detail="密钥生成冲突过多，请重试")
 
-    s.audit("生成密钥", target=f"{count} 把", detail=f"套餐={plan} 有效期={valid_days or '永久'}天")
+    s.audit("生成密钥", target=f"{count} 把", detail=f"套餐={plan_label(plan)} 有效期={valid_days or '永久'}天")
     return {"codes": created, "expiresAt": expires_at, "plan": plan}
 
 
@@ -314,7 +316,7 @@ def export_licenses(x_admin_token: str | None = Header(default=None)) -> Respons
     w.writerow(["密钥", "套餐", "客户", "联系方式", "席位", "日配额", "状态",
                 "签发时间", "激活时间", "到期时间", "绑定机器", "备注"])
     for r in rows:
-        w.writerow([r["code"], r["plan"], r["customer_name"], r["customer_contact"],
+        w.writerow([r["code"], plan_label(r["plan"]), r["customer_name"], r["customer_contact"],
                     r["seats"], r["daily_quota"], r["status"], r["issued_at"],
                     r["activated_at"] or "", r["expires_at"] or "", r["bound_machine"],
                     r["note"]])
@@ -340,6 +342,7 @@ def list_instances(
         "licenseCode": r.get("license_code"),
         "customerName": r.get("customer_name") or "",
         "plan": r.get("plan") or "",
+        "planLabel": plan_label(r.get("plan")),
         "hostname": r.get("hostname") or "",
         "appVersion": r.get("app_version") or "",
         "ip": r.get("ip") or "",

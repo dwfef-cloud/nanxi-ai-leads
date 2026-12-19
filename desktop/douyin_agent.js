@@ -521,11 +521,21 @@ const COMMENT_EXTRACT_JS = `(async () => {
         // 父引用只在本轮读取内有效（同一批 nodes 的下标）：跨轮去重靠子项
         // 自己的 commentId，父下标只用来判「这条回复挂在谁下面」。
         const parentNode = parentItemOf(node);
+        // 父评论自身的 commentId：后端判「这条评论作者是否已经回复过」时
+        // 用 id 对上父评论，比父下标可靠（虚拟列表跳过空项时下标会漂）。
+        let parentCommentId = '';
+        if (parentNode) {
+          const pmarker = Array.from(parentNode.querySelectorAll('[id^="tooltip_"]'))
+            .find(el => el.closest('[data-e2e="comment-item"]') === parentNode);
+          const pm = pmarker && /^tooltip_(\\d{6,})$/.exec(pmarker.id);
+          if (pm) parentCommentId = pm[1];
+        }
         out.push({ nickname: nickname || '未知用户', text: content.slice(0, 300),
           commentId: commentId ? commentId[1] : '', userId: userId ? userId[1] : '',
           publishedText, ageMinutes: age,
           depth: depthOf(node),
           parentIdx: parentNode && idxOf.has(parentNode) ? idxOf.get(parentNode) : -1,
+          parentCommentId,
           parentNick: parentNode && idxOf.has(parentNode) ? String(
             ((parentNode.querySelector('[data-e2e="comment-username-1"], a[href*="/user/"]') || {})
               .innerText || '')).replace(/\\s*(?:作者赞过|作者已赞|作者)$/, '').trim().slice(0, 40) : '',
@@ -857,10 +867,17 @@ const SEARCH_ITEMS_JS = `(async () => {
   };
 })()`;
 
-/** 作者主页：最近作品链接（监听主播 / 采集账号作品用） */
+/** 作者主页：作品链接（监听主播 / 采集账号作品 / 自动回复浏览自己全部作品用） */
+// 2026-12-19：主页作品以前只滚 4 屏、最多 24 条 —— 账号作品一多，后面的作品
+// 「浏览不到」，自动回复永远只看最前面那几篇。现在按 limit 往下滚：找到真正
+// 可滚动的容器（主页网格常包在内部滚动层里，window.scrollBy 滚不动），每屏滚
+// 0.9 屏，读够 limit / 连续 3 屏没有新作品且滚不动 / 脚本内部 60s 预算到点才停。
 const AUTHOR_WORKS_JS = `(async () => {
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const filterPinned = __FILTER_PINNED_AUTHOR_WORKS__;
+  const want = Math.max(1, __AUTHOR_WORKS_LIMIT__);
+  const budgetMs = Math.max(5000, __AUTHOR_WORKS_BUDGET_MS__);
+  const deadline = Date.now() + budgetMs;
   const seen = new Set();
   const out = [];
   let pinnedSkipped = 0;
@@ -881,21 +898,53 @@ const AUTHOR_WORKS_JS = `(async () => {
       });
     });
   };
+  const findScroller = () => {
+    const first = document.querySelector('a[href*="/video/"]');
+    let n = first;
+    for (let i = 0; n && n !== document.body && i < 14; i++, n = n.parentElement) {
+      if (n.scrollHeight > n.clientHeight + 40) return n;
+    }
+    return document.scrollingElement || document.documentElement;
+  };
   grab();
-  for (let i = 0; i < 4; i++) {
-    window.scrollBy(0, window.innerHeight);
-    await sleep(900);
+  let scroller = findScroller();
+  const pageLevel = () => scroller === document.scrollingElement ||
+    scroller === document.documentElement || scroller === document.body;
+  let stagnant = 0;
+  let exhausted = false;
+  for (let i = 0; i < 120 && out.length < want && Date.now() < deadline; i++) {
+    const before = out.length;
+    const hBefore = scroller.scrollHeight;
+    const topBefore = pageLevel() ? (window.scrollY || 0) : scroller.scrollTop;
+    const step = Math.round((pageLevel() ? (window.innerHeight || 800) : (scroller.clientHeight || 600)) * 0.9);
+    if (pageLevel()) window.scrollBy(0, step);
+    else scroller.scrollTop = topBefore + Math.max(300, step);
+    try { scroller.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (e) {}
+    try { window.dispatchEvent(new WheelEvent('wheel', { deltaY: 600, bubbles: true })); } catch (e) {}
+    await sleep(750);
     grab();
-    if (out.length >= 24) break;
+    const topAfter = pageLevel() ? (window.scrollY || 0) : scroller.scrollTop;
+    const moved = topAfter > topBefore + 1;
+    const grew = out.length > before || scroller.scrollHeight > hBefore + 20;
+    stagnant = (moved || grew) ? 0 : stagnant + 1;
+    if (stagnant >= 3) { exhausted = true; break; }
+    if (!moved && !grew) scroller = findScroller();
   }
+  try {
+    if (pageLevel()) window.scrollTo(0, 0); else scroller.scrollTop = 0;
+  } catch (e) {}
   const loginWall = !!document.querySelector('#login-pannel, [data-e2e="login-guide"], .login-mask');
   const nameEl = document.querySelector('[data-e2e="user-detail"] h1, h1');
-  return { items: out, loginWall, pinnedSkipped, author: nameEl ? String(nameEl.innerText || '').trim() : '', url: location.href };
+  return { items: out, loginWall, pinnedSkipped, exhausted, author: nameEl ? String(nameEl.innerText || '').trim() : '', url: location.href };
 })()`;
 
 function authorWorksScript(options = {}) {
+  const limit = Math.max(1, Math.min(parseInt(options.limit, 10) || 12, 200));
+  const budget = Math.max(5000, Math.min(parseInt(options.budgetMs, 10) || 60000, 120000));
   return AUTHOR_WORKS_JS.replace('__FILTER_PINNED_AUTHOR_WORKS__',
-    options.filterPinnedAuthorWorks === true ? 'true' : 'false');
+    options.filterPinnedAuthorWorks === true ? 'true' : 'false')
+    .replace(/__AUTHOR_WORKS_LIMIT__/g, String(limit))
+    .replace(/__AUTHOR_WORKS_BUDGET_MS__/g, String(budget));
 }
 
 // The platform may restart a paused video asynchronously. Keep stopped workers
@@ -2761,7 +2810,42 @@ function dmConversationsJs(scrollScreens) {
       if (!seen.has(key)) seen.set(key, row);
     }
   };
+  const dispatchClick = (el) => {
+    const rect = el.getBoundingClientRect();
+    for (const type of ["mouseover", "mousedown", "mouseup", "click"])
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window,
+        clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2 }));
+  };
+  // 抖音把还没互相关注的人发来的私信折叠在会话列表的「陌生人消息」一格里，
+  // 只读 [data-e2e="conversation-item"] 根本看不到里面藏着的人（2026-12-19 真机：
+  // 截图里「陌生人消息」未读红点就挂在会话列表，但读出来的 22 个会话里没有它）。
+  // 找到这一格就点开，等子会话渲染后再收集；没这格或点不开时保持原行为。
+  const openStrangerFolder = () => {
+    for (const el of document.querySelectorAll("div, li, button, a, span")) {
+      const text = (el.innerText || "").trim();
+      const isStranger = text.indexOf("陌生人消息") === 0 || text.indexOf("陌生人的消息") === 0;
+      if (!isStranger) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 80 || rect.width > 520 || rect.height < 28 || rect.height > 140) continue;
+      if (rect.top < 0 || rect.top > (window.innerHeight || 800)) continue;
+      let childHas = false;
+      for (const c of el.children) {
+        const ct = (c.innerText || "").trim();
+        if (ct.indexOf("陌生人消息") === 0 || ct.indexOf("陌生人的消息") === 0) { childHas = true; break; }
+      }
+      if (childHas) continue;
+      dispatchClick(el);
+      return true;
+    }
+    return false;
+  };
   collect();
+  let strangerOpened = false;
+  if (openStrangerFolder()) {
+    strangerOpened = true;
+    await sleep(1600);
+    collect();
+  }
   let box = null;
   for (const el of document.querySelectorAll('[class*="conversationConversationList"], [class*="onversation"]')) {
     if (el.scrollHeight > el.clientHeight + 40) { box = el; break; }
@@ -2772,7 +2856,8 @@ function dmConversationsJs(scrollScreens) {
     collect();
   }
   if (box) box.scrollTop = 0;
-  return { url: location.href, conversations: [...seen.values()], scrolled: !!box };
+  return { url: location.href, conversations: [...seen.values()], scrolled: !!box,
+           strangerOpened };
 })()`;
 }
 
@@ -2894,16 +2979,47 @@ function dmThreadJs(title, limit) {
     }
     return null;
   };
+  const findBox = () => {
+    for (const el of document.querySelectorAll('[class*="conversationConversationList"], [class*="onversation"]')) {
+      if (el.scrollHeight > el.clientHeight + 40) return el;
+    }
+    return null;
+  };
+  let box = findBox();
   let item = find();
   if (!item) {
-    let box = null;
-    for (const el of document.querySelectorAll('[class*="conversationConversationList"], [class*="onversation"]')) {
-      if (el.scrollHeight > el.clientHeight + 40) { box = el; break; }
-    }
     for (let i = 0; i < 10 && !item; i++) {
       if (box) box.scrollTop += 420;
       await sleep(500);
       item = find();
+    }
+  }
+  if (!item && box) box.scrollTop = 0;
+  if (!item) {
+    // 陌生人私信被折在「陌生人消息」一格里：点开后重找（找不到就照旧报未命中）
+    for (const el of document.querySelectorAll("div, li, button, a, span")) {
+      const text = (el.innerText || "").trim();
+      const isStranger = text.indexOf("陌生人消息") === 0 || text.indexOf("陌生人的消息") === 0;
+      if (!isStranger) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 80 || rect.width > 520 || rect.height < 28 || rect.height > 140) continue;
+      if (rect.top < 0 || rect.top > (window.innerHeight || 800)) continue;
+      let childHas = false;
+      for (const c of el.children) {
+        const ct = (c.innerText || "").trim();
+        if (ct.indexOf("陌生人消息") === 0 || ct.indexOf("陌生人的消息") === 0) { childHas = true; break; }
+      }
+      if (childHas) continue;
+      dispatch(el);
+      await sleep(1600);
+      item = find();
+      box = findBox();
+      for (let i = 0; i < 10 && !item; i++) {
+        if (box) box.scrollTop += 420;
+        await sleep(500);
+        item = find();
+      }
+      break;
     }
   }
   if (!item) return { found: false, title: TITLE, reason: "会话列表里没有找到该会话（滚动后仍未命中）" };
@@ -2945,7 +3061,7 @@ function dmThreadJs(title, limit) {
   const panel = document.querySelector('[class*="RightPanel"]');
   const scanAnchors = (root) => {
     for (const a of root.querySelectorAll('a[href*="/user/"]')) {
-      const m = String(a.href || '').match(/\/user\/([^/?#]+)/);
+      const m = String(a.href || '').match(/\\/user\\/([^/?#]+)/);
       if (m && m[1]) { uid = m[1]; return true; }
     }
     return false;
@@ -2969,6 +3085,7 @@ async function readDmConversations(cmd) {
     const data = await evaluate(view, dmConversationsJs(screens), 45000);
     const list = (data && data.conversations) || [];
     return { ok: true, url: (data && data.url) || "", conversations: list,
+      strangerOpened: !!(data && data.strangerOpened),
       note: list.length ? "" : "私信会话列表为空：可能是该账号没有会话，或页面还没渲染完" };
   } finally {
     liveViews.delete(view);
@@ -3001,8 +3118,9 @@ async function readDmThreads(cmd) {
         try {
           threads.push(await evaluate(view, dmThreadJs(title, limit), 45000));
         } catch (second) {
-          notes.push(`会话「${title}」读取失败：${String((second && second.message) || second)}`);
-          threads.push({ found: false, title, reason: "读取失败" });
+          const why = String((second && second.message) || second || "").slice(0, 120);
+          notes.push(`会话「${title}」读取失败：${why}`);
+          threads.push({ found: false, title, reason: why ? `读取失败：${why}` : "读取失败" });
         }
       }
     }
@@ -4514,7 +4632,7 @@ async function inspectLeadgenSocial(cmd) {
 async function readAuthorWorks(cmd) {
   const urls = Array.isArray(cmd.authorUrls) ? cmd.authorUrls
     : (cmd.authorUrl ? [cmd.authorUrl] : []);
-  const limit = Math.max(1, Math.min(parseInt(cmd.limit, 10) || 12, 24));
+  const limit = Math.max(1, Math.min(parseInt(cmd.limit, 10) || 12, 200));
   if (!urls.length) return { ok: false, error: "指令缺少作者主页地址" };
   return withView(3200, async (view) => {
     const { createCommandControl } = require("./command-control");
@@ -4534,7 +4652,9 @@ async function readAuthorWorks(cmd) {
         if (!liveViews.has(view)) break;
         await wait(loadPage(view, url, 2800));
         control.check();
-        const page = await wait(evaluate(view, authorWorksScript(cmd), 45000));
+        // 读全部作品要一边滚一边收集：脚本内部预算 60s，外层留到 100s（只读 12 条时保持 45s）
+        const collectMs = limit > 24 ? 100000 : 45000;
+        const page = await wait(evaluate(view, authorWorksScript({ ...cmd, limit }), collectMs));
         control.check();
         if (page.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
         author = author || page.author || "";

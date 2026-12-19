@@ -63,13 +63,27 @@
     return code;
   }
 
+  /* 桌面壳机器码：本页在壳主窗里直接读 window；平台门户是嵌在壳主窗里的同源 iframe，
+     preload 只注入顶层窗口，这时向上找 parent/top 的 __desktopShell（同源才读得到）。
+     否则 iframe 会退回浏览器指纹 WEB- 码，与激活时绑定的 MC- 码不一致而被误判“换机”。 */
+  function nativeMachine() {
+    var wins = [window];
+    try { if (window.parent && window.parent !== window) wins.push(window.parent); } catch (e) { /* ignore */ }
+    try { if (window.top && window.top !== window && window.top !== window.parent) wins.push(window.top); } catch (e) { /* ignore */ }
+    for (var i = 0; i < wins.length; i++) {
+      try {
+        var ds = wins[i].__desktopShell;
+        var native = ds && (ds.machineCode || (typeof ds.getMachineCode === "function" ? ds.getMachineCode() : ""));
+        native = normalize(native);
+        if (native) return native;
+      } catch (e2) { /* 跨域父窗忽略 */ }
+    }
+    return "";
+  }
+
   window.__platformMachine = function () {
-    try {
-      var ds = window.__desktopShell;
-      var native = ds && (ds.machineCode || (typeof ds.getMachineCode === "function" ? ds.getMachineCode() : ""));
-      native = normalize(native);
-      if (native) return native;
-    } catch (e) { /* 浏览器环境 */ }
+    var native = nativeMachine();
+    if (native) return native;
     return browserMachine();
   };
 })();

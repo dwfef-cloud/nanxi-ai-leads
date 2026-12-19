@@ -25,6 +25,7 @@ autoreply_conversations  会话指纹（判断「有新消息」而不是每轮�
 autoreply_users          每用户已回复轮次（对应页面上的「每个用户最多回复」）
 autoreply_rule_rounds    关键词规则每规则独立轮数（页面口径：各规则独立遵守设置的回复轮数）
 autoreply_dm_claim       跨账号私信去重占用表（同一任务内同一线索只由一个账号私信）
+autoreply_replied        跨任务的「已回复过」记录（评论 / 楼中楼回复只回一次）
 """
 from __future__ import annotations
 
@@ -83,6 +84,9 @@ def _connect(db_path) -> sqlite3.Connection:
     con.execute("CREATE TABLE IF NOT EXISTS autoreply_conversations ("
                 "task_id TEXT, account_id TEXT, title TEXT, fingerprint TEXT,"
                 "last_ms INTEGER, handled_ms INTEGER, PRIMARY KEY(task_id, account_id, title))")
+    con.execute("CREATE TABLE IF NOT EXISTS autoreply_replied ("
+                "account_id TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,"
+                " done_ms INTEGER NOT NULL, PRIMARY KEY(account_id, kind, key))")
     con.execute("CREATE TABLE IF NOT EXISTS autoreply_users ("
                 "account_id TEXT, user_key TEXT, rounds INTEGER DEFAULT 0, last_ms INTEGER,"
                 "PRIMARY KEY(account_id, user_key))")
@@ -288,6 +292,85 @@ def _names(raw) -> list[str]:
     else:
         parts = []
     return [p.strip() for p in parts if p.strip()]
+
+
+# --------------------------------------------------------------------------
+# 熟人白名单（2026-12-19）
+# --------------------------------------------------------------------------
+# 页面设置里批量粘贴的主页链接 / 抖音号 / sec_uid，每行一个。判定用对方的
+# sec_uid（三条链路拿到的 userId / uid 都是 /user/<sec_uid> 锚点）精确匹配，
+# 链接则先抽出 sec_uid 再比对。宁可漏匹配（把熟人当陌生人发一条）也不误伤。
+# 每个动作可勾选「对熟人跳过」：familiarSkipActions = {动作名: true/false}。
+_FAMILIAR_URL_RE = re.compile(r"/user/([A-Za-z0-9_\-]+)")
+
+
+def _familiar_sec_uids(cfg: dict) -> set[str]:
+    """把熟人名单归一成一组可精确比对的主页标识。"""
+    out: set[str] = set()
+    for raw in _names(cfg.get("familiarList")):
+        out.add(raw.casefold())
+        m = _FAMILIAR_URL_RE.search(raw)
+        if m:
+            out.add(m.group(1).casefold())
+        # 去掉 query / 尾斜杠再留一份，兼容 "https://www.douyin.com/user/xxx?x=1"
+        head = raw.split("?")[0].rstrip("/").casefold()
+        out.add(head)
+        tail = head.rsplit("/", 1)[-1]
+        if tail:
+            out.add(tail)
+    return out
+
+
+# 熟人白名单覆盖的动作全集（UI 默认全勾）。页面首次改动后会把数组写成子集。
+_FAMILIAR_ACTIONS = frozenset({"send-dm", "reply-comment", "like-comment", "follow-user"})
+
+
+def _familiar_skip_actions(cfg: dict) -> set[str]:
+    """返回本任务里勾选了「对熟人跳过」的动作名集合。
+
+    未配置时按「全部默认跳过」处理（页面默认全勾），只有用户显式给出数组/dict
+    才按用户选择收窄。动作名同时兼容 send-dm 与 send-dm-chat（私信在会话里走后者）。
+    """
+    raw = cfg.get("familiarSkipActions")
+    if raw is None or raw == "" or raw == [] or raw == {}:
+        return set(_FAMILIAR_ACTIONS) | {"send-dm-chat"}
+    out: set[str] = set()
+    if isinstance(raw, dict):
+        out = {str(k) for k, v in raw.items() if v is True or v == "true" or v == 1}
+    elif isinstance(raw, (list, tuple)):
+        out = {str(x) for x in raw if str(x).strip()}
+    elif isinstance(raw, str):
+        out = {x for x in _names(raw)}
+    # 勾选了「私信」也要拦住会话内私信 send-dm-chat。
+    if "send-dm" in out:
+        out.add("send-dm-chat")
+    return out
+
+
+def familiar_blocks(cfg: dict, uid: str, action: str) -> bool:
+    """对方是熟人、且该动作勾选了「对熟人跳过」→ 返回 True（拦下这个动作）。
+
+    uid 为空时不拦（宁可照常走原有判定，也不能因为读不到主页标识就乱跳过）。
+    名单为空或没勾任何动作时也直接放行。
+    """
+    if not uid or not isinstance(uid, str):
+        return False
+    skip = _familiar_skip_actions(cfg)
+    if not skip or action not in skip:
+        return False
+    keys = _familiar_sec_uids(cfg)
+    if not keys:
+        return False
+    u = uid.strip().casefold()
+    if not u:
+        return False
+    # uid 本身可能带 /user/ 前缀或 query，先抽干净再比。
+    m = _FAMILIAR_URL_RE.search(u)
+    if m:
+        u = m.group(1).casefold()
+    else:
+        u = u.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+    return u in keys
 
 
 def _lookback_seconds(cfg: dict) -> float:
@@ -742,11 +825,13 @@ def run(db_path, rec: dict, ctx) -> None:
     if rule_follow:
         actions["follow-user"] = max(int(actions.get("follow-user") or 0), 100)
     nickname = ""
+    total_works = 0
     if comment_actions or notice_actions or reply_actions or rule_follow:
         # 顺带取自己账号昵称：壳侧核对「页头昵称+关注」时会读作用域里的 nickname，
         # 空串会直接被判 live_writes_disabled —— 通知类动作（回关/关注）也走这条校验，
         # 所以不能只在评论链路取（2026-11-18 真机踩过：签名过了，壳仍然全部拒绝）。
         _works, nickname = _own_works(db_path, ctx, account_id)
+        total_works = len(_works or [])
         if not nickname:
             runners.log(ctx, "没读到自己账号昵称：回关/关注会因作用域缺身份发不出去", "warn")
     if actions:
@@ -756,6 +841,19 @@ def run(db_path, rec: dict, ctx) -> None:
         runners.log(ctx, f"已生成本任务的写作用域（12 小时：{detail}）")
     else:
         runners.log(ctx, "本次没有开启「私信自动回复」或评论动作，不会发送任何内容")
+
+    # 自动回复任务一开始就主动把执行画面弹到实况大屏（2026-12-19）。
+    # 壳侧 focus-automation 命令 → main.js liveDashboardHooks.focus → 页面 focusLiveTask
+    # → 切到「实况大屏」+ 展开画面 + 定位该账号卡片。无页面/无壳时静默跳过，不影响主流程。
+    try:
+        browser.execute({"type": "focus-automation", "accountId": account_id,
+                         "runId": ctx.run_id, "leadgenTaskId": ctx.task_id,
+                         "taskId": ctx.task_id},
+                        db_path=db_path, account_id=account_id, log=_log_cb(ctx),
+                        stop_check=ctx.stop.is_set, timeout=30.0)
+        runners.log(ctx, "已请求把执行画面弹到实况大屏")
+    except Exception:  # noqa: BLE001 大屏聚焦失败不影响监听/回复主流程
+        pass
 
     sources = []
     if watch_dm:
@@ -777,10 +875,13 @@ def run(db_path, rec: dict, ctx) -> None:
                      f"间隔 {int(interval)}-{int(interval_hi)} 秒，"
                      f"{'不限轮数' if not max_cycles else str(max_cycles) + ' 轮'}，"
                      f"通知回溯 {int(lookback // 60)} 分钟（按配置，私信不受该窗口限制）")
+    work_batch = _work_batch_size(total_works, max_cycles)
     if comment_actions or reply_actions:
         stay_lo, stay_hi = _own_work_stay_ms(cfg)
-        runners.log(ctx, f"自己作品评论区：每轮最多读 {COMMENT_VIDEOS_PER_PASS} 篇，"
-                         f"每篇停留 {stay_lo / 1000:g}-{stay_hi / 1000:g} 秒")
+        runners.log(ctx, f"自己作品评论区：主页共 {total_works or '?'} 篇，每轮按批轮换读 {work_batch} 篇"
+                         f"（每篇停留 {stay_lo / 1000:g}-{stay_hi / 1000:g} 秒）；"
+                         f"评论/评论回复只看最近 {COMMENT_REPLY_WINDOW_MINUTES // 60} 小时内"
+                         f"且尚未回复过的")
     if notice_actions:
         # 事件源是顶栏「通知」弹层（2026-11-18 真机实证：/notifications 页面 404，
         # 但弹层里「XX 关注了你 / 赞了你的作品」都在，且每行都带 /user/<sec_uid> 锚点）。
@@ -820,7 +921,7 @@ def run(db_path, rec: dict, ctx) -> None:
                     got = _comment_pass(db_path, ctx, cfg, con, account_id, lookback,
                                         actions,
                                         {k: v for k, v in caps.items() if k in comment_actions},
-                                        used, nickname)
+                                        used, nickname, batch_size=work_batch)
                     acted_comments += got["acted"]
                     scanned += got["scanned"]
                     stats.update({"sent": sent, "scanned": scanned,
@@ -829,7 +930,7 @@ def run(db_path, rec: dict, ctx) -> None:
                     got = _replies_pass(db_path, ctx, cfg, con, account_id, lookback,
                                         reply_actions,
                                         {k: v for k, v in caps.items() if k in reply_actions},
-                                        used, nickname)
+                                        used, nickname, batch_size=work_batch)
                     acted_replies += got["acted"]
                     scanned += got["scanned"]
                     stats.update({"sent": sent, "scanned": scanned,
@@ -887,35 +988,59 @@ def _dm_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
     if not res.get("ok"):
         runners.log(ctx, f"读取私信会话列表失败：{res.get('error') or '未知原因'}", "warn")
         return {"sent": 0, "scanned": 0}
+    if res.get("strangerOpened"):
+        runners.log(ctx, "已展开会话列表里的「陌生人消息」折叠入口，陌生人发的私信一并纳入本轮判断")
     conversations = [c for c in (res.get("conversations") or []) if c.get("title")]
     if not conversations:
         runners.log(ctx, "私信会话列表为空（该账号暂无会话，或页面未渲染完）")
         return {"sent": 0, "scanned": 0}
 
     # 按页面原话：「私信不受影响」——回溯窗口只约束通知链路，私信靠会话指纹 + seen 判新旧。
-    pending: list[dict] = []
+    # 2026-12-19：以前在这里就把所有 pending 会话记了指纹，然后只读前 8 个；
+    # 20:22 真机「发现 22 个会话有新内容，本轮读取 8 个」后，剩下 14 个永远被当成
+    # 已看过。现在只收集 pending，读完并确认有结果的那批才记指纹（见下）。
+    pending: list[tuple[str, str]] = []
     for item in conversations:
         title = str(item.get("title") or "").strip()
         fingerprint = f"{item.get('time') or ''}|{item.get('preview') or ''}"
         if _conversation_fingerprint(con, ctx.task_id, account_id, title) == fingerprint:
             continue
-        _mark_conversation(con, ctx.task_id, account_id, title, fingerprint)
-        pending.append(item)
-    con.commit()
+        pending.append((title, fingerprint))
     if not pending:
         runners.log(ctx, f"共 {len(conversations)} 个会话，没有新消息")
         return {"sent": 0, "scanned": 0}
 
     # 每轮最多读 8 个会话：每次打开会话 ~3 秒，读太多会让一轮拖到十几分钟
     batch = pending[:8]
-    runners.log(ctx, f"发现 {len(pending)} 个会话有新内容，本轮读取 {len(batch)} 个")
+    rest = len(pending) - len(batch)
+    runners.log(ctx, f"发现 {len(pending)} 个会话有新内容，本轮读取 {len(batch)} 个"
+                     + (f"（其余 {rest} 个下一轮继续）" if rest else ""))
     threads = browser.execute({"type": "read-dm-threads", "accountId": account_id,
-                               "titles": [t["title"] for t in batch], "limit": 12},
+                               "titles": [t for t, _ in batch], "limit": 12},
                               db_path=db_path, account_id=account_id,
                               log=_log_cb(ctx), stop_check=ctx.stop.is_set)
     if not threads.get("ok"):
         runners.log(ctx, f"读取会话消息失败：{threads.get('error') or '未知原因'}", "warn")
         return {"sent": 0, "scanned": 0}
+    if threads.get("note"):
+        # 壳侧逐会话读取的失败原因（如页面脚本报错）不能只留在返回体里
+        runners.log(ctx, f"私信会话读取提示：{threads.get('note')}", "warn")
+    # 只给真正读到的会话记指纹；读取失败（壳侧页面报错/超时）的留着下一轮重读。
+    thread_by_title = {str(t.get("title") or ""): t
+                       for t in (threads.get("threads") or [])}
+    marked = 0
+    for title, fingerprint in batch:
+        th = thread_by_title.get(title)
+        if th is None:
+            continue
+        if not th.get("found") and str(th.get("reason") or "").startswith("读取失败"):
+            continue
+        _mark_conversation(con, ctx.task_id, account_id, title, fingerprint)
+        marked += 1
+    con.commit()
+    if marked < len(batch):
+        runners.log(ctx, f"有 {len(batch) - marked} 个会话读取失败，本轮不记指纹、下一轮重试",
+                    "warn")
 
     sent = 0
     scanned = 0
@@ -967,6 +1092,12 @@ def _dm_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
         if not ok:
             done("filtered", reason)
             runners.log(ctx, f"@{title} 跳过私信回复：{reason}")
+            continue
+
+        # 熟人白名单：勾选了「私信不对熟人发」且对方是熟人 → 拦下（2026-12-19）。
+        if familiar_blocks(cfg, uid, "send-dm-chat"):
+            done("skipped", "熟人在白名单里，按设置跳过私信")
+            runners.log(ctx, f"@{title} 是熟人，按设置跳过私信")
             continue
 
         max_rounds = 0
@@ -1198,10 +1329,14 @@ def _notify(db_path, cfg: dict, ctx, title: str, content: str, reply: str) -> No
 # 「有人回复了我的评论」仍然没有：那需要知道自己评论过哪些别人的视频，
 # PC 端楼中楼展开不稳定，本模块如实跳过，不拿评论区全量冒充。
 SELF_WORKS_URL = "https://www.douyin.com/user/self"
+SELF_WORKS_LIMIT = 200      # 主页作品尽量读全（壳侧按这个上限一路往下滚）
 WORKS_TTL_S = 1800.0        # 作品列表半小时刷一次（新发作品最多半小时内被发现）
-COMMENT_VIDEOS_PER_PASS = 4  # 每轮最多读 4 个作品的评论区
+COMMENT_VIDEOS_PER_PASS = 4  # 每轮最少读 4 个作品的评论区（作品多时按批轮换读完）
 COMMENT_LIMIT_PER_VIDEO = 30
 COMMENT_ACTIONS_PER_PASS = 3  # 每轮最多处理 3 条新评论（每条要开页面，别让一轮拖太久）
+# 2026-12-19 用户口径：评论 / 评论回复只处理「最近一天内、还没回复过的」。
+# 任务里的「通知回溯范围」默认 7 天，那是通知链路的口径；评论区按这里封顶到 24 小时。
+COMMENT_REPLY_WINDOW_MINUTES = 24 * 60
 MAX_COMMENT_AI_TRIES = 5     # 页面原话：评论回复只走 AI，本轮最多尝试 5 次
 MAX_DM_AI_TRIES = 5          # 私信同一条口径：「本轮最多尝试 5 次，不降级固定话术」
 
@@ -1284,7 +1419,7 @@ def _own_works(db_path, ctx, account_id: str) -> tuple[list[dict], str]:
     from app.runtime import runners
 
     res = browser.execute({"type": "read-author-works", "accountId": account_id,
-                           "authorUrls": [SELF_WORKS_URL], "limit": 6},
+                           "authorUrls": [SELF_WORKS_URL], "limit": SELF_WORKS_LIMIT},
                           db_path=db_path, account_id=account_id, log=_log_cb(ctx),
                           stop_check=ctx.stop.is_set)
     if not res.get("ok"):
@@ -1295,7 +1430,78 @@ def _own_works(db_path, ctx, account_id: str) -> tuple[list[dict], str]:
     if items:
         cache[key] = (now, items, nickname)
         _own_works._cache = cache
+        runners.log(ctx, f"读到主页作品 {len(items)} 篇（后续按批轮换浏览每篇的评论区）")
     return items, nickname
+
+
+_WORK_ROTATION: dict[tuple, dict] = {}
+
+
+def _work_batch_size(total_works: int, max_cycles: int) -> int:
+    """一轮读几篇作品。
+
+    轮数够（不限轮）就每次 4 篇；任务限了轮数（页面常见 3 轮）且作品多时，
+    把全部作品均摊到每一轮，保证本次任务内主页作品都能浏览到。
+    """
+    total = max(0, int(total_works or 0))
+    cycles = int(max_cycles or 0)
+    if cycles > 0 and total > 0:
+        return max(1, min(total, -(-total // cycles)))
+    return COMMENT_VIDEOS_PER_PASS
+
+
+def _next_work_batch(db_path, task_id: str, account_id: str, kind: str,
+                     works: list[dict], size: int) -> list[dict]:
+    """按批轮换浏览自己的作品：每轮取下一批，读完一圈再从头开始。
+
+    以前写死 works[:4]：账号作品一多，第 5 篇之后的评论区永远读不到（2026-12-19）。
+    作品列表变了（新发 / 删除 / 排序变化）就从头开始，避免下标对不上。
+    """
+    total = len(works)
+    if total <= 1:
+        return list(works)
+    try:
+        size = int(size or COMMENT_VIDEOS_PER_PASS)
+    except (TypeError, ValueError):
+        size = COMMENT_VIDEOS_PER_PASS
+    size = max(1, min(size, total))
+    key = (str(db_path), str(task_id), str(account_id), kind)
+    sig = tuple(str(w.get("videoId") or w.get("url") or "") for w in works)
+    state = _WORK_ROTATION.get(key)
+    if not state or state.get("sig") != sig:
+        state = {"sig": sig, "cursor": 0}
+    start = int(state.get("cursor") or 0) % total
+    if size >= total:
+        batch = list(works)
+        state["cursor"] = 0
+    else:
+        batch = [works[(start + i) % total] for i in range(size)]
+        state["cursor"] = (start + size) % total
+    _WORK_ROTATION[key] = state
+    return batch
+
+
+def _reply_target_key(item: dict) -> str:
+    """评论 / 回复的稳定标识：优先平台 commentId，缺了用内容哈希兜底。"""
+    cid = str(item.get("commentId") or "").strip()
+    if cid:
+        return cid
+    raw = "|".join(str(item.get(k) or "") for k in ("videoId", "videoUrl", "nickname", "text"))
+    return "h:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _replied_has(con: sqlite3.Connection, account_id: str, kind: str, key: str) -> bool:
+    return con.execute(
+        "SELECT 1 FROM autoreply_replied WHERE account_id=? AND kind=? AND key=?",
+        (account_id, kind, key)).fetchone() is not None
+
+
+def _replied_mark(con: sqlite3.Connection, account_id: str, kind: str, key: str) -> None:
+    """跨任务记住「已回复过」：同一任务重跑/换新任务都不再回同一个评论或回复。"""
+    con.execute(
+        "INSERT OR REPLACE INTO autoreply_replied (account_id, kind, key, done_ms)"
+        " VALUES (?,?,?,?)", (account_id, kind, key, int(time.time() * 1000)))
+    con.commit()
 
 
 def _comment_pool(cfg: dict) -> list[str]:
@@ -1435,7 +1641,7 @@ def _comment_step(db_path, ctx, cfg: dict, account_id: str, action: str, *,
 
 def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
                   lookback: float, actions: dict, caps: dict, used: dict,
-                  nickname: str) -> dict:
+                  nickname: str, batch_size: int | None = None) -> dict:
     """一轮作品评论处理：读自己作品 → 读评论 → 判新 → 研判 → 四个动作。"""
     from app.runtime import runners
 
@@ -1447,15 +1653,21 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
     if not works:
         runners.log(ctx, "没读到自己作品列表，本轮跳过作品评论", "warn")
         return {"scanned": 0, "acted": 0}
-    urls = [str(w["url"]) for w in works[:COMMENT_VIDEOS_PER_PASS]]
-    minutes = int(max(1, min(60 * 24 * 60, lookback // 60)))   # 最多 60 天
+    batch = _next_work_batch(db_path, ctx.task_id, account_id, "comment", works,
+                             batch_size or COMMENT_VIDEOS_PER_PASS)
+    urls = [str(w["url"]) for w in batch]
+    if len(works) > len(urls):
+        runners.log(ctx, f"本轮浏览作品评论区：{len(urls)} 篇（主页共 {len(works)} 篇，按批轮换）")
+    # 2026-12-19 用户口径：作品评论只回「最近一天内、还没回复过的」
+    minutes = int(max(1, min(COMMENT_REPLY_WINDOW_MINUTES, lookback // 60)))
     # 每篇自己作品看评论时的停留：页面可设（秒随机区间），由壳侧逐篇等待后再切下一条。
     stay_lo, stay_hi = _own_work_stay_ms(cfg)
     # 时间窗口一律在后端判定：页面的年龄解析不认「11月05日 20:42」这种绝对日期，
     # 会让整批评论被当成「时间无法确认」丢掉（真机踩过）。
+    # expandSubComments：把「展开 N 条回复」点开，才能看出作者是否已经回复过这条评论。
     res = browser.execute({"type": "read-comments", "accountId": account_id,
                            "videoUrls": urls, "limit": COMMENT_LIMIT_PER_VIDEO,
-                           "commentWindowMinutes": 0,
+                           "expandSubComments": True, "commentWindowMinutes": 0,
                            "ownWorkDwellMinMs": stay_lo, "ownWorkDwellMaxMs": stay_hi},
                           db_path=db_path, account_id=account_id, log=_log_cb(ctx),
                           stop_check=ctx.stop.is_set,
@@ -1463,9 +1675,36 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
     if not res.get("ok"):
         runners.log(ctx, f"读取作品评论失败：{res.get('error') or '未知原因'}", "warn")
         return {"scanned": 0, "acted": 0}
+    raw_comments = [c for c in (res.get("comments") or []) if isinstance(c, dict)]
+
+    def mine_of(c: dict) -> bool:
+        if c.get("isAuthor"):
+            return True
+        nick = str(c.get("nickname") or "").strip()
+        return bool(self_name and (nick == self_name or nick.startswith(self_name)))
+
+    # 楼中楼里已经有我（作者）的回复 → 这条一级评论已经回过了，不再重复回。
+    replied_parents: set[int] = set()
+    replied_parent_ids: set[str] = set()
+    for c in raw_comments:
+        if int(c.get("depth") or 0) <= 0 or not mine_of(c):
+            continue
+        pid = c.get("parentIdx")
+        if isinstance(pid, int) and pid >= 0:
+            replied_parents.add(pid)
+        pcid = str(c.get("parentCommentId") or "").strip()
+        if pcid:
+            replied_parent_ids.add(pcid)
+
     comments: list[dict] = []
-    too_old = unknown = 0
-    for item in res.get("comments") or []:
+    too_old = unknown = already_replied = 0
+    for idx, item in enumerate(raw_comments):
+        # 楼中楼里的子回复交给「评论回复」链路（watchReplies）处理。
+        if int(item.get("depth") or 0) > 0:
+            continue
+        if idx in replied_parents or str(item.get("commentId") or "") in replied_parent_ids:
+            already_replied += 1
+            continue
         age = item.get("ageMinutes")
         if not isinstance(age, (int, float)):
             age = _comment_age_minutes(str(item.get("publishedText") or ""))
@@ -1477,8 +1716,9 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
             continue
         comments.append({**item, "ageMinutes": age})
     if not comments:
-        runners.log(ctx, f"读了 {len(urls)} 个作品的评论区：{len(res.get('comments') or [])} 条里"
-                         f"没有 {minutes} 分钟内的新评论（超出窗口 {too_old}，时间无法确认 {unknown}）")
+        runners.log(ctx, f"读了 {len(urls)} 个作品的评论区：{len(raw_comments)} 条里"
+                         f"没有 {minutes} 分钟内的新评论（超出窗口 {too_old}，"
+                         f"已回复过 {already_replied}，时间无法确认 {unknown}）")
         return {"scanned": 0, "acted": 0}
 
     scanned = 0
@@ -1513,6 +1753,7 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
         event_key = hashlib.sha256(
             f"{item.get('videoId') or video_url}|{comment_id or nick + '|' + content}"
             .encode("utf-8")).hexdigest()[:16]
+        target_key = _reply_target_key(item)
         caption = str(item.get("caption") or "")[:60]
 
         def done(outcome: str, note: str = "", receipts=None, retryable: bool = False):
@@ -1526,6 +1767,11 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
             _event(db_path, task_id=ctx.task_id, account_id=account_id, source="comment",
                    conversation=caption, nickname=nick, content=content,
                    outcome="dedup", note="该评论已处理过")
+            continue
+        # 跨任务「已回复过」记录：以前的任务（或手动）已经回过这条评论，不再重复回。
+        if "reply-comment" in comment_actions and _replied_has(con, account_id, "comment", target_key):
+            done("dedup", "这条评论之前已经回复过（跨任务记录），不重复回复")
+            runners.log(ctx, f"@{nick} 的评论已回复过，跳过")
             continue
 
         ok, reason = _judge(db_path, cfg, nick, content)
@@ -1565,6 +1811,10 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
                 if not text:
                     skipped_reason = "私信话术为空"
                     continue
+            # 熟人白名单：按动作名逐个判断，勾了「对熟人跳过」的动作不发（2026-12-19）。
+            if familiar_blocks(cfg, user_id, action):
+                skipped_reason = f"{_ACTION_LABEL.get(action, action)}：熟人在白名单里，按设置跳过"
+                continue
             receipt = _comment_step(db_path, ctx, cfg, account_id, action,
                                     video_url=video_url, comment_id=comment_id,
                                     comment_author=nick, recipient_id=user_id, text=text)
@@ -1573,6 +1823,8 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
                 used[action] = int(used.get(action) or 0) + 1
                 handled += 1
                 acted += 1
+                if action == "reply-comment":
+                    _replied_mark(con, account_id, "comment", target_key)
                 runners.log(ctx, f"@{nick} {_ACTION_LABEL.get(action, action)}成功"
                                  f"（{receipt['code']}）")
             elif str(receipt.get("code") or "") in _ALREADY_CODES:
@@ -1618,7 +1870,7 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
 # --------------------------------------------------------------------------
 def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
                   lookback: float, actions: dict, caps: dict, used: dict,
-                  nickname: str) -> dict:
+                  nickname: str, batch_size: int | None = None) -> dict:
     """一轮「评论回复」处理：进我的作品 → 读评论区楼中楼 → 找「别人回复了我的评论」。
 
     为什么必须进作品，而不是翻通知：抖音顶栏通知弹层只有「赞了你的作品 / 关注了你 /
@@ -1639,7 +1891,11 @@ def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
     if not works:
         runners.log(ctx, "没读到自己作品列表，本轮跳过评论回复", "warn")
         return {"scanned": 0, "acted": 0}
-    urls = [str(w["url"]) for w in works[:COMMENT_VIDEOS_PER_PASS]]
+    batch = _next_work_batch(db_path, ctx.task_id, account_id, "reply", works,
+                             batch_size or COMMENT_VIDEOS_PER_PASS)
+    urls = [str(w["url"]) for w in batch]
+    if len(works) > len(urls):
+        runners.log(ctx, f"本轮浏览楼中楼：{len(urls)} 篇（主页共 {len(works)} 篇，按批轮换）")
     stay_lo, stay_hi = _own_work_stay_ms(cfg)
     # 时间窗口一律在后端判：页面那套年龄解析不认「11月05日 20:42」这种绝对日期。
     res = browser.execute({"type": "read-comments", "accountId": account_id,
@@ -1654,7 +1910,8 @@ def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
         return {"scanned": 0, "acted": 0}
 
     raw = [c for c in (res.get("comments") or []) if isinstance(c, dict)]
-    minutes = int(max(1, min(60 * 24 * 60, lookback // 60)))
+    # 2026-12-19 用户口径：评论回复只回「最近一天内、还没回应过的」
+    minutes = int(max(1, min(COMMENT_REPLY_WINDOW_MINUTES, lookback // 60)))
 
     def mine_of(c: dict) -> bool:
         """这条评论是不是我发的。
@@ -1737,6 +1994,7 @@ def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
         event_key = hashlib.sha256(
             f"{item.get('videoId') or video_url}|{comment_id or nick + '|' + content}"
             .encode("utf-8")).hexdigest()[:16]
+        target_key = _reply_target_key(item)
 
         def done(outcome: str, note: str = "", receipts=None, retryable: bool = False):
             if not retryable:
@@ -1749,6 +2007,11 @@ def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
             _event(db_path, task_id=ctx.task_id, account_id=account_id, source="reply",
                    conversation=caption, nickname=nick, content=content,
                    outcome="dedup", note="这条回复已处理过")
+            continue
+        # 跨任务「已回复过」记录：之前任务已经回过这条回复的，不再重复回。
+        if "reply-comment" in reply_actions and _replied_has(con, account_id, "reply", target_key):
+            done("dedup", "这条回复之前已经回复过（跨任务记录），不重复回复")
+            runners.log(ctx, f"@{nick} 的回复已回复过，跳过")
             continue
 
         ok, reason = _judge(db_path, cfg, nick, content)
@@ -1791,6 +2054,10 @@ def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
                 if not text:
                     skipped_reason = "私信话术为空"
                     continue
+            # 熟人白名单：按动作名逐个判断，勾了「对熟人跳过」的动作不发（2026-12-19）。
+            if familiar_blocks(cfg, user_id, action):
+                skipped_reason = f"{_ACTION_LABEL.get(action, action)}：熟人在白名单里，按设置跳过"
+                continue
             receipt = _comment_step(db_path, ctx, cfg, account_id, action,
                                     video_url=video_url, comment_id=comment_id,
                                     comment_author=nick, recipient_id=user_id, text=text)
@@ -1799,6 +2066,8 @@ def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
                 used[action] = int(used.get(action) or 0) + 1
                 handled += 1
                 acted += 1
+                if action == "reply-comment":
+                    _replied_mark(con, account_id, "reply", target_key)
                 runners.log(ctx, f"@{nick} 的回复：{_ACTION_LABEL.get(action, action)}成功"
                                  f"（{receipt['code']}）")
             elif str(receipt.get("code") or "") in _ALREADY_CODES:
@@ -2125,8 +2394,17 @@ def _notice_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: s
             continue
 
         acts = notice_actions[bucket]
+        # 熟人白名单：按动作名过滤掉「对熟人跳过」的动作（2026-12-19）。
+        familiar_skipped: list[str] = []
+        if acts:
+            kept = [a for a in acts if not familiar_blocks(cfg, uid, a)]
+            familiar_skipped = [a for a in acts if a not in kept]
+            acts = kept
         receipts: list[dict] = []
         skipped: list[str] = []
+        if familiar_skipped:
+            skipped.append("熟人白名单：按设置跳过 "
+                           + "、".join(_ACTION_LABEL.get(a, a) for a in familiar_skipped))
         followed = False
         if "follow-user" in acts:
             cap = int(caps.get("follow-user") or 0)

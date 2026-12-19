@@ -46,3 +46,19 @@ test('dashboard projection keeps actual run identities and never invents preview
   assert.equal(preferredDashboardLogId(logCards,'active-run'),'active-run');
   assert.equal(preferredDashboardLogId([{id:'finished',isSessionFinished:true}],'finished'),null);
 });
+
+test('multi-account comment-like run projects one live card per account',async()=>{
+  const code=fs.readFileSync(path.resolve(__dirname,'../../ui/assets/LiveDashboardModel.js'),'utf8');
+  const {projectLiveCards}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+  const base={mode:'live',taskKind:'comment_like',taskId:'t',runId:'run-1',startedAt:200,status:'running',isSessionFinished:false};
+  const items=['a','b','c'].map((accountId,index)=>({...base,accountId,nickname:'账号'+accountId,
+    viewKey:'entity_'+accountId,stats:{commentLikePlanned:4,commentLikeProcessed:3-index}}));
+  const cards=projectLiveCards(items);
+  assert.equal(cards.length,3);
+  assert.deepEqual(cards.map(card=>card.accountId),['a','b','c']);
+  assert.equal(new Set(cards.map(card=>card.id)).size,3);
+  assert.equal(new Set(cards.map(card=>card.viewKey)).size,3);
+  assert.deepEqual(cards.map(card=>card.displayStats.commentLikeStats.processed),[3,2,1]);
+  assert.equal(projectLiveCards(items,new Set(),new Set(['run-1:a'])).length,2);
+  assert.equal(projectLiveCards(items,new Set(),new Set(['run-1'])).length,0);
+});

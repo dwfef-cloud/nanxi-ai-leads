@@ -84,6 +84,90 @@ async def _revalidate_desktop_assets(request, call_next):
         response.headers["Cache-Control"] = "no-cache"
     return response
 
+
+# 客户版平台代理：桌面壳打包版默认注入 PLATFORM_REMOTE_BASE=https://doudouai.top（集中部署的
+# 平台服务）；本机 /api/platform/* 请求由后端反向代理过去，UI 仍走同源、不用改路径，
+# 也绕开浏览器跨域。发行方本机（本地 platform.db 已有账号）自动保持本地直连。
+PLATFORM_REMOTE_BASE = os.getenv("PLATFORM_REMOTE_BASE", "").strip().rstrip("/")
+_PLATFORM_REMOTE_OFF = {"", "local", "off", "0", "none", "false"}
+
+
+def _platform_proxy_enabled() -> bool:
+    base = PLATFORM_REMOTE_BASE
+    if base.lower() in _PLATFORM_REMOTE_OFF or not base.startswith(("http://", "https://")):
+        return False
+    try:
+        import sqlite3
+
+        from app.platform import store as platform_store
+
+        db = platform_store.db_path()
+        if db.is_file():
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                if con.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+                    return False
+            finally:
+                con.close()
+    except Exception:
+        pass
+    return True
+
+
+@app.middleware("http")
+async def _proxy_remote_platform(request, call_next):
+    path = request.url.path
+    if not path.startswith("/api/platform") or path.startswith("/api/platform/admin"):
+        return await call_next(request)
+    if not _platform_proxy_enabled():
+        return await call_next(request)
+
+    import httpx
+    from fastapi.responses import StreamingResponse
+    from starlette.background import BackgroundTask
+
+    fwd: dict[str, str] = {}
+    for name in ("content-type", "accept", "range", "if-range", "if-none-match", "if-modified-since",
+                 "x-platform-machine", "x-file-kind", "x-file-name", "x-admin-token"):
+        value = request.headers.get(name)
+        if value:
+            fwd[name] = value
+    # 网关可能清掉 Authorization（Basic Auth 用），统一转成 X-Platform-Token 透传（后端两种都认）
+    tok = (request.headers.get("x-platform-token") or "").strip()
+    auth = (request.headers.get("authorization") or "").strip()
+    if not tok and auth.lower().startswith("bearer "):
+        tok = auth[7:].strip()
+    if tok:
+        fwd["x-platform-token"] = tok
+
+    body = b"" if request.method in ("GET", "HEAD") else await request.body()
+    query = request.url.query
+    url = f"{PLATFORM_REMOTE_BASE}{path}" + (f"?{query}" if query else "")
+    client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0, read=None), follow_redirects=False)
+    try:
+        upstream = await client.send(client.build_request(request.method, url, headers=fwd, content=body), stream=True)
+    except Exception as exc:  # noqa: BLE001 —— 网络失败给可读提示而非 500 堆栈
+        await client.aclose()
+        return JSONResponse(status_code=502, content={"detail": f"平台服务暂不可用，请检查网络后重试（{type(exc).__name__}）"})
+
+    headers = {}
+    for name in ("content-type", "content-length", "content-range", "accept-ranges", "content-disposition",
+                 "cache-control", "etag", "last-modified", "content-encoding"):
+        value = upstream.headers.get(name)
+        if value:
+            headers[name] = value
+
+    async def _close() -> None:
+        await upstream.aclose()
+        await client.aclose()
+
+    async def _body():
+        async for chunk in upstream.aiter_raw():
+            yield chunk
+
+    return StreamingResponse(_body(), status_code=upstream.status_code, headers=headers,
+                             background=BackgroundTask(_close))
+
 # 现有能力：一个不改，全部 /api/* 保持可用
 app.include_router(api_router)
 

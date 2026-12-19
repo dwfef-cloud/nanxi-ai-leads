@@ -3,9 +3,13 @@ export function projectLiveCards(items = [], occupied = new Set(), dismissed = n
   const cards = new Map();
   for (const item of [...items].sort((a, b) => b.startedAt - a.startedAt)) {
     if (item.mode !== "live" || item.taskKind !== "comment_like" || !item.runId || !item.accountId) continue;
-    if (dismissed.has(item.runId) || occupied.has(item.runId) || cards.has(item.runId)) continue;
+    // 一个运行可以同时带多个执行账号（评论点赞最多 30 个）：每个账号一张卡、一个实况窗口。
+    // 以前只按 runId 去重，多账号运行只剩下返回列表里的第一个账号（大屏「只打开一个」）。
+    const cardKey = `${item.runId}:${item.accountId}`;
+    if (dismissed.has(item.runId) || dismissed.has(cardKey) ||
+        occupied.has(item.runId) || occupied.has(cardKey) || cards.has(cardKey)) continue;
     const stats = item.stats || {};
-    cards.set(item.runId, {...item, id: executionCardId(item), taskKind: "entity_leadgen",
+    cards.set(cardKey, {...item, id: executionCardId(item), taskKind: "entity_leadgen",
       dashboardKind: "comment_like", entityLeadgenTaskId: item.taskId, sourceTypes: ["comment_like"],
       finishReason: stats.commentLikeUncertain ? "uncertain" : item.status,
       displayStats: {status: item.isSessionFinished ? "finished" : "running", action: item.phase,

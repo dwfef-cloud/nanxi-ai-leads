@@ -411,6 +411,124 @@ def stitch(
 
 
 # ======================================================================
+# AI 辅助能力（走熊猫平台 Key；按 ai:* 价目表扣平台余额，失败自动退回）
+# ======================================================================
+@router.get("/ai/prices")
+def ai_prices(
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _auth(authorization, x_platform_token)
+    try:
+        return service.ai_prices()
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.get("/ai/tts-voices")
+def ai_tts_voices(
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _auth(authorization, x_platform_token)
+    try:
+        return service.ai_tts_voices()
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.get("/ai/tasks/{task_id}")
+def ai_task(
+    task_id: str,
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.ai_task(user["id"], task_id)
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/ai/video-script")
+def ai_video_script(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.ai_video_script(user["id"], payload or {})
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/ai/store-analyze")
+def ai_store_analyze(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.ai_store_analyze(user["id"], payload or {})
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/ai/store-script")
+def ai_store_script(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.ai_store_script(user["id"], payload or {})
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/ai/avatar-copy")
+def ai_avatar_copy(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.ai_avatar_copy(user["id"], payload or {})
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/ai/avatar-meta")
+def ai_avatar_meta(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.ai_avatar_meta(user["id"], payload or {})
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@router.post("/ai/avatar-tts")
+def ai_avatar_tts(
+    payload: dict = Body(default={}),
+    authorization: str | None = Header(default=None),
+    x_platform_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    user, _ = _auth(authorization, x_platform_token)
+    try:
+        return service.ai_avatar_tts(user["id"], payload or {})
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+# ======================================================================
 # 运营后台（X-Admin-Token）
 # ======================================================================
 @admin_router.get("/overview")
@@ -441,6 +559,39 @@ def admin_create_codes(payload: dict = Body(default={}), x_admin_token: str | No
     except PlatformError as exc:
         raise _err(exc) from exc
     return {"items": items}
+
+
+@admin_router.patch("/codes/{code}")
+def admin_update_code(code: str, payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_update_code(
+            code,
+            plan=payload.get("plan") if "plan" in payload else None,
+            note=payload.get("note") if "note" in payload else None,
+        )
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.post("/codes/batch")
+def admin_batch_codes(payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """批量处理激活码：action=update 改版本/备注；action=disable 批量停用（仅未使用码）。"""
+    _admin(x_admin_token)
+    try:
+        action = str(payload.get("action") or "update").strip().lower()
+        codes = payload.get("codes") or []
+        if action == "update":
+            return service.admin_batch_update_codes(
+                codes,
+                plan=payload.get("plan") if "plan" in payload and payload.get("plan") is not None else None,
+                note=payload.get("note") if "note" in payload and payload.get("note") is not None else None,
+            )
+        if action == "disable":
+            return service.admin_batch_disable_codes(codes)
+        raise PlatformError(400, "未知的批量操作类型")
+    except PlatformError as exc:
+        raise _err(exc) from exc
 
 
 @admin_router.delete("/codes/{code}")
@@ -680,7 +831,21 @@ async def admin_upload_qr(request: Request, x_admin_token: str | None = Header(d
     _admin(x_admin_token)
     data = await request.body()
     try:
-        return await run_in_threadpool(service.admin_set_payment_qr, data, request.headers.get("content-type", ""))
+        return await run_in_threadpool(
+            service.admin_set_payment_qr,
+            data,
+            request.headers.get("content-type", ""),
+            request.query_params.get("title", ""),
+        )
+    except PlatformError as exc:
+        raise _err(exc) from exc
+
+
+@admin_router.patch("/settings/qr/{qr_id}")
+def admin_rename_qr(qr_id: str, payload: dict = Body(default={}), x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    try:
+        return service.admin_rename_payment_qr(qr_id, (payload or {}).get("title", ""))
     except PlatformError as exc:
         raise _err(exc) from exc
 

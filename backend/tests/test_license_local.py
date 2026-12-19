@@ -69,57 +69,14 @@ def test_initial_state_is_unactivated(client):
     assert auth["aiQuota"] == 0
 
 
-def test_bundled_offline_license_binds_on_first_run(monkeypatch, isolated_state):
-    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_PLAN", "standard")
+def test_no_bundled_offline_license_even_with_legacy_env(monkeypatch, isolated_state):
+    """内置离线体验版已下线：即便旧环境变量还在，也不会自动签发 OFFLINE- 授权。"""
+    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_PLAN", "basic")
     monkeypatch.setenv("NANXI_OFFLINE_LICENSE_DAYS", "30")
-    machine = {"id": "LOCAL-DEVICE-A"}
-    monkeypatch.setattr(license_local, "_offline_machine_id", lambda: machine["id"])
-
-    first = license_local.auth_overlay()
-    state = license_local.load_state()
-    code = state["active_code"]
-    assert first["entitlementVerified"] is True
-    assert first["isFree"] is False
-    assert first["licenseTier"] == "commercial"
-    assert first["planType"] == "standard"
-    assert first["deviceId"] == machine["id"]
-    assert first["expireTime"]
-    record = next(r for r in state["codes"] if r["code"] == code)
-    assert record["license_type"] == "bundled-offline"
-    assert record["device_id"] == machine["id"]
-    assert datetime.fromisoformat(record["expires_at"]) - datetime.fromisoformat(record["activated_at"]) == timedelta(days=30)
-    assert len(state["codes"]) == 1
-
-    # 重启后仍是同一授权，不重复发放或重置 30 天期限。
-    assert license_local.auth_overlay()["savedCode"] == code
-    assert len(license_local.load_state()["codes"]) == 1
-
-    # 把授权状态文件复制到另一台机器后，设备校验会拒绝授权。
-    machine["id"] = "LOCAL-DEVICE-B"
-    assert license_local.auth_overlay()["entitlementVerified"] is False
-
-
-def test_bundled_offline_license_does_not_replace_commercial_code(monkeypatch, isolated_state):
-    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_PLAN", "standard")
-    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_DAYS", "30")
-    state = license_local.load_state()
-    state["active_code"] = "ALS-EXISTING-CODE"
-    state["codes"].append({"code": state["active_code"], "status": "used"})
-    license_local.save_state(state)
-
-    assert license_local._ensure_bundled_offline_license() is None
-    assert license_local.load_state()["active_code"] == "ALS-EXISTING-CODE"
-
-
-def test_bundled_offline_license_expires(monkeypatch, isolated_state):
-    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_PLAN", "standard")
-    monkeypatch.setenv("NANXI_OFFLINE_LICENSE_DAYS", "30")
-    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
-    monkeypatch.setattr(license_local, "_now", lambda: now)
-
-    assert license_local.auth_overlay()["entitlementVerified"] is True
-    monkeypatch.setattr(license_local, "_now", lambda: now + timedelta(days=31))
-    assert license_local.auth_overlay()["entitlementVerified"] is False
+    auth = license_local.auth_overlay()
+    assert auth["entitlementVerified"] is False
+    assert auth["savedCode"] == ""
+    assert license_local.load_state()["codes"] == []
 
 
 def test_full_activate_flow_via_ipc(client):
@@ -262,3 +219,30 @@ def test_all_demo_channels_still_answer(client):
     for ch in channels:
         packet = client.post(f"/ipc/{ch}", json={"args": []}).json()
         assert packet["success"] is True, (ch, packet)
+
+
+def test_legacy_bundled_offline_record_is_discarded(isolated_state):
+    """旧版打包机自动写入的 bundled-offline 记录升级后作废，回到未激活。"""
+    now = datetime.now(timezone.utc)
+    state = license_local.load_state()
+    state["active_code"] = "OFFLINE-OLDDEVICE0001"
+    state["codes"].append({
+        "code": "OFFLINE-OLDDEVICE0001",
+        "license_type": "bundled-offline",
+        "status": "used",
+        "plan": "standard",
+        "device_id": "LOCAL-DEVICE-OLD",
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=30)).isoformat(),
+        "activated_at": now.isoformat(),
+    })
+    license_local.save_state(state)
+
+    first = license_local.auth_overlay()
+    assert first["entitlementVerified"] is False
+    assert first["savedCode"] == ""
+    assert first["isFree"] is True
+    assert "离线" not in first["licenseTierLabel"]
+    after = license_local.load_state()
+    assert after["active_code"] is None
+    assert after["codes"] == []

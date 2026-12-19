@@ -400,10 +400,13 @@ class CommentLikeService:
             "accountIds": item.get("accounts", []), "status": item.get("status"),
             "stats": item.get("stats", {}), "type": kind, "mode": item.get("mode", "offline"), **extra})
 
-    def _log(self, item, message):
+    def _log(self, item, message, account_id=""):
         prefix = "[受限真机] " if item.get("mode") == "live" else "[离线模拟] "
         stamp = now()
-        task_logs.append(self.db_path, item["id"], item["taskId"], "", prefix + message, ts=stamp)
+        # account_id：多账号运行时，把账号级日志归属到账号，大屏按账号卡片拆分展示；
+        # 运行级日志（开始/结束）留空，所有账号卡片都能看到。
+        task_logs.append(self.db_path, item["id"], item["taskId"], str(account_id or ""),
+                         prefix + message, ts=stamp)
         self._event(item, "log", message=prefix + message, ts=stamp)
 
     def _scope_slices(self):
@@ -561,6 +564,9 @@ class CommentLikeService:
                       key=lambda r: r["startedAt"], reverse=True)
         selected = ([item for item in live if item["status"] not in TERMINAL] +
                     [item for item in live if item["status"] in TERMINAL][:100])
+        stat_keys = {"success": "commentLikeSuccess", "already_liked": "commentLikeAlready",
+                     "not_found": "commentLikeNotFound", "failed": "commentLikeFailed",
+                     "uncertain": "commentLikeUncertain", "skipped": "commentLikeSkipped"}
         for item in selected:
             finished = item["status"] in TERMINAL
             if not finished and item["taskId"] not in active:
@@ -568,22 +574,57 @@ class CommentLikeService:
             if finished and now() - (item.get("endedAt") or 0) > 30 * 60 * 1000:
                 continue
             record = records.get(item["taskId"], {})
-            results = self.results({"taskId": item["taskId"], "runId": item["id"], "limit": 100})["items"]
+            # 大屏按账号出卡片（一个运行里选了多个账号 → 每个账号一张卡、一路实况），
+            # 所以每张卡的已处理/成功/失败与运行轨迹必须只算本账号自己的。
+            # 以前直接把整次运行的 stats/logs 原样复制给每张卡，且前端按 runId 去重，
+            # 多账号只剩第一张卡（2026-12-19 真机：5 个执行账号大屏只显示 1 个）。
+            with self.connect() as con:
+                raw_rows = [row[0] for row in con.execute(
+                    "SELECT snapshot FROM comment_like_results WHERE task_id=? ORDER BY id DESC",
+                    (item["taskId"],))]
+            run_results = []
+            for raw in raw_rows:
+                try:
+                    row = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(row, dict) and row.get("runId") == item["id"]:
+                    run_results.append(row)
+            results = run_results[:100]
             target = item.get("target") or (results[0].get("sample") if results else {}) or {}
             logs = task_logs.list_for(self.db_path, item["id"])
             reason = results[0].get("reason") if results else item.get("phase")
-            for account in item["accounts"]:
+            accounts = item["accounts"]
+            planned_each = int(item["stats"].get("commentLikePlanned") or 0) // max(1, len(accounts))
+            for account in accounts:
                 with self._lock:
                     handle = self._workers.get(item["taskId"])
                     stopping = bool(handle and handle[0].is_set() and not finished)
+                mine = [row for row in run_results if row.get("accountId") == account]
+                stats = {**item["stats"], "commentLikePlanned": planned_each,
+                         "commentLikeProcessed": len(mine), "commentLikeSuccess": 0,
+                         "commentLikeAlready": 0, "commentLikeNotFound": 0,
+                         "commentLikeFailed": 0, "commentLikeUncertain": 0, "commentLikeSkipped": 0}
+                for row in mine:
+                    key = stat_keys.get(row.get("status"))
+                    if key:
+                        stats[key] += 1
+                account_logs = [line for line in logs
+                                if not line.get("accountId") or line.get("accountId") == account]
+                # 失败后剩余目标会被补记为 skipped，说明停在最后一条真实结果上，
+                # 否则卡片只显示「已停止后续点赞」看不出真正原因。
+                primary = next((row for row in mine if row.get("status") != "skipped"),
+                               mine[0] if mine else None)
+                account_reason = ((primary.get("reason") if primary else None)
+                                  or (reason if len(accounts) == 1 else None) or item.get("phase"))
                 out.append({"taskKind": "comment_like", "taskId": item["taskId"], "runId": item["id"],
                     "accountId": account, "name": record.get("name", "评论点赞"),
                     "nickname": names.get(account, {}).get("nickname") or account,
                     "platform": "douyin", "mode": "live", "trigger": "manual",
                     "status": "stopping" if stopping else item["status"], "startedAt": item["startedAt"], "endedAt": item.get("endedAt"),
-                    "isSessionFinished": finished, "phase": "正在停止，等待执行器确认" if stopping else reason or "正在定位评论并核对实况",
-                    "viewKey": "entity_" + account, "stats": item["stats"], "target": target,
-                    "logs": logs, "canStop": not finished})
+                    "isSessionFinished": finished, "phase": "正在停止，等待执行器确认" if stopping else account_reason or "正在定位评论并核对实况",
+                    "viewKey": "entity_" + account, "stats": stats, "target": target,
+                    "logs": account_logs, "canStop": not finished})
         return out
 
     def start(self, record, *, mode="", scenario="success"):
@@ -696,7 +737,7 @@ class CommentLikeService:
                     successes += status in {"success", "simulated_success"}
                     self._save(item)
                     self._persist(item)
-                    self._log(item, f"{result['accountName']}：{reason_text}")
+                    self._log(item, f"{result['accountName']}：{reason_text}", account_id=account)
                     self._event(item, "stats")
                     if mode == "live" and status not in {"success", "already_liked", "skipped"}:
                         for pending in plan["targets"][index + 1:]:
@@ -714,7 +755,7 @@ class CommentLikeService:
                             self._save(item)
                             self._persist(item)
                         if len(plan["targets"]) > index + 1:
-                            self._log(item, f"已将剩余 {len(plan['targets']) - index - 1} 条标记为停止处理")
+                            self._log(item, f"已将剩余 {len(plan['targets']) - index - 1} 条标记为停止处理", account_id=account)
                         break
                     if status == "uncertain":
                         break

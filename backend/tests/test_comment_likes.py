@@ -939,3 +939,43 @@ def test_http_save_start_result_log_and_real_guard(svc, monkeypatch):
     assert logs and all("离线模拟" in row["message"] for row in logs)
     assert call("get-comment-like-runtime")["taskIds"] == []
     assert call("stop-comment-like-simulation", {"taskId": "task"})["success"]
+
+
+def test_dashboard_projects_every_account_of_one_live_run(svc, monkeypatch):
+    with svc.connect() as con:
+        con.execute("INSERT INTO accounts VALUES('c','测试丙','douyin')")
+    accounts = ["a", "b", "c"]
+    targets = [{"videoUrl": VIDEO, "authorName": "甲", "content": "第一条", "targetKey": "t1"},
+               {"videoUrl": VIDEO, "authorName": "乙", "content": "第二条", "targetKey": "t2"}]
+    def attempt(item, account, target, stop):
+        if account == "a":
+            return "failed", "授权已关闭"
+        if account == "b":
+            return "success", "回执核对通过"
+        return "uncertain", "结果不确定"
+    monkeypatch.setattr(svc, "_live_attempt", attempt)
+    item = {"id": "multi-run", "taskId": "task-multi", "ownerPid": 1, "mode": "live", "status": "running",
+            "startedAt": 1000, "accounts": accounts,
+            "target": {k: v for k, v in targets[0].items() if k != "targetKey"},
+            "stats": {"commentLikeRunId": "multi-run", "commentLikePlanned": 6, "commentLikeProcessed": 0,
+                      "commentLikeSuccess": 0, "commentLikeAlready": 0, "commentLikeNotFound": 0,
+                      "commentLikeFailed": 0, "commentLikeUncertain": 0, "commentLikeSkipped": 0}}
+    with svc.connect() as con:
+        con.execute("INSERT INTO comment_like_runs VALUES(?,?,?)", (item["id"], item["taskId"], json.dumps(item)))
+    svc._run(item, {"accounts": accounts, "targets": targets, "limit": 0, "low": 1, "high": 1},
+             "success", threading.Event())
+
+    cards = svc.dashboard()
+    assert [card["accountId"] for card in cards] == accounts
+    assert all(card["runId"] == "multi-run" for card in cards)
+    assert {card["viewKey"] for card in cards} == {"entity_a", "entity_b", "entity_c"}
+    assert all(card["stats"]["commentLikePlanned"] == 2 for card in cards)
+    a, b, c = cards
+    assert (a["stats"]["commentLikeProcessed"], a["stats"]["commentLikeFailed"], a["stats"]["commentLikeSkipped"]) == (2, 1, 1)
+    assert (b["stats"]["commentLikeProcessed"], b["stats"]["commentLikeSuccess"]) == (2, 2)
+    assert (c["stats"]["commentLikeProcessed"], c["stats"]["commentLikeUncertain"], c["stats"]["commentLikeSkipped"]) == (2, 1, 1)
+    assert a["nickname"] == "测试甲" and b["nickname"] == "测试乙"
+    assert any("测试丙：结果不确定" in line["message"] for line in c["logs"])
+    assert not any("测试乙" in line["message"] for line in a["logs"])
+    assert all(any("开始：3个账号" in line["message"] for line in card["logs"]) for card in cards)
+    assert a["isSessionFinished"] and a["status"] == "failed" and a["phase"] == "授权已关闭"

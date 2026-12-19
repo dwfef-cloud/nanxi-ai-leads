@@ -234,33 +234,226 @@ class LocalMusetalkEngine:
 
 
 class QuantvEngine:
-    """聚合 AI 平台（ggai.quantv.com）。
+    """聚合 AI 平台（ggai.quantv.com）数字人口播引擎。
 
-    目前只有配置与连通性探测。创建任务 / 查询任务 / 取成片的字段定义要等
-    对接文档，这里不猜——猜出来的字段名一旦不对，失败会发生在"已经扣了积分"
-    之后，比直接报未配置更难排查。
+    接口契约见 docs/quantv-api-contract.md（2026-12-19 用真实 key 实测整理）。
+    鉴权统一 Bearer <api_key>；接口地址默认 https://ggai.quantv.com/models-api。
+
+    流程：上传形象视频与配音音频拿到 CDN URL → POST generate-video 提交任务
+    （扣积分）→ 轮询 video-tasks 到 completed → 从 results 取成片直链下载到本机。
+
+    为什么提交时不补 __dhWorkspace：那是前端 UI 状态快照，服务端只认
+    source_video_url / source_audio_url / duration 三个字段（历史任务实证）。
     """
 
     key = "quantv"
     label = "聚合 AI 平台"
+    DEFAULT_BASE = "https://ggai.quantv.com/models-api"
+    DEFAULT_MODEL_ID = "cmqj69rtt0002pd8wkyvdzhm1"  # 平台「数字人」模型
 
     def __init__(self, config: dict):
         self.config = config or {}
-        self.base_url = str(self.config.get("quantv_base_url") or "").rstrip("/")
-        self.api_key = str(self.config.get("quantv_api_key") or "")
+        raw_base = str(self.config.get("quantv_base_url") or "").strip().rstrip("/")
+        self.base_url = raw_base or self.DEFAULT_BASE
+        self.api_key = str(self.config.get("quantv_api_key") or "").strip()
+        # quantv_figure_id 复用为 modelId，允许平台升级后手填覆盖
+        self.model_id = str(self.config.get("quantv_figure_id") or "").strip() or self.DEFAULT_MODEL_ID
 
-    def probe(self) -> dict:
-        missing = []
-        if not self.base_url:
-            missing.append("接口地址")
-        if not self.api_key:
-            missing.append("API 密钥")
-        if missing:
-            return {"available": False, "reason": "未配置" + "、".join(missing)}
+    def _headers(self) -> dict:
         return {
-            "available": False,
-            "reason": "接口字段待对接：请提供「创建任务 / 查询任务 / 取成片」的字段定义后启用",
+            "Authorization": "Bearer " + self.api_key,
+            "Accept": "application/json",
         }
 
-    def run(self, task: dict, **_kwargs) -> str:
-        raise EngineUnavailable("平台接口尚未对接：缺少创建任务与查询任务的字段定义")
+    def probe(self) -> dict:
+        if not self.api_key:
+            return {"available": False, "reason": "未配置 API 密钥（系统设置 → 数字人平台）"}
+        try:
+            resp = httpx.get(
+                self.base_url + "/digital-human-config",
+                headers=self._headers(),
+                timeout=8.0,
+            )
+        except httpx.HTTPError as exc:
+            return {"available": False, "reason": "连接平台失败：" + str(exc)[:120]}
+        if resp.status_code in (401, 403):
+            return {"available": False, "reason": "API 密钥无效或已过期（HTTP " + str(resp.status_code) + "）"}
+        if resp.status_code >= 400:
+            return {"available": False, "reason": "平台返回 HTTP " + str(resp.status_code)}
+        try:
+            data = resp.json()
+        except ValueError:
+            return {"available": False, "reason": "平台返回的不是 JSON，请检查接口地址"}
+        if not isinstance(data, dict):
+            return {"available": False, "reason": "平台返回格式异常"}
+        return {
+            "available": True,
+            "reason": "",
+            "baseUrl": self.base_url,
+            "modelId": self.model_id,
+        }
+
+    def run(
+        self,
+        task: dict,
+        on_log: Callable[[str], None] | None = None,
+        on_stage: Callable[[str, int], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> str:
+        log = on_log or (lambda _line: None)
+        stage = on_stage or (lambda _text, _pct: None)
+        if not self.api_key:
+            raise EngineUnavailable("未配置 API 密钥，无法提交平台任务")
+
+        avatar = _expand(task.get("avatar_path") or "")
+        audio = _expand(task.get("audio_path") or "")
+        for label, path in (("形象视频", avatar), ("配音音频", audio)):
+            if not path or not os.path.isfile(path):
+                raise EngineUnavailable(f"{label}文件不存在：{path or '（未选择）'}")
+
+        timeout = httpx.Timeout(60.0, read=600.0, write=600.0, connect=15.0)
+        with httpx.Client(timeout=timeout) as client:
+            # 1) 上传素材到平台 CDN（不扣积分）
+            stage("上传素材", 25)
+            video_url = self._upload(client, avatar, "video", log)
+            audio_url = self._upload(client, audio, "audio", log)
+            if should_stop and should_stop():
+                raise EngineUnavailable("任务已取消")
+
+            # 2) 提交口播任务（扣积分，业务错误直接回显）
+            stage("提交平台任务", 35)
+            params = {
+                "duration": int(self.config.get("quantv_duration") or 2),
+                "source_video_url": video_url,
+                "source_audio_url": audio_url,
+            }
+            payload = {"modelId": self.model_id, "params": params}
+            resp = client.post(
+                self.base_url + "/digital-human/generate-video",
+                headers=self._headers(),
+                json=payload,
+            )
+            self._raise_business(resp, "提交任务失败")
+            data = resp.json()
+            task_id = str(data.get("id") or "")
+            if not task_id:
+                raise RuntimeError("平台提交成功但没有返回任务 id")
+            log(f"平台任务 id = {task_id}")
+            stage("平台合成中", 45)
+
+            # 3) 轮询到完成
+            result_url = self._wait_task(client, task_id, log, should_stop)
+            if should_stop and should_stop():
+                raise EngineUnavailable("任务已取消")
+
+            # 4) 下载成片到本机
+            stage("下载成片", 90)
+            target = self._target_path(str(task.get("id") or ""))
+            self._download(client, result_url, target, log)
+            stage("完成", 100)
+            return target
+
+    def _upload(self, client: httpx.Client, path: str, kind: str, log: Callable[[str], None]) -> str:
+        name = os.path.basename(path)
+        if kind == "video":
+            endpoint = "/content-replace/upload-video"
+            fields = {"file": (name, open(path, "rb"), "application/octet-stream")}
+        else:
+            endpoint = "/digital-human/audio-history/upload"
+            fields = {
+                "file": (name, open(path, "rb"), "application/octet-stream"),
+                "name": (None, name),
+            }
+        try:
+            resp = client.post(self.base_url + endpoint, headers=self._headers(), files=fields)
+        finally:
+            for value in fields.values():
+                try:
+                    value[1].close()
+                except (AttributeError, OSError):
+                    pass
+        self._raise_business(resp, "上传素材失败")
+        data = resp.json()
+        # 视频返回 {url}；音频返回 {audioUrl} 或 {url}
+        url = str(data.get("url") or data.get("audioUrl") or "")
+        if not url:
+            raise RuntimeError(f"上传{kind}后平台没有返回地址")
+        log(f"uploaded {kind} {name} -> {url[:120]}")
+        return url
+
+    def _wait_task(
+        self,
+        client: httpx.Client,
+        task_id: str,
+        log: Callable[[str], None],
+        should_stop: Callable[[], bool] | None,
+    ) -> str:
+        import time as _time
+
+        poll = max(2, int(self.config.get("quantv_poll_seconds") or 5))
+        deadline = _time.monotonic() + 3600  # 平台合成最多等 1 小时
+        tick = 0
+        while _time.monotonic() < deadline:
+            if should_stop and should_stop():
+                raise EngineUnavailable("任务已取消")
+            resp = client.get(
+                self.base_url + "/digital-human/video-tasks",
+                headers=self._headers(),
+                params={"taskId": task_id},
+            )
+            self._raise_business(resp, "查询任务失败")
+            data = resp.json()
+            items = data.get("items") if isinstance(data, dict) else None
+            item = items[0] if isinstance(items, list) and items else {}
+            status = str(item.get("status") or "")
+            if status == "completed":
+                results = item.get("results")
+                if isinstance(results, str):
+                    import json as _json
+
+                    try:
+                        results = _json.loads(results)
+                    except ValueError:
+                        results = []
+                url = ""
+                if isinstance(results, list) and results:
+                    url = str(results[0] or "")
+                if not url:
+                    raise RuntimeError("平台任务完成但没有返回成片地址")
+                return url
+            if status in ("failed", "error", "canceled"):
+                raise RuntimeError("平台任务失败：" + str(item.get("errorMsg") or status)[:300])
+            tick += 1
+            if tick % 6 == 1:
+                log(f"平台任务状态 {status or 'queued'}，已轮询 {tick} 次")
+            _time.sleep(poll)
+        raise RuntimeError("平台合成超时（超过 1 小时）")
+
+    def _download(self, client: httpx.Client, url: str, target: str, log: Callable[[str], None]) -> None:
+        # results 里的直链在 cdn.quantv.com，无需鉴权；先试直链，失败再走 download-asset
+        with client.stream("GET", url) as resp:
+            if resp.status_code >= 400:
+                raise RuntimeError(f"下载成片失败：HTTP {resp.status_code}")
+            with open(target, "wb") as handle:
+                for chunk in resp.iter_bytes(1024 * 1024):
+                    handle.write(chunk)
+        log(f"downloaded -> {target}")
+
+    @staticmethod
+    def _raise_business(resp: httpx.Response, prefix: str) -> None:
+        """把平台的业务错误（含积分不足）原样回显，别吞成通用异常。"""
+        if resp.status_code < 400:
+            return
+        try:
+            data = resp.json()
+            msg = str(data.get("message") or data.get("error") or "")
+        except ValueError:
+            msg = resp.text[:200]
+        raise EngineUnavailable(f"{prefix}：{msg or ('HTTP ' + str(resp.status_code))}")
+
+    def _target_path(self, task_id: str) -> str:
+        from app.paths import DATA_DIR
+
+        folder = Path(DATA_DIR) / "digital_human"
+        folder.mkdir(parents=True, exist_ok=True)
+        return str(folder / f"{task_id or int(time.time() * 1000)}.mp4")

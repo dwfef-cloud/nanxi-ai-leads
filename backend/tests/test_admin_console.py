@@ -268,3 +268,19 @@ def test_auto_login_policy_rejects_remote_and_proxied(monkeypatch):
     # 显式开关可放开（自担风险）
     monkeypatch.setenv("ADMIN_FREE_LOGIN", "1")
     assert admin_auth.auto_login_allowed("203.0.113.9", "") is True
+
+
+# ---------------- 四档套餐展示名 ----------------
+def test_plan_labels_match_version_table():
+    """后台四档套餐展示名与客户端「版本权益对比」表一致：试用/基础/升级/旗舰。"""
+    from app.admin.store import PLAN_LABELS
+    from app.api import license_local
+
+    expected = {"basic": "试用版", "standard": "基础版",
+                "pro": "升级版", "ultimate": "旗舰版"}
+    assert PLAN_LABELS == expected
+    assert license_local._PLAN_LABEL == expected
+    r = client.get("/admin/api/licenses", headers=HEADERS, params={"keyword": "测试客户A"})
+    assert r.status_code == 200
+    items = r.json()["items"]
+    assert all(i["planLabel"] == PLAN_LABELS.get(i["plan"]) for i in items)

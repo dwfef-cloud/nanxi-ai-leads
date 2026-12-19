@@ -1,6 +1,6 @@
 {
   "name": "nanxi-desktop-shell",
-  "version": "1.0.17",
+  "version": "1.0.20",
   "private": true,
   "description": "红豆铺AI获客 桌面壳：Electron BrowserView 嵌抖音创作页/消息页，界面与数据来自本机桥接服务 (127.0.0.1:8899)",
   "author": "Nanxi AI",
@@ -61,6 +61,8 @@
       "_verify/offline_action_driver.js",
       "_verify/offline_dom_fixture.js",
       "session-partition.js",
+      "ggai-works.js",
+      "work-publish.js",
       "assets/**/*",
       "package.json"
     ],
@@ -81,14 +83,22 @@
           "!*.log",
           "!probe_*.json",
           "!preview_rec*.json",
-          "!swt*.json"
+          "!swt*.json",
+          "!.tmp/**",
+          "!tools/**",
+          "!**/*.bak",
+          "!**/*.bak-*"
         ]
       },
       {
         "from": "../ui",
         "to": "ui",
         "filter": [
-          "**/*"
+          "**/*",
+          "!**/*.bak",
+          "!**/*.bak-*",
+          "!**/*.old",
+          "!_verify/**"
         ]
       },
       {

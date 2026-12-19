@@ -23,7 +23,6 @@ import secrets
 import socket
 import threading
 import time
-import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -206,7 +205,9 @@ def _common() -> dict:
 #   · 远程发行方（设 ADMIN_SERVER_URL）：转发到发行方的 /admin/api/activate 与 /heartbeat，
 #     客户机不需要后台库，后台「用户监控」能看到该机器在线与用量。
 # ---------------------------------------------------------------------------
-_PLAN_LABEL = {"basic": "基础版", "standard": "标准版", "pro": "专业版", "ultimate": "旗舰版"}
+# 四档套餐展示名：与发行方后台、客户端「版本权益对比」表保持一致
+# （内部码仍为 basic/standard/pro/ultimate，密钥字母 B/S/P/U 不变，旧码无需迁移）。
+_PLAN_LABEL = {"basic": "试用版", "standard": "基础版", "pro": "升级版", "ultimate": "旗舰版"}
 _LAST_RECHECK: dict = {"t": 0.0, "verdict": "", "plan": ""}
 
 
@@ -214,54 +215,6 @@ def _shell_machine_id() -> str:
     """壳所在机器的稳定标识（无硬件采集，仅主机名摘要，可后台解绑换机）。"""
     host = socket.gethostname() or "unknown-host"
     return "SHELL-" + hashlib.sha1(host.encode("utf-8")).hexdigest()[:10].upper()
-
-
-def _offline_machine_id() -> str:
-    """与桌面展示的设备码一致；只保存 MAC 摘要，不保存网卡地址。"""
-    return "LOCAL-" + hashlib.sha256(str(uuid.getnode()).encode()).hexdigest()[:8].upper()
-
-
-def _ensure_bundled_offline_license() -> dict | None:
-    """打包版首次运行时为当前电脑登记离线授权；开发版默认不启用。"""
-    try:
-        days = int(os.getenv("NANXI_OFFLINE_LICENSE_DAYS", "0"))
-    except ValueError:
-        return None
-    plan = os.getenv("NANXI_OFFLINE_LICENSE_PLAN", "").strip().lower()
-    if days <= 0 or plan not in _PLAN_LABEL:
-        return None
-
-    with _LOCK:
-        state = load_state()
-        record = next((r for r in state.get("codes", [])
-                       if r.get("license_type") == "bundled-offline"), None)
-        if record is None:
-            active_code = str(state.get("active_code") or "")
-            if active_code.startswith("ALS-") or any(
-                str(r.get("code") or "").startswith("ALS-") for r in state.get("codes", [])
-            ):
-                return None
-            now = _now()
-            code = "OFFLINE-" + secrets.token_hex(8).upper()
-            record = {
-                "code": code,
-                "license_type": "bundled-offline",
-                "status": "used",
-                "plan": plan,
-                "device_id": _offline_machine_id(),
-                "created_at": _iso(now),
-                "expires_at": _iso(now + timedelta(days=days)),
-                "activated_at": _iso(now),
-                "activate_count": 1,
-                "note": "打包版首次启动离线授权",
-            }
-            state.setdefault("codes", []).append(record)
-            state["codes"] = state["codes"][-50:]
-            state["active_code"] = code
-            save_state(state)
-        elif record.get("device_id") != _offline_machine_id():
-            return None
-        return record
 
 
 def _admin_server() -> str:
@@ -481,9 +434,19 @@ def _heal_record(code: str, plan: str = "") -> None:
 
 def auth_overlay() -> dict:
     """叠加到 check-auth / refresh-auth 返回上的授权状态（激活态跨刷新/重启保持）。"""
-    _ensure_bundled_offline_license()
     with _LOCK:
         state = load_state()
+        legacy = [r for r in state.get("codes", [])
+                  if r.get("license_type") == "bundled-offline"
+                  or str(r.get("code") or "").startswith("OFFLINE-")]
+        if legacy:
+            # 内置离线体验版已下线：清掉旧版打包机自动写入的 OFFLINE- 记录，
+            # 未持有效商业码（ALS-）即回到未激活，需由发行方后台签发授权。
+            stale = {str(r.get("code") or "") for r in legacy}
+            state["codes"] = [r for r in state.get("codes", []) if r not in legacy]
+            if str(state.get("active_code") or "") in stale:
+                state["active_code"] = None
+            save_state(state)
     code = state.get("active_code")
     record = _find(state, code) if code else None
 
@@ -498,9 +461,6 @@ def auth_overlay() -> dict:
             record = _find(state, code)
 
     active = bool(record and record.get("status") == "used" and not _expired(record))
-    bundled_offline = bool(record and record.get("license_type") == "bundled-offline")
-    if bundled_offline and record.get("device_id") != _offline_machine_id():
-        active = False
     als_label = ""
     als_online = False
     als_plan = str((record or {}).get("plan") or "")
@@ -547,25 +507,7 @@ def auth_overlay() -> dict:
             "activatedAt": record.get("activated_at"),
             "activationLabel": "本地演示已激活",
         })
-        if bundled_offline:
-            label = _PLAN_LABEL.get(als_plan, "标准版")
-            base.update({
-                "entitlementVerified": True,
-                "licenseTier": "commercial",
-                "licenseTierLabel": f"离线已激活（{label}）",
-                "planType": "standard" if label == "标准版" else als_plan,
-                "isFree": False,
-                "type": f"离线商业授权（{label}）",
-                "expireTime": record["expires_at"],
-                "activatedAt": record.get("activated_at"),
-                "activationLabel": f"离线已激活（{label}）",
-                "nonCommercial": False,
-                "distributable": True,
-                "offline": True,
-                "deviceId": _offline_machine_id(),
-                "notice": "此离线授权已绑定本机，从首次启动起计时；到期需重新授权。",
-            })
-        elif als_label:
+        if als_label:
             base.update({
                 "licenseTier": "commercial",
                 "licenseTierLabel": f"已激活（{als_label}）",

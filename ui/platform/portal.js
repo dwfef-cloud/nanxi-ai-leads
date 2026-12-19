@@ -55,12 +55,14 @@
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
-  /* 收款码画廊：支持多张（兼容旧接口只有 qrUrl 一张的情况） */
+  /* 收款码画廊：支持多张 + 每张可选标题（兼容旧接口只有 qrUrl 一张的情况） */
   function qrGalleryHtml(info) {
     var list = (info && info.qrs && info.qrs.length) ? info.qrs : ((info && info.hasQr && info.qrUrl) ? [{ url: info.qrUrl }] : []);
     if (!list.length) return "";
     return '<div class="qr-grid">' + list.map(function (q) {
-      return '<div class="qr-box"><img src="' + esc(q.url) + '" alt="收款码"></div>';
+      var t = (q.title || "").trim();
+      return '<div class="qr-item"><div class="qr-box"><img src="' + esc(q.url) + '" alt="' + esc(t || "收款码") + '"></div>' +
+        (t ? '<div class="qr-title">' + esc(t) + '</div>' : '') + '</div>';
     }).join("") + '</div>';
   }
   function money(cents) {
@@ -165,6 +167,9 @@
     S.account = { packages: [], orders: [], ledger: [], info: null, loading: false };
     Object.keys(watchers).forEach(function (k) { delete watchers[k]; });
     dirtyModules = {};
+    if (window.__PortalModules && typeof window.__PortalModules.reset === "function") {
+      try { window.__PortalModules.reset(); } catch (e) { /* ignore */ }
+    }
   }
 
   async function refreshMe() {
@@ -326,8 +331,10 @@
     if ((e.brand || "").trim()) parts.push("门店/品牌：" + e.brand.trim());
     if ((e.city || "").trim()) parts.push("城市/位置：" + e.city.trim());
     if ((e.category || "").trim()) parts.push("品类：" + e.category.trim());
+    if ((e.info || "").trim()) parts.push("门店信息：\n" + e.info.trim());
     if ((e.selling || "").trim()) parts.push("核心卖点：" + e.selling.trim());
     if ((e.script || "").trim()) parts.push("口播文案：" + e.script.trim());
+    if ((e.note || "").trim()) parts.push("补充说明：" + e.note.trim());
     if ((e.style || "").trim()) parts.push("画面要求：" + e.style.trim());
     return parts.join("\n");
   }
@@ -379,7 +386,13 @@
   }
 
   /* ---------------- 创作台（四模块共用） ---------------- */
+  /* 爆款复刻保留原版创作台；只有以下三个模块由 portal-modules-*.js 接管布局 */
+  var DELEGATED_MODULES = { video: 1, store: 1, avatar: 1 };
   function renderStudio(viewEl, module) {
+    if (DELEGATED_MODULES[module] && window.__PortalModules && typeof window.__PortalModules.renderStudio === "function") {
+      window.__PortalModules.renderStudio(viewEl, module);
+      return;
+    }
     var meta = MODULE_META[module];
     viewEl.innerHTML =
       '<div class="page">' +
@@ -546,6 +559,10 @@
   }
 
   function renderQuoteBar(module) {
+    if (DELEGATED_MODULES[module] && window.__PortalModules && typeof window.__PortalModules.onQuote === "function") {
+      window.__PortalModules.onQuote(module);
+      return;
+    }
     var bar = $('[data-quote-bar="' + module + '"]');
     if (!bar) return;
     var model = currentModel(module);
@@ -638,7 +655,11 @@
       }
     }
     if (S.view === "works" && dirtyModules.__works) { dirtyModules.__works = false; renderWorksList(); }
-    else if (MODULE_ORDER.indexOf(S.view) >= 0 && dirtyModules[S.view]) { dirtyModules[S.view] = false; renderResults(S.view); }
+    else if (MODULE_ORDER.indexOf(S.view) >= 0 && dirtyModules[S.view]) {
+      dirtyModules[S.view] = false;
+      if (DELEGATED_MODULES[S.view] && window.__PortalModules && typeof window.__PortalModules.onWorksDirty === "function") window.__PortalModules.onWorksDirty(S.view);
+      else renderResults(S.view);
+    }
   }, 2500);
 
   function statusBadge(status) {
@@ -1196,6 +1217,16 @@
     }
     renderAuth(GATE ? "activate" : "login");
   }
+
+  /* 供 portal-modules.js（四大模块专用工作台）复用的状态与工具 */
+  window.__Portal = {
+    S: S, MODULE_META: MODULE_META, MODULE_ORDER: MODULE_ORDER,
+    api: api, uploadFile: uploadFile, toast: toast, esc: esc, money: money, fmtTime: fmtTime, tokenQuery: tokenQuery,
+    currentModel: currentModel, defaultParams: defaultParams, selectModel: selectModel, segOf: segOf,
+    buildParams: buildParams, scheduleQuote: scheduleQuote, runQuote: runQuote,
+    watchWork: watchWork, replaceWork: replaceWork, refreshMe: refreshMe, go: go, renderHeader: renderHeader,
+    statusBadge: statusBadge, fileUrl: fileUrl, workCardHtml: workCardHtml
+  };
 
   boot();
 })();

@@ -84,6 +84,7 @@ def settings_save(db_path: str, patch: dict) -> dict:
         "local_dir", "local_base_url", "local_results_dir", "bbox_shift",
         "extra_margin", "parsing_mode", "quantv_base_url", "quantv_api_key",
         "default_engine", "quantv_figure_id", "default_voice", "default_canvas",
+        "quantv_duration", "quantv_poll_seconds",
     }
     clean = {k: v for k, v in (patch or {}).items() if k in allowed}
     store.config_save(db_path, clean)

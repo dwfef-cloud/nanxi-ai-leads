@@ -625,7 +625,7 @@ const _t = {
  commentLikeSource: "local",
  commentLikeManualTargets: [],
  commentLikeTimeDays: 0,
- commentLikeLimit: 1,
+ commentLikeLimit: 0,
  commentLikeIntervalMin: 5,
  commentLikeIntervalMax: 10 };
  }
@@ -825,6 +825,11 @@ const _t = {
             return _.warning("请选择执行账号");
  if (i.value.commentLikeIntervalMax < i.value.commentLikeIntervalMin)
             return _.warning("间隔最大值不能小于最小值");
+// 每账号新增上限是「封顶」而不是「任务条数」：默认 0 不限制；
+// 旧任务默认存成 1 时，选了多条评论会被第一轮就判「达到本账号新增上限」，保存时自动抬到目标条数。
+const targetCount = V(i.value);
+if (targetCount > 1 && i.value.commentLikeLimit > 0 && i.value.commentLikeLimit < targetCount)
+    i.value.commentLikeLimit = targetCount;
  U.value = !0;
  try {
 
@@ -858,7 +863,21 @@ const _t = {
             U.value = !1;
 
         } }
-        async function te(t, mode = "live") {
+        async function ensureLimitCoversTargets(task) {
+ try {
+ const cfg = task?.configSnapshot || {};
+ const count = V(cfg);
+ // 旧版默认把「每账号新增上限」存成 1：选了多条评论时每个账号第一条之后就报「达到本账号新增上限」。
+ // 启动前把这种小于目标条数的旧默认上限抬成 0（不限制），已显式设为 0 或 >= 目标条数的不动。
+ if (count > 1 && cfg.commentLikeLimit > 0 && cfg.commentLikeLimit < count) {
+ const updated = {...task, configSnapshot: {...cfg, commentLikeLimit: 0}};
+ const saved = await I("save-entity-leadgen-task", de(updated));
+ if (saved?.success) return saved;
+ }
+ } catch (_) {}
+ return task;
+ }
+ async function te(t, mode = "live") {
  if (!(g.value || E(t))) {
 
             g.value = !0;
@@ -866,6 +885,7 @@ const _t = {
             try {
 
                 if(mode === "offline" && !offlineTools.value)throw new Error("测试模式仅可在测试入口运行");
+                if(mode === "live" && !offlineTools.value) t = await ensureLimitCoversTargets(t);
                 const r = await I(mode === "live" ? (nativeReal ? "start-comment-like-real" : "start-comment-like-live") : "start-comment-like-simulation", {taskId:t.id, executionMode:mode});
 
                 if(r?.cancelled)return;
@@ -891,7 +911,7 @@ const _t = {
         async function confirmLive(task) {
  try {
  if(offlineTools.value)return te(task,"offline");
- if(nativeReal)return te(task,"live");
+ if(nativeReal)return te(await ensureLimitCoversTargets(task),"live");
  if(!liveStatus.value.available || liveStatus.value.taskId!==task.id || liveStatus.value.expiresAt<=Date.now())
  throw new Error("请使用新版桌面客户端，确认账号和评论后开始执行");
  const config = task.configSnapshot || {};
@@ -1643,7 +1663,7 @@ const _t = {
  e[40] || (e[40] = n("p",
  {
  class: "muted" },
- "每次只处理一条评论；已点赞的目标会跳过。",
+ "0 表示不限制：按所选评论逐条处理，已点赞的目标会跳过；填大于 0 的数则每个账号最多新增这么多条。",
  -1))]),
  n("div",
  null,

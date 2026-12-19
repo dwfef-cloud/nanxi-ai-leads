@@ -217,6 +217,15 @@ function emitLiveDashboard(channel,payload){
 }
 
 require('./douyin_agent').setLiveDashboardHooks({
+  // 自动回复任务开始时主动把执行画面弹到实况大屏（2026-12-19）。
+  // 页面侧 installLiveDashboard() 已侦听 live-dashboard-focus → focusLiveTask →
+  // activeKey=dashboard + 展开画面 + 定位账号卡片，复用养号/获客同一条成熟链路。
+  focus:(cmd)=>{
+    if(!cmd||!cmd.accountId)return false;
+    emitLiveDashboard('live-dashboard-focus',{
+      taskId:cmd.leadgenTaskId||cmd.taskId||'',runId:cmd.runId||'',accountId:cmd.accountId});
+    return true;
+  },
   phase:(cmd,phase)=>emitLiveDashboard('live-dashboard-phase',{
     runId:cmd.runId,taskId:cmd.leadgenTaskId,accountId:cmd.accountId,phase}),
   ready:async(cmd,stopped)=>{
@@ -321,8 +330,11 @@ async function spawnBackend() {
           PYTHONUNBUFFERED: "1",
           PYTHONIOENCODING: "utf-8",
           ...(app.isPackaged ? {
-            NANXI_OFFLINE_LICENSE_PLAN: "standard",
-            NANXI_OFFLINE_LICENSE_DAYS: "30",
+            // 不内置离线体验授权：客户机必须用发行方后台签发的 ALS- 密钥激活（远程校验）。
+            // 发行方域名：客户机默认远程校验 ALS 授权、并把 /api/platform/* 反代到集中式平台服务；
+            // 本机已显式设同名环境变量时优先（发行方本机想强制本地平台可设 PLATFORM_REMOTE_BASE=local）。
+            ADMIN_SERVER_URL: process.env.ADMIN_SERVER_URL || "https://doudouai.top",
+            PLATFORM_REMOTE_BASE: process.env.PLATFORM_REMOTE_BASE || "https://doudouai.top",
           } : {}),
         },
       });

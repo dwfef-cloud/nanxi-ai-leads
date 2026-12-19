@@ -27,7 +27,19 @@ DEFAULT_DB = DATA_DIR / "admin_console.db"
 DB_PATH = Path(os.getenv("ADMIN_DB_PATH", str(DEFAULT_DB)))
 
 LICENSE_STATUSES = ("unused", "active", "suspended", "revoked", "expired")
+# 四档套餐（与客户端「授权中心 · 版本权益对比」表一致：试用版 / 基础版 / 升级版 / 旗舰版）。
+# 内部码与密钥字母（B/S/P/U）保持不变，旧密钥无需迁移；只统一展示名称。
 PLANS = ("basic", "standard", "pro", "ultimate")
+PLAN_LABELS = {
+    "basic": "试用版",
+    "standard": "基础版",
+    "pro": "升级版",
+    "ultimate": "旗舰版",
+}
+
+
+def plan_label(plan: Any) -> str:
+    return PLAN_LABELS.get(str(plan or ""), str(plan or ""))
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS licenses (

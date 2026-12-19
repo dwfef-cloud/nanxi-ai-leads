@@ -471,3 +471,126 @@ def test_bridge_app_serves_portal_and_platform_api(client):
     # 平台接口已挂载（未带令牌 → 401 而不是 404）
     assert c.get("/api/platform/me").status_code == 401
     assert c.get("/api/platform/admin/overview").status_code == 401
+
+
+def test_activation_code_plans_and_edit(client):
+    """激活码支持四档版本（试用/基础/升级/旗舰）并可编辑版本与备注。"""
+    token = admin_auth.issue_token()
+    h = {"X-Admin-Token": token}
+    expected = (("basic", "试用版"), ("standard", "基础版"), ("pro", "升级版"), ("ultimate", "旗舰版"))
+    for plan, label in expected:
+        items = client.post(
+            "/api/platform/admin/codes", json={"count": 1, "plan": plan, "note": "客户" + label}, headers=h
+        ).json()["items"]
+        assert items[0]["plan"] == plan and items[0]["planLabel"] == label
+
+    codes = client.get("/api/platform/admin/codes", params={"q": "客户"}, headers=h).json()
+    row = next(c for c in codes if c["plan"] == "basic")
+    assert row["planLabel"] == "试用版"
+
+    r = client.patch(
+        f"/api/platform/admin/codes/{row['code']}", json={"plan": "pro", "note": "改为升级版"}, headers=h
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["plan"] == "pro" and body["planLabel"] == "升级版" and body["note"] == "改为升级版"
+    after = client.get("/api/platform/admin/codes", params={"q": "改为升级版"}, headers=h).json()
+    assert after and after[0]["plan"] == "pro" and after[0]["planLabel"] == "升级版"
+
+    # 兼容中文名直接提交
+    cn = client.post("/api/platform/admin/codes", json={"count": 1, "plan": "旗舰版"}, headers=h).json()["items"]
+    assert cn[0]["plan"] == "ultimate"
+
+    # 非法版本拒绝
+    assert client.post("/api/platform/admin/codes", json={"count": 1, "plan": "vip"}, headers=h).status_code == 400
+    assert client.patch(
+        f"/api/platform/admin/codes/{row['code']}", json={"plan": "vip"}, headers=h
+    ).status_code == 400
+
+
+def test_activation_codes_batch_update(client):
+    """批量编辑激活码：统一改版本/备注；只改备注时保留各自版本；非法参数拒绝。"""
+    h = {"X-Admin-Token": admin_auth.issue_token()}
+    created = client.post(
+        "/api/platform/admin/codes", json={"count": 3, "plan": "basic", "note": "渠道A"}, headers=h
+    ).json()["items"]
+    codes = [c["code"] for c in created]
+    keep = client.post("/api/platform/admin/codes", json={"count": 1, "plan": "pro", "note": "保留"}, headers=h).json()["items"][0]
+
+    # 批量改版本 + 备注；不存在的码自动跳过
+    r = client.post(
+        "/api/platform/admin/codes/batch",
+        json={"action": "update", "codes": codes + ["HS-NOT-EXIST-0001"], "plan": "升级版", "note": "统一升级"},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["updated"] == 3 and body["skipped"] == ["HS-NOT-EXIST-0001"]
+    assert body["plan"] == "pro" and body["planLabel"] == "升级版"
+
+    listed = client.get("/api/platform/admin/codes", params={"q": "统一升级"}, headers=h).json()
+    assert len(listed) == 3
+    assert all(c["plan"] == "pro" and c["planLabel"] == "升级版" and c["note"] == "统一升级" for c in listed)
+
+    # 未选中的码不受影响
+    after_keep = client.get("/api/platform/admin/codes", params={"q": "保留"}, headers=h).json()
+    assert after_keep[0]["plan"] == "pro" and after_keep[0]["note"] == "保留"
+
+    # 只改备注（不传 plan）：各自版本保持不变
+    c1 = client.post("/api/platform/admin/codes", json={"count": 1, "plan": "basic", "note": "x"}, headers=h).json()["items"][0]
+    c2 = client.post("/api/platform/admin/codes", json={"count": 1, "plan": "ultimate", "note": "x"}, headers=h).json()["items"][0]
+    r = client.post(
+        "/api/platform/admin/codes/batch",
+        json={"action": "update", "codes": [c1["code"], c2["code"]], "note": "只改备注"},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    rows = client.get("/api/platform/admin/codes", params={"q": "只改备注"}, headers=h).json()
+    by_code = {c["code"]: c for c in rows}
+    assert by_code[c1["code"]]["plan"] == "basic" and by_code[c2["code"]]["plan"] == "ultimate"
+
+    # 只改版本（不传 note）：各自备注保持不变
+    r = client.post(
+        "/api/platform/admin/codes/batch",
+        json={"action": "update", "codes": [c1["code"]], "plan": "standard"},
+        headers=h,
+    )
+    assert r.status_code == 200
+    row = client.get("/api/platform/admin/codes", params={"q": c1["code"]}, headers=h).json()[0]
+    assert row["plan"] == "standard" and row["note"] == "只改备注"
+
+    # 非法参数
+    assert client.post("/api/platform/admin/codes/batch", json={"action": "update", "codes": []}, headers=h).status_code == 400
+    assert client.post("/api/platform/admin/codes/batch", json={"action": "update", "codes": codes}, headers=h).status_code == 400
+    assert client.post("/api/platform/admin/codes/batch", json={"action": "update", "codes": codes, "plan": "vip"}, headers=h).status_code == 400
+    assert client.post("/api/platform/admin/codes/batch", json={"action": "bogus", "codes": codes}, headers=h).status_code == 400
+    assert client.post("/api/platform/admin/codes/batch", json={"action": "update", "codes": "notalist", "plan": "pro"}, headers=h).status_code == 400
+    assert client.post("/api/platform/admin/codes/batch", json={"action": "update", "codes": ["HS-NONE-0000-0000"], "plan": "pro"}, headers=h).status_code == 404
+
+
+def test_activation_codes_batch_disable(client):
+    """批量停用：只停用未使用的码，已激活/已停用的自动跳过。"""
+    h = {"X-Admin-Token": admin_auth.issue_token()}
+    items = client.post("/api/platform/admin/codes", json={"count": 3, "plan": "standard", "note": "批量停用"}, headers=h).json()["items"]
+    codes = [c["code"] for c in items]
+    # 激活其中一个，变成 used
+    r = client.post(
+        "/api/platform/activate",
+        json={"code": codes[0], "name": "批量停用用户", "password": "secret123", "machineCode": _next_machine()},
+    )
+    assert r.status_code == 200, r.text
+
+    r = client.post("/api/platform/admin/codes/batch", json={"action": "disable", "codes": codes}, headers=h)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["disabled"] == 2 and body["skipped"] == 1
+
+    rows = client.get("/api/platform/admin/codes", params={"q": "批量停用"}, headers=h).json()
+    st = {c["code"]: c["status"] for c in rows}
+    assert st[codes[0]] == "used"
+    assert st[codes[1]] == "disabled" and st[codes[2]] == "disabled"
+
+    # 再来一次：全部跳过
+    r = client.post("/api/platform/admin/codes/batch", json={"action": "disable", "codes": codes}, headers=h)
+    assert r.status_code == 200 and r.json()["disabled"] == 0 and r.json()["skipped"] == 3
+    assert client.post("/api/platform/admin/codes/batch", json={"action": "disable", "codes": []}, headers=h).status_code == 400

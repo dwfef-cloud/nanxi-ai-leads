@@ -95,3 +95,8 @@ desktop.ini
 /desktop/_verify/**/attempts/
 /desktop/_verify/**/cache/
 /ui/_verify/
+
+# Build outputs / local debug
+/output/
+/_dbg/
+/*.exe
