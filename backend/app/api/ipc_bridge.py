@@ -4426,6 +4426,13 @@ def _browser_probe(payload: Any) -> dict:
         cmd["limit"] = int(args.get("limit") or 3)
         if not cmd["keyword"]:
             return {"success": False, "error": "缺少 keyword"}
+        # 探针要能复现任务的真实搜索：同一账号分区 + 同样的发布时间/搜索范围筛选
+        if args.get("accountId") or record.get("accountId"):
+            cmd["accountId"] = str(args.get("accountId") or record.get("accountId"))
+        for filter_key in ("searchPublishTime", "searchScope"):
+            raw = args.get(filter_key, record.get(filter_key))
+            if raw is not None and str(raw) != "":
+                cmd[filter_key] = str(raw)
     elif kind == "read-source-videos":
         # 视频入口探针：关注流 / 推荐流 / 喜欢列表 / 话题页
         source = str(args.get("source") or record.get("source") or "").strip()
@@ -4588,6 +4595,10 @@ def _browser_probe(payload: Any) -> dict:
         if args.get("clickWait") or record.get("clickWait"):
             cmd["clickWait"] = int(args.get("clickWait") or record.get("clickWait"))
         cmd["waitMs"] = int(args.get("waitMs") or 6000)
+        # 采样默认走 default 分区（未登录），和任务账号不是同一个会话；
+        # 页面结构排查（如搜索筛选弹层）必须指定账号分区才能看到登录态页面。
+        if args.get("accountId") or record.get("accountId"):
+            cmd["accountId"] = str(args.get("accountId") or record.get("accountId"))
     else:  # warmup-watch：探针绝不点赞
         cmd.update({"scrolls": int(args.get("scrolls") or 2),
                     "dwellMs": int(args.get("dwellMs") or 1200), "likeMax": 0})

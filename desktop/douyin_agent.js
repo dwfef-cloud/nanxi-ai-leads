@@ -3290,7 +3290,7 @@ const SEARCH_FILTERS = {
   searchScope: {heading: ["搜索范围", "范围"], values: {"0": "不限", "1": "关注的人", "2": "最近看过", "3": "还未看过"}},
 };
 
-const SEARCH_FILTER_OPTION_JS = `(headingLabels, optionLabel) => {
+const SEARCH_FILTER_OPTION_JS = `(headingLabels, optionLabel, action) => {
   const visible = el => {
     const r=el.getBoundingClientRect(), s=getComputedStyle(el);
     return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight&&
@@ -3316,7 +3316,7 @@ const SEARCH_FILTER_OPTION_JS = `(headingLabels, optionLabel) => {
         const parentClass=String(node.className&&(node.className.baseVal||node.className)||'');
         active=/(^|[-_ ])(active|selected|checked|current)([-_ ]|$)/i.test(parentClass);
       }
-      return {x:r.left+r.width/2,y:r.top+r.height/2,area:r.width*r.height,active,
+      return {el,x:r.left+r.width/2,y:r.top+r.height/2,area:r.width*r.height,active,
         clickable:el.matches('button,[role="button"],li,label,a')||el.hasAttribute('onclick')||el.getAttribute('tabindex')==='0',
         color:style.color,background:style.backgroundColor};
     });
@@ -3327,41 +3327,133 @@ const SEARCH_FILTER_OPTION_JS = `(headingLabels, optionLabel) => {
   });
   const option=options[0];
   if(!option||Math.min(...headings.map(h=>Math.abs(option.y-h.y)))>48)return {found:false};
-  return {found:true,...option};
+  if(action==='click'){try{option.el.click();}catch(_){}}
+  return {found:true,x:option.x,y:option.y,area:option.area,active:option.active,clickable:option.clickable,color:option.color,background:option.background};
 }`;
 
-const SEARCH_FILTER_BUTTON_JS = `() => {
+const SEARCH_FILTER_BUTTON_JS = `(action) => {
+  // 真实抖音里「筛选」下拉菜单渲染在按钮同一个 span 子树内：菜单一展开，按钮的
+  // innerText 就变成「筛选 排序依据 …」整串文本，按 innerText==='筛选' 会再也找不着。
+  // 所以改成找内容恰为「筛选」的文本节点，用 Range 取这段文字自己的位置。
+  const found=[];
+  const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  let node;
+  while((node=walker.nextNode())){
+    if(String(node.textContent||'').trim()!=='筛选')continue;
+    const el=node.parentElement; if(!el)continue;
+    const style=getComputedStyle(el);
+    if(style.display==='none'||style.visibility==='hidden'||Number(style.opacity||1)<=.05)continue;
+    const range=document.createRange(); range.selectNodeContents(node);
+    const rect=Array.from(range.getClientRects()).find(r=>r.width>4&&r.height>4);
+    if(!rect||rect.right<=0||rect.bottom<=0||rect.left>=innerWidth||rect.top>=innerHeight)continue;
+    const holder=el.closest('[tabindex="0"],button,[role="button"],a')||el;
+    found.push({el,x:rect.left+rect.width/2,y:rect.top+rect.height/2,area:rect.width*rect.height,
+      clickable:holder.matches('button,[role="button"],a')||holder.hasAttribute('onclick')||holder.getAttribute('tabindex')==='0'});
+  }
+  const els=found.sort((a,b)=>Number(b.clickable)-Number(a.clickable)||a.area-b.area);
+  if(!els.length)return {count:0,best:null,clicked:false};
+  const hit=els[0];
+  if(action==='click'){try{hit.el.click();}catch(_){}}
+  return {count:els.length,clicked:action==='click',best:{x:hit.x,y:hit.y,area:hit.area,clickable:hit.clickable,tag:hit.el.tagName}};
+}`;
+
+const SEARCH_FILTER_DIAG_JS = `() => {
   const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>.05;};
-  const els=Array.from(document.querySelectorAll('button,[role="button"],a,div,span'))
-    .filter(el=>visible(el)&&String(el.innerText||el.textContent||'').trim()==='筛选')
-    .map(el=>{const r=el.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2,area:r.width*r.height,clickable:el.matches('button,[role="button"],a')||el.hasAttribute('onclick')};})
-    .sort((a,b)=>Number(b.clickable)-Number(a.clickable)||a.area-b.area);
-  return els[0]||null;
+  const txt=el=>String(el.innerText||el.textContent||'').trim();
+  const heads=['发布时间','搜索范围','范围','排序','综合排序'];
+  const optsText=['不限','一天内','一周内','半年内','关注的人','最近看过','还未看过'];
+  const seen=new Set(),hits=[];
+  for(const el of Array.from(document.querySelectorAll('button,[role="button"],a,div,span'))){
+    if(!visible(el))continue;
+    const t=txt(el);
+    if(t&&t.length<=8&&(heads.includes(t)||optsText.includes(t))&&!seen.has(t)){seen.add(t);hits.push(t);}
+  }
+  let btnCount=0;
+  const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  let node;
+  while((node=walker.nextNode())){
+    if(String(node.textContent||'').trim()!=='筛选')continue;
+    const el=node.parentElement; if(!el||!visible(el))continue;
+    const range=document.createRange(); range.selectNodeContents(node);
+    if(Array.from(range.getClientRects()).some(r=>r.width>4&&r.height>4))btnCount++;
+  }
+  return {vis:document.visibilityState,hidden:!!document.hidden,focus:document.hasFocus(),title:String(document.title||'').slice(0,40),onSearch:location.pathname.startsWith('/search/'),btnCount,heads:heads.filter(x=>hits.includes(x)),options:optsText.filter(x=>hits.includes(x)),verify:/验证|captcha/i.test(String(document.title||''))};
 }`;
 
 async function applyLeadgenSearchFilters(view, cmd, wait) {
   const applied=[];
+  const sleep=ms=>wait(new Promise(resolve=>setTimeout(resolve,ms)));
+  const diagText=async () => {
+    const d=await evaluate(view,`(${SEARCH_FILTER_DIAG_JS})()`,6000).catch(()=>null);
+    if(!d)return "页面诊断读取失败";
+    const bits=[`页面${d.vis}${d.focus?'':'/无焦点'}`,`标题「${d.title||'空'}」`,`筛选按钮${d.btnCount}个`];
+    if(d.heads.length)bits.push(`可见分组:${d.heads.join('/')}`);
+    if(d.options.length)bits.push(`可见选项:${d.options.join('/')}`);
+    if(d.verify)bits.push("疑似安全验证页");
+    return bits.join("，");
+  };
   for(const field of Object.keys(SEARCH_FILTERS)){
     const setting=SEARCH_FILTERS[field], value=String(cmd[field]??"0"), label=setting.values[value];
     if(!label)return {ok:false,error:"搜索筛选值无效，请重新保存任务配置"};
     const find=()=>evaluate(view,`(${SEARCH_FILTER_OPTION_JS})(${JSON.stringify(setting.heading)},${JSON.stringify(label)})`,8000).catch(()=>null);
-    let option=await find();
-    if(!option?.found){
-      const button=await evaluate(view,`(${SEARCH_FILTER_BUTTON_JS})()`,8000).catch(()=>null);
-      if(!button)return {ok:false,error:"抖音搜索筛选菜单未显示；已停止本轮，未忽略筛选"};
-      await clickPoint(view,button.x,button.y,{wait:400});
-      option=await find();
-    }
-    if(!option?.found)return {ok:false,error:`抖音搜索筛选项“${label}”未找到；已停止本轮，未忽略筛选`};
-    if(!option.active){
-      await clickPoint(view,option.x,option.y,{wait:900});
-      let check=await find();
-      if(!check?.found){
-        const button=await evaluate(view,`(${SEARCH_FILTER_BUTTON_JS})()`,8000).catch(()=>null);
-        if(button){await clickPoint(view,button.x,button.y,{wait:350});check=await find();}
+    const waitOption=async(ms)=>{
+      const deadline=Date.now()+ms;
+      let last=null;
+      for(;;){
+        last=await find();
+        if(last&&last.found)return last;
+        if(Date.now()>=deadline)return last;
+        await sleep(200);
       }
-      if(!check?.found||!check.active)
-        return {ok:false,error:`未能确认抖音已应用“${label}”筛选；已停止本轮，未忽略筛选`};
+    };
+    const button=()=>evaluate(view,`(${SEARCH_FILTER_BUTTON_JS})("info")`,6000).catch(()=>null);
+    // 打开筛选菜单并等选项渲染。真机实测（2026-12-19）：页面加载后的第一次鼠标
+    // 点击经常被吞掉（document.hasFocus()=false，首击只把窗口激活），第二次点同一
+    // 位置菜单才展开；所以必须重试真实点击，不能点一次就断言筛选项不存在。
+    const openMenu=async(initialWait)=>{
+      let opt=await waitOption(initialWait);
+      if(opt&&opt.found)return {opt,how:"already"};
+      let b=null;
+      for(let attempt=1;attempt<=3;attempt++){
+        b=await button();
+        if(!b||!b.best)return {opt:null,how:"no-button",b};
+        await clickPoint(view,b.best.x,b.best.y,{wait:120});
+        opt=await waitOption(1300);
+        if(opt&&opt.found)return {opt,how:"mouse"+attempt,b};
+      }
+      // 真实鼠标连点三次都没展开时才退回页内 DOM click()（真实抖音会忽略合成事件，仅作兜底）
+      await evaluate(view,`(${SEARCH_FILTER_BUTTON_JS})("click")`,5000).catch(()=>null);
+      opt=await waitOption(800);
+      if(opt&&opt.found)return {opt,how:"dom",b};
+      return {opt:null,how:"not-open",b};
+    };
+    const opened=await openMenu(400);
+    if(!opened.opt){
+      const diag=await diagText();
+      trace("搜索筛选未找到选项:",label,"how="+opened.how,diag);
+      return {ok:false,error:`抖音搜索筛选项“${label}”未找到；已停止本轮，未忽略筛选（${diag}）`};
+    }
+    let opt=opened.opt;
+    if(!opt.active){
+      let confirmed=false;
+      for(let attempt=0;attempt<2&&!confirmed;attempt++){
+        if(attempt===0){
+          await clickPoint(view,opt.x,opt.y,{wait:150});
+        }else{
+          // 鼠标点击没生效（页面遮挡时可信事件会被丢弃）：页内 DOM click() 选项兜底
+          await evaluate(view,`(${SEARCH_FILTER_OPTION_JS})(${JSON.stringify(setting.heading)},${JSON.stringify(label)},"click")`,5000).catch(()=>null);
+        }
+        await sleep(400);
+        // 菜单选中后可能收起、也可能保持展开：统一按「选项还在不在、是否高亮」核对
+        const recheck=await openMenu(350);
+        if(recheck.opt&&recheck.opt.active){confirmed=true;opt=recheck.opt;break;}
+        if(recheck.opt)opt=recheck.opt;
+      }
+      if(!confirmed){
+        const diag=await diagText();
+        trace("搜索筛选未能确认生效:",label,diag);
+        return {ok:false,error:`未能确认抖音已应用“${label}”筛选；已停止本轮，未忽略筛选（${diag}）`};
+      }
     }
     applied.push(`${setting.heading[0]}：${label}`);
   }
@@ -3434,8 +3526,12 @@ async function searchVideos(cmd) {
     if (shown) await new Promise((r) => setTimeout(r, 350));
     try {
     try {
-      let current = await readVerificationState();
-      if (current?.verify || current?.unavailable) {
+      // 新拉起的常驻窗口还停在 about:blank：这时页面脚本不可读是正常的，
+      // 直接交给下面的 loadPage 打开搜索页；否则会被误判成「采集页面暂不可读」
+      // 而停在等待恢复里，直到整条指令超时。
+      const beforeUrl = String((view.webContents && view.webContents.getURL && view.webContents.getURL()) || "");
+      let current = beforeUrl && beforeUrl !== "about:blank" ? await readVerificationState() : null;
+      if (current && (current.verify || current.unavailable)) {
         current = await waitForVerificationIfNeeded(current);
         control.check();
       }
@@ -3445,6 +3541,11 @@ async function searchVideos(cmd) {
     }
     await wait(loadPage(view, url, 3200));
 
+    const preProbe = await wait(evaluate(view, `({ title: document.title || "", url: location.href })`, 6000)).catch(() => null);
+    if (preProbe && isVerificationTitle(preProbe.title)) {
+      const state = await waitForVerificationIfNeeded({ ...preProbe, verify: true });
+      if (state?.url && !state.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
+    }
     const filters=await applyLeadgenSearchFilters(view,cmd,wait);
     if(!filters.ok)return filters;
 
