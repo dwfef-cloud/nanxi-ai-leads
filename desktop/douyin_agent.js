@@ -415,66 +415,6 @@ const COMMENT_EXTRACT_JS = `(async () => {
   const browseStartedAt = Date.now();
   diag.browseTier = tierName + (railCount != null ? '@' + railCount : '@unknown');
   diag.browseBudgetS = tierBudgetS;
-  let lastCount = itemCount();
-  let still = 0;
-  let peak = lastCount;
-  let pauses = 0;
-  diag.itemsFirst = lastCount;
-  diag.scrollerCls = scroller ? String(scroller.className || "").slice(0, 60) : "";
-  // 人式翻阅（用户 2026-11-19 口径）：不是匀速电机式滚到底，而是
-  // 「滚一段 → 停下来看 → 再滚一段 → 再停」，看几屏之后停久一点。
-  // 步长和停顿都随机化，避免每轮节奏完全一模一样（那是最容易被识别成脚本的形态）。
-  for (let i = 0; i < scrollMaxRounds; i++) {
-    if (!scroller) break;
-    // 档位时间预算：到点就走，不再恋战（均值 20 秒左右的直接来源）
-    if (Date.now() - browseStartedAt > tierBudgetS * 1000) { diag.budgetStop = true; break; }
-    const step = jitter(480, 760);
-    try { scroller.scrollTop = Math.min(scroller.scrollTop + step, scroller.scrollHeight); } catch (e) {}
-    // 有的版本懒加载只监听 scroll（直接改 scrollTop 不会自动派发）
-    try { scroller.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (e) {}
-    await sleep(jitter(800, 1500));
-    // 视线被某条评论「停住」：高赞/有意思的内容会多看 1.5-3 秒（视线研究口径）
-    if (Math.random() < 0.2) { pauses += 1; await sleep(jitter(1500, 3000)); }
-    // 每滚三屏算「看了一段」：停下来多读一会，再继续往下
-    if ((i + 1) % 3 === 0) { pauses += 1; await sleep(jitter(2000, 3000)); }
-    // 追加内容时虚拟列表可能重建容器：每轮重新确认一次
-    if (!canScroll(scroller)) scroller = findScroller() || scroller;
-    const now = itemCount();
-    peak = Math.max(peak, now);
-    diag.scrolled = i + 1;
-    diag.scrollTop = scroller ? Math.round(scroller.scrollTop) : 0;
-    diag.scrollHeight = scroller ? scroller.scrollHeight : 0;
-    if (now >= stopItems) break;                  // 够本轮要的条数就停
-    if (now <= lastCount) { still += 1; } else { still = 0; }
-    lastCount = Math.max(lastCount, now);
-    if (still >= 2) break;                        // 连续两轮没有新增：已经到底
-  }
-  diag.itemsPeak = peak;
-  diag.readPauses = pauses;
-  // 「看得差不多了往上翻」：分几段退回顶部，不是一下跳上去。
-  // 主评输入框在面板顶部，上翻顺带把编辑器带回可见区 —— 之后才能留评论。
-  let backSteps = 0;
-  while (scroller && scroller.scrollTop > restoreTop + 12 && backSteps < 14) {
-    backSteps += 1;
-    try { scroller.scrollTop = Math.max(restoreTop, scroller.scrollTop - jitter(560, 900)); } catch (e) {}
-    try { scroller.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (e) {}
-    await sleep(jitter(380, 650));
-  }
-  if (scroller) { try { scroller.scrollTop = restoreTop; } catch (e) {} await sleep(jitter(220, 420)); }
-  diag.backSteps = backSteps;
-  diag.videoTop = Math.round(videoTop);
-  diag.commentTop = Math.round(commentTop);
-  diag.restoredTop = scroller ? Math.round(scroller.scrollTop) : null;
-
-  // 3) 抓评论项：优先 data-e2e 精确项，抓不到内容再退 class 模糊项
-  const e2eItems = Array.from(document.querySelectorAll('[data-e2e="comment-item"]'));
-  const fuzzyItems = Array.from(document.querySelectorAll(
-      'div[class*="comment-item"]:not([class*="avatar"]), div[class*="CommentItem"]'));
-  diag.selectors['[data-e2e="comment-item"]'] = e2eItems.length;
-  diag.selectors['div[class*="comment-item"]'] = fuzzyItems.length;
-  diag.selectors['[data-e2e="comment-level-1"]'] =
-      document.querySelectorAll('[data-e2e="comment-level-1"]').length;
-
   // ⚠️ 提取口径取自交付包 douyin_automation_pkg/core.py（2026-09-09 真机修正）：
   //    抖音改版后行首可能是 '...'，直接取第一个非空行会把内容全部提成占位符。
   //    规则：优先内容元素 → 回退取「剔掉昵称/UI 词/时间/纯数字后最长的一行」。
@@ -588,11 +528,98 @@ const COMMENT_EXTRACT_JS = `(async () => {
     return out;
   };
 
-  let comments = extract(e2eItems);
+  // 2026-12-19 真机：抖音评论区改为虚拟滚动，滚出视口的 comment-item 会被销毁回收，
+  // 旧的「滚动结束后只 extract 当前 DOM」只能读到回顶后残留的首屏 7 条；吞评检测
+  // 按 limit=60 核对样本，7 条里没命中就误判「疑似吞评」。改为每滚一屏就把当前
+  // 可见评论 extract 后并入累积 Map（按 commentId / 昵称+正文去重），最后返回全量。
+  const harvested = new Map();
+  const harvestKey = (c) => (c.commentId ? 'id:' + c.commentId
+                              : 'tx:' + c.nickname + '|' + c.text);
+  const harvest = () => {
+    const nodes = Array.from(document.querySelectorAll('[data-e2e="comment-item"]'));
+    let added = 0;
+    for (const c of extract(nodes)) {
+      const k = harvestKey(c);
+      if (!harvested.has(k)) { harvested.set(k, c); added += 1; }
+    }
+    return added;
+  };
+  let lastCount = itemCount();
+  let still = 0;
+  let peak = lastCount;
+  let pauses = 0;
+  diag.itemsFirst = lastCount;
+  diag.scrollerCls = scroller ? String(scroller.className || "").slice(0, 60) : "";
+  harvest();  // 首屏评论一旦滚起来就被回收，先收一次
+  // 人式翻阅（用户 2026-11-19 口径）：不是匀速电机式滚到底，而是
+  // 「滚一段 → 停下来看 → 再滚一段 → 再停」，看几屏之后停久一点。
+  // 步长和停顿都随机化，避免每轮节奏完全一模一样（那是最容易被识别成脚本的形态）。
+  for (let i = 0; i < scrollMaxRounds; i++) {
+    if (!scroller) break;
+    // 档位时间预算：到点就走，不再恋战（均值 20 秒左右的直接来源）
+    if (Date.now() - browseStartedAt > tierBudgetS * 1000) { diag.budgetStop = true; break; }
+    const step = jitter(480, 760);
+    try { scroller.scrollTop = Math.min(scroller.scrollTop + step, scroller.scrollHeight); } catch (e) {}
+    // 有的版本懒加载只监听 scroll（直接改 scrollTop 不会自动派发）
+    try { scroller.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (e) {}
+    await sleep(jitter(800, 1500));
+    // 视线被某条评论「停住」：高赞/有意思的内容会多看 1.5-3 秒（视线研究口径）
+    if (Math.random() < 0.2) { pauses += 1; await sleep(jitter(1500, 3000)); }
+    // 每滚三屏算「看了一段」：停下来多读一会，再继续往下
+    if ((i + 1) % 3 === 0) { pauses += 1; await sleep(jitter(2000, 3000)); }
+    // 追加内容时虚拟列表可能重建容器：每轮重新确认一次
+    if (!canScroll(scroller)) scroller = findScroller() || scroller;
+    // 每屏都把当前可见评论并入累积集（必须在回翻顶部前抓，回收前留住）。
+    // 虚拟列表下 itemCount() 是「当前视口残留数」会恒定在 7-8 条，用它判增长
+    // 会连续两轮 still 提前退出；改看累积去重数是否还在涨。
+    const added = harvest();
+    const now = harvested.size;
+    peak = Math.max(peak, now);
+    diag.scrolled = i + 1;
+    diag.scrollTop = scroller ? Math.round(scroller.scrollTop) : 0;
+    diag.scrollHeight = scroller ? scroller.scrollHeight : 0;
+    diag.accumulated = now;
+    if (now >= stopItems) break;                  // 累积够本轮要的条数就停
+    if (added === 0) { still += 1; } else { still = 0; }
+    lastCount = Math.max(lastCount, now);
+    if (still >= 3) break;                        // 连续三轮没有新评论：真到底了
+  }
+  diag.itemsPeak = peak;
+  diag.readPauses = pauses;
+  // 「看得差不多了往上翻」：分几段退回顶部，不是一下跳上去。
+  // 主评输入框在面板顶部，上翻顺带把编辑器带回可见区 —— 之后才能留评论。
+  let backSteps = 0;
+  while (scroller && scroller.scrollTop > restoreTop + 12 && backSteps < 14) {
+    backSteps += 1;
+    try { scroller.scrollTop = Math.max(restoreTop, scroller.scrollTop - jitter(560, 900)); } catch (e) {}
+    try { scroller.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (e) {}
+    await sleep(jitter(380, 650));
+  }
+  if (scroller) { try { scroller.scrollTop = restoreTop; } catch (e) {} await sleep(jitter(220, 420)); }
+  diag.backSteps = backSteps;
+  diag.videoTop = Math.round(videoTop);
+  diag.commentTop = Math.round(commentTop);
+  diag.restoredTop = scroller ? Math.round(scroller.scrollTop) : null;
+
+  // 3) 抓评论项：优先 data-e2e 精确项，抓不到内容再退 class 模糊项
+  const e2eItems = Array.from(document.querySelectorAll('[data-e2e="comment-item"]'));
+  const fuzzyItems = Array.from(document.querySelectorAll(
+      'div[class*="comment-item"]:not([class*="avatar"]), div[class*="CommentItem"]'));
+  diag.selectors['[data-e2e="comment-item"]'] = e2eItems.length;
+  diag.selectors['div[class*="comment-item"]'] = fuzzyItems.length;
+  diag.selectors['[data-e2e="comment-level-1"]'] =
+      document.querySelectorAll('[data-e2e="comment-level-1"]').length;
+
+
+  // 回顶后当前视口的评论再并入一次（去重），然后返回整轮累积的全量。
+  harvest();
+  let comments = Array.from(harvested.values()).slice(0, __COMMENT_EXTRACT_CAP__);
+  // 累积集为空：说明 e2e 项都没解析出正文，退回 class 模糊布局再试一次。
   if (!comments.length) {
     comments = extract(fuzzyItems.length ? fuzzyItems
                      : (list ? Array.from(list.children).slice(0, 40) : []));
   }
+  diag.accumulated = harvested.size;
   const nodes = e2eItems.length ? e2eItems : fuzzyItems;
 
   const loginWall = !!document.querySelector('#login-pannel, [data-e2e="login-guide"], .login-mask');
