@@ -13,7 +13,9 @@ function createCommentLikeLauncher(io) {
       const selected = await io.preview(taskId);
       if (selected.taskId !== taskId || !Array.isArray(selected.targets) ||
           selected.targets.length < 1 || selected.targets.length > 100 ||
-          selected.attempts !== selected.targets.length || selected.targetCount !== selected.targets.length || !selected.binding)
+          !Array.isArray(selected.accounts) || selected.accounts.length < 1 || selected.accounts.length > 20 ||
+          selected.attempts !== selected.targetCount || selected.targetCount < 1 ||
+          selected.targetCount !== selected.accounts.length * selected.targets.length || !selected.binding)
         throw Error('无法核对真实评论，请重新读取并选择');
       if ((await io.runtime()).taskIds?.length) throw Error('任务状态已改变，请先停止正在执行的任务');
       const file = await io.prepare(taskId, selected.binding);
