@@ -25,6 +25,7 @@ from app.execution.write_safety import WriteResult, WriteStatus
 
 STATUSES = ("simulated_success", "success", "already_liked", "not_found", "failed", "skipped", "uncertain")
 TERMINAL = {"completed", "stopped", "failed", "interrupted"}
+MAX_ACCOUNTS = 30
 _SERVICES = {}
 _SERVICES_LOCK = threading.Lock()
 
@@ -332,8 +333,8 @@ class CommentLikeService:
         if not is_like_record(record):
             raise ValueError("这不是评论点赞任务")
         accounts = cfg.get("selectedAccounts")
-        if not isinstance(accounts, list) or not accounts or len(accounts) > 20:
-            raise ValueError("请选择1–20个执行账号")
+        if not isinstance(accounts, list) or not accounts or len(accounts) > MAX_ACCOUNTS:
+            raise ValueError(f"请选择1–{MAX_ACCOUNTS}个执行账号")
         accounts = list(dict.fromkeys(map(str, accounts)))
         known = self.accounts()
         if any(a not in known or known[a].get("platform", "douyin") != "douyin" for a in accounts):
@@ -477,8 +478,8 @@ class CommentLikeService:
         from app.runtime import browser, registry
         if not self.live_status()["available"]:
             raise ValueError("真实点赞未授权；需先完成指定账号和完整评论清单的本地确认")
-        if not 1 <= len(plan["accounts"]) <= 20 or not 1 <= len(plan["targets"]) <= 100:
-            raise ValueError("真机批量每次需1–20个账号和1–100条评论")
+        if not 1 <= len(plan["accounts"]) <= MAX_ACCOUNTS or not 1 <= len(plan["targets"]) <= 100:
+            raise ValueError(f"真机批量每次需1–{MAX_ACCOUNTS}个账号和1–100条评论")
         names = self.accounts()
         _, slices = self._scope_slices()
         by_account = {str(s.get("accountId")): s for s in slices}

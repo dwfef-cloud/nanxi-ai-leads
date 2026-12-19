@@ -1,7 +1,7 @@
 """Prepare a local acceptance scope from a saved task and real reader cache.
 
 Does not start a task or contact the platform. Never prints the signing secret.
-Supports 1–20 execution accounts, 1–100 comments per task, local historical
+Supports 1–30 execution accounts, 1–100 comments per task, local historical
 comments and manually added / reader-selected comments.
 """
 import argparse
@@ -15,8 +15,8 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.comment_likes import (account_aliases, local_candidate_items,  # noqa: E402
-                               normalized, video_url)
+from app.comment_likes import (MAX_ACCOUNTS, account_aliases,  # noqa: E402
+                               local_candidate_items, normalized, video_url)
 
 
 def _target_key(video, author, content):
@@ -69,8 +69,8 @@ def preview(db, task_id, *, check_history=False):
         if not isinstance(accounts, list) or not accounts:
             raise ValueError("请先选择至少一个抖音执行账号")
         accounts = list(dict.fromkeys(map(str, accounts)))
-        if len(accounts) > 20:
-            raise ValueError("单次最多选择20个执行账号")
+        if len(accounts) > MAX_ACCOUNTS:
+            raise ValueError(f"单次最多选择{MAX_ACCOUNTS}个执行账号")
         account_rows = {}
         for account_id in accounts:
             row = con.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()

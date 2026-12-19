@@ -552,6 +552,16 @@ def test_canonical_identity_and_validation(svc):
     assert not likes.is_like_record({"configSnapshot": {"sourceTypes": "comment_like"}})
 
 
+def test_account_cap_is_thirty(svc):
+    ids = [f"u{n:02d}" for n in range(31)]
+    with svc.connect() as con:
+        con.executemany("INSERT INTO accounts(id,nickname,platform) VALUES(?,?,?)",
+                        [(i, f"账号{n}", "douyin") for n, i in enumerate(ids)])
+    assert len(svc.validate(record(svc, accounts=ids[:30]))["accounts"]) == 30
+    with pytest.raises(ValueError, match="30"):
+        svc.validate(record(svc, accounts=ids[:31]))
+
+
 def test_local_candidates_only_confirmed_same_account_with_pagination(svc):
     with svc.connect() as con:
         con.executemany("INSERT INTO live_action_results(action,status,created_ms,account_id,url,text) VALUES(?,?,?,?,?,?)",
