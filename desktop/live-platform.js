@@ -96,7 +96,10 @@ function scopeFor(command, file = scopeFile(command)) {
     }
     if (typeof scope.secret !== 'string' || scope.secret.length < 32 ||
         typeof scope.expiresAt !== 'number' || !Number.isFinite(scope.expiresAt) || scope.expiresAt * 1000 <= Date.now() ||
-        !Number.isSafeInteger(command.deadlineAt) || command.deadlineAt <= Date.now() || command.deadlineAt > Date.now()+110000 ||
+        // 写命令有效期放宽到 8 分钟（上限留 10s 余量），与后端 signed_command 的
+        // 480000 配套：多账号并发排队实测 >105s，原 110000 会把排队的评论命令判过期
+        // → live_writes_disabled（2026-12-20 真机踩过，7 账号并发全部发不出主评）。
+        !Number.isSafeInteger(command.deadlineAt) || command.deadlineAt <= Date.now() || command.deadlineAt > Date.now()+490000 ||
         scope.accountId !== command.accountId || scope.leadgenTaskId !== command.leadgenTaskId ||
         scope.scopeId !== command.scopeId || !scope.nickname ||
         !Array.isArray(scope.videoUrls) ||

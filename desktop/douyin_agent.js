@@ -2094,6 +2094,12 @@ async function withView(waitMs, fn, accountId) {
     return await fn(view);
   } finally {
     liveViews.delete(view);
+    // 指令结束（含超时/手动停止）后无条件收回 parking：验证弹窗可能中途把独立窗
+    // 弹到前台、而 finally 里的 hideQuiet 因为 owner 被大屏抢走不会 hide。
+    // 兜底清掉白壳/置顶/标记，避免「执行页没隐藏、一直卡在屏幕上」（2026-12-20）。
+    if (typeof view.forceHideParking === "function") {
+      try { view.forceHideParking(); } catch (_) {}
+    }
   }
 }
 

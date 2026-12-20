@@ -20,6 +20,10 @@ function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferenc
   let owner = null, destroyed = false;
   // showForCheck 临时置顶的记账：核验过了要立刻还回去，不能一直挡着用户。
   let topmostForCheck = false;
+  // 执行器为「人工验证」把页面弹到 parking 前台时置位。大屏的 attachAuto 每 400ms
+  // 会把 surface 抢回主窗；不认这个标志就会把验证页从独立窗拽回大屏，独立窗变白壳、
+  // 用户又没法在合适的位置过验证（2026-12-20 客户机现象）。验证结束/指令结束时清除。
+  let poppedForVerify = false;
   let hostBounds={x:0,y:0,width:1280,height:900},mode='page',preferredZoom=1,probing=false,revision=0;
   let presentation={mode:'page',reason:'full_page'};
   let refreshTimer;
@@ -119,6 +123,25 @@ function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferenc
     isShown:()=>{if(!owner||owner.isDestroyed())return false;
       try{return owner.isVisible() && owner.getOpacity() > 0.01;}catch(_){return false;}},
     isDestroyed:()=>destroyed || wc.isDestroyed(),
+    // 执行器是否正把本页弹到独立窗等人验证。main.js 的 attachAuto 据此跳过抢回。
+    isPoppedForVerify:()=>poppedForVerify,
+    // 无条件把 parking 收回隐藏态：不管 owner 是谁、opacity/置顶/任务栏如何，
+    // 都还原。指令 finally 用它兜底，避免验证弹窗/白壳残留（2026-12-20）。
+    forceHideParking:()=>{
+      if(destroyed)return;
+      poppedForVerify=false;
+      try{
+        if(topmostForCheck){topmostForCheck=false;if(owner&&!owner.isDestroyed())owner.setAlwaysOnTop(false);}
+      }catch(_){}
+      try{
+        if(!parking.isDestroyed()){
+          parking.hide();
+          parking.setOpacity(1);
+          parking.setSkipTaskbar(true);
+          if(parking.__homeBounds){parking.setBounds(parking.__homeBounds);parking.__homeBounds=null;}
+        }
+      }catch(_){}
+    },
     // Input coordinates are relative to the full webContents, not the crop.
     getContentBounds:()=>page.getBounds(),
     loadURL:url=>wc.loadURL(url),
@@ -134,7 +157,8 @@ function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferenc
         parking.show();
         parking.focus();
         wc.focus();
-        return parking.isVisible();
+        poppedForVerify=parking.isVisible();
+        return poppedForVerify;
       }catch(_){return false;}
     },
     show:()=>{

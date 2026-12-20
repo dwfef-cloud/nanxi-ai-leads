@@ -25,6 +25,14 @@ DEEP_FETCH_CAP = 240
 # 喜欢列表 / 话题页是瀑布流网格，没有逐条切换的控件，仍走「先抓清单再逐条打开」。
 FEED_SOURCES = {"recommend", "follow"}
 RECOVERY_BACKOFF = (1, 2, 5, 10, 20, 30)
+# 壳回传超时/验证拦截这类失败，每轮都要等满 180s 才知道没结果；沿用 1s 首档退避
+# 只会在同一堵墙上反复撞、把日志刷屏。这类失败单独用更长的退避，并给可操作提示。
+STALL_BACKOFF = (5, 10, 20, 30, 60, 60)
+
+
+def _is_shell_stall(reason) -> bool:
+    text = str(reason or "")
+    return any(k in text for k in ("超时", "卡住", "验证", "壳可能已被关闭", "timeout"))
 # AI 生成连续失败阈值：单条失败只跳过该视频（模型偶发 5xx/被 WAF 拦一下很常见），
 # 连续这么多条都失败就说明模型侧真的不可用，继续刷只会白白耗掉整轮时间。
 GENERATION_FAIL_LIMIT = 3
@@ -198,9 +206,13 @@ def run(ctx, scope):
                             retries[keyword] += 1
                             reason = (str(result.get("error") or result.get("note") or "未找到新的可执行视频")
                                       if isinstance(result, dict) else "搜索命令无响应")
-                            delay = RECOVERY_BACKOFF[min(retries[keyword] - 1, len(RECOVERY_BACKOFF) - 1)]
+                            stalled = _is_shell_stall(reason)
+                            backoff = STALL_BACKOFF if stalled else RECOVERY_BACKOFF
+                            delay = backoff[min(retries[keyword] - 1, len(backoff) - 1)]
+                            hint = ("；执行页已收回，若为安全验证请在独立采集窗完成验证后任务自动继续"
+                                    if stalled else "")
                             runner._log(ctx, f"关键词「{keyword}」暂时没有新的可执行视频（{reason}）；"
-                                             f"目标未完成，{delay} 秒后继续搜索", "warning")
+                                             f"目标未完成，{delay} 秒后继续搜索{hint}", "warning")
                             if not _wait_active(ctx, delay,
                                                 next_action=f"重新搜索关键词「{keyword}」"):
                                 return

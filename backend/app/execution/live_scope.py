@@ -294,7 +294,11 @@ def signed_command(action: str, *, account_id: str, task_id: str, video_url: str
                   "share-profile", "share-comment"}:
         cmd.update(commentAuthor=comment_author, recipientId=recipient_id)
     cmd.update(extras)
-    cmd["deadlineAt"] = int(deadline_at if deadline_at is not None else time.time() * 1000 + 105000)
+    # 写命令的有效期必须覆盖「多账号并发排队」的最坏等待：签发出去后，命令要在
+    # /desktop/command 队列里等同账号上一条指令跑完才被取走，7 账号并发 + AI 研判
+    # 实测排队可超 105s，导致壳侧 scopeFor 判 deadlineAt 过期 → live_writes_disabled。
+    # 放宽到 8 分钟（与壳侧 scopeFor / command_allowed 的 490000 上限配套；留 10s 余量）。
+    cmd["deadlineAt"] = int(deadline_at if deadline_at is not None else time.time() * 1000 + 480000)
     cmd["acceptanceSignature"] = hmac.new(scope["secret"].encode(),
                                           _canonical(cmd).encode(), hashlib.sha256).hexdigest()
     # 把作用域文件位置一并给壳：监控作用域按「任务+账号」命名，壳没法靠账号哈希推导出来，
@@ -319,7 +323,7 @@ def command_allowed(cmd: dict, account_id: str = "") -> bool:
                                   extras={k: cmd[k] for k in EXTRA_FIELDS if k in cmd},
                                   deadline_at=int(cmd.get("deadlineAt") or 0))
         return ((not account_id or cmd.get("accountId") == account_id)
-                and 0 < expected["deadlineAt"] - time.time() * 1000 <= 110000
+                and 0 < expected["deadlineAt"] - time.time() * 1000 <= 490000
                 and cmd.get("scopeId") == expected["scopeId"]
                 and hmac.compare_digest(str(cmd.get("acceptanceSignature") or ""),
                                         expected["acceptanceSignature"]))

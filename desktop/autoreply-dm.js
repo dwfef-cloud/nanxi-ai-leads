@@ -51,7 +51,7 @@ function readScope(command) {
     if (scope.mode !== "monitor") return null;
     if (!Number.isInteger(scope.actions && scope.actions[ACTION]) || scope.actions[ACTION] < 1) return null;
     if (!Number.isSafeInteger(command.deadlineAt) || command.deadlineAt <= now
-        || command.deadlineAt > now + 110000) return null;
+        || command.deadlineAt > now + 490000) return null;
     const signature = crypto.createHmac("sha256", scope.secret)
       .update(JSON.stringify(FIELDS.map((key) => String(command[key] || "")))).digest("hex");
     const supplied = String(command.acceptanceSignature || "");

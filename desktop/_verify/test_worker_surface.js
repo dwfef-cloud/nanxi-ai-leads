@@ -8,6 +8,7 @@ class Host extends EventEmitter {
   constructor(options={}){super();this.options=options;this.children=[];this.size=[1280,900];this.dead=false;this.visible=!!options.show;this.opacity=1;this.contentView=new NativeView();}
   isDestroyed(){return this.dead;}isVisible(){return this.visible;}isMinimized(){return false;}
   setContentSize(w,h){this.size=[w,h];this.emit('resize');}getContentSize(){return this.size;}
+  setMenuBarVisibility(){}setAlwaysOnTop(){}moveTop(){}restore(){}setBounds(b){this.homeBounds={...b};}getBounds(){return this.homeBounds||{x:0,y:0,width:1280,height:900};}
   setSkipTaskbar(){}setOpacity(value){this.opacity=value;}getOpacity(){return this.opacity;}hide(){this.visible=false;}show(){this.visible=true;}focus(){}destroy(){this.dead=true;}
 }
 class NativeView {
@@ -161,6 +162,22 @@ test('destroy also releases a host after the page has already closed',()=>{
   class SavedHost extends Host{constructor(options){super(options);hosts.push(this);}}
   const surface=createWorkerSurface({BrowserWindow:SavedHost,WebContentsView:Page,View:NativeView,webPreferences:{}}),parking=hosts[0];surface.webContents.close();surface.destroy();
   assert.equal(parking.dead,true);surface.destroy();
+});
+test('verification pop is flagged and forceHideParking fully hides it regardless of host',()=>{
+  const hosts=[];
+  class SavedHost extends Host{constructor(options){super(options);hosts.push(this);}}
+  const surface=createWorkerSurface({BrowserWindow:SavedHost,WebContentsView:Page,View:NativeView,webPreferences:{}}),parking=hosts[0];
+  assert.equal(surface.isPoppedForVerify(),false);
+  assert.equal(surface.showForVerification(),true);
+  assert.equal(surface.isPoppedForVerify(),true);
+  assert.equal(parking.visible,true);assert.equal(parking.opacity,1);
+  // 模拟大屏把宿主抢回主窗：owner 已不是 parking，旧的 hideQuiet 不会 hide。
+  const dashboard=new Host({show:true});surface.attachTo(dashboard);
+  surface.forceHideParking();
+  assert.equal(surface.isPoppedForVerify(),false);
+  assert.equal(parking.visible,false);
+  assert.equal(parking.opacity,1);
+  surface.destroy();
 });
 test('native readiness rejects hidden, stale, detached, loading and changed pages',async()=>{
   for(const mode of ['ready','hidden','stale','detached','loading','navigated','unpainted']){

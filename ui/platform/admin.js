@@ -7,10 +7,20 @@
     token: "", section: "overview", data: {}, free: false,
     counts: { codes: 0, pendingOrders: 0 },
     codeSel: {}, codeFilter: "all", codeQuery: "", codePlan: "all",
+    alsFilter: "all", alsQuery: "", alsPlan: "all", alsFocusSearch: false,
     userQuery: "", orderFilter: "all", billingTab: "packages",
     focusSearch: false
   };
   try { A.token = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { /* ignore */ }
+  /* 免密链接：……/admin.html#token=<令牌>。hash 不会发到服务器；读到后立即存本地并抹掉地址栏，下次直接进 */
+  try {
+    var hm = /[#&]token=([A-Za-z0-9_\-]{20,})/.exec(window.location.hash || "");
+    if (hm) {
+      A.token = hm[1];
+      try { localStorage.setItem(TOKEN_KEY, A.token); } catch (e2) { /* ignore */ }
+      try { history.replaceState(null, "", window.location.pathname + window.location.search); } catch (e3) { window.location.hash = ""; }
+    }
+  } catch (e) { /* ignore */ }
 
   function $(s, r) { return (r || document).querySelector(s); }
   function $$(s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); }
@@ -44,6 +54,7 @@
   var IC = {
     grid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
     key: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 4l3 3M18.5 6.5L21 9"/></svg>',
+    shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 3v6c0 5-3.4 8.3-8 9.5C7.4 20.3 4 17 4 12V6z"/><path d="M9 12l2 2 4-4"/></svg>',
     users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.7-3.6 3.2-5.5 6.5-5.5s5.8 1.9 6.5 5.5"/><path d="M16 5.2a3.5 3.5 0 010 6.6M18 14.8c2 .7 3.3 2.5 3.7 5.2"/></svg>',
     receipt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/></svg>',
     box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 8L12 3.5 20.5 8v8L12 20.5 3.5 16z"/><path d="M3.5 8L12 12.5 20.5 8M12 12.5v8"/></svg>',
@@ -75,6 +86,14 @@
     if (s === "used") return '<span class="badge b-used"><span class="d"></span>已激活</span>';
     return '<span class="badge b-disabled"><span class="d"></span>已停用</span>';
   }
+  function alsStatusBadge(s) {
+    if (s === "unused") return '<span class="badge b-unused"><span class="d"></span>未使用</span>';
+    if (s === "active") return '<span class="badge b-used"><span class="d"></span>已激活</span>';
+    if (s === "expired") return '<span class="badge b-disabled"><span class="d"></span>已过期</span>';
+    if (s === "revoked") return '<span class="badge b-disabled"><span class="d"></span>已吊销</span>';
+    if (s === "suspended") return '<span class="badge b-plan-basic"><span class="d"></span>已暂停</span>';
+    return '<span class="badge b-disabled"><span class="d"></span>' + esc(s || "—") + '</span>';
+  }
   function copyCode(code) {
     var done = function () { toast("已复制 " + code); };
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(code).then(done).catch(function () { prompt("复制", code); });
@@ -88,16 +107,25 @@
   }
 
   /* ---------- 本机免密登录：后端仅放行本机回环直连（或 ADMIN_FREE_LOGIN=1），失败则回退口令登录 ---------- */
+  /* 本地后端刚启动时可能还没就绪：对网络错误/网关错误重试约 12 秒，避免直接掉到口令登录页 */
   async function autoLogin() {
-    try {
-      var res = await fetch("/admin/api/auto-login", { method: "POST", headers: { "X-Admin-Auto": "1" } });
-      if (!res.ok) return "";
-      var d = await res.json();
-      if (!d || !d.token) return "";
-      A.token = d.token; A.free = true;
-      try { localStorage.setItem(TOKEN_KEY, A.token); } catch (e) { /* ignore */ }
-      return A.token;
-    } catch (e) { return ""; }
+    A.autoDenied = false;
+    for (var i = 0; i < 12; i++) {
+      try {
+        var res = await fetch("/admin/api/auto-login", { method: "POST", headers: { "X-Admin-Auto": "1" } });
+        if (res.ok) {
+          var d = await res.json();
+          if (!d || !d.token) return "";
+          A.token = d.token; A.free = true;
+          try { localStorage.setItem(TOKEN_KEY, A.token); } catch (e) { /* ignore */ }
+          return A.token;
+        }
+        if (res.status === 403) { A.autoDenied = true; return ""; }
+        if (res.status !== 502 && res.status !== 503 && res.status !== 504) return "";
+      } catch (e) { /* 本地服务尚未就绪，稍后重试 */ }
+      await new Promise(function (r) { setTimeout(r, 1000); });
+    }
+    return "";
   }
 
   async function rawFetch(url, opts, retried) {
@@ -129,6 +157,9 @@
   function clearToken() { A.token = ""; try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ } }
 
   /* ---------------- 登录 ---------------- */
+  function waitingCard(text) {
+    return '<div class="adm-login"><div class="card" style="text-align:center;padding:30px 22px"><div class="tiny muted">' + esc(text) + '</div></div></div>';
+  }
   function renderLogin(msg) {
     closeDrawerDom(); closeConfirm();
     $("#admRoot").innerHTML =
@@ -156,7 +187,7 @@
   /* ---------------- 外壳 ---------------- */
   var NAV = [
     { group: "工作台", items: [["overview", "概览", "grid"]] },
-    { group: "客户运营", items: [["codes", "激活码", "key"], ["users", "用户与余额", "users"], ["orders", "充值订单", "receipt"]] },
+    { group: "客户运营", items: [["codes", "激活码", "key"], ["als", "ALS 授权码", "shield"], ["users", "用户与余额", "users"], ["orders", "充值订单", "receipt"]] },
     { group: "商品与计费", items: [["billing", "充值与卡密", "box"], ["prices", "价目表", "tag"]] },
     { group: "系统设置", items: [["upstream", "上游账户", "cloud"], ["settings", "收款与门户", "settings"]] }
   ];
@@ -214,7 +245,7 @@
     var view = $("#view"); if (!view) return;
     view.innerHTML = '<div class="empty">加载中…</div>';
     var fn = {
-      overview: loadOverview, codes: loadCodes, users: loadUsers, orders: loadOrders,
+      overview: loadOverview, codes: loadCodes, als: loadAls, users: loadUsers, orders: loadOrders,
       billing: loadBilling, prices: loadPrices, upstream: loadUpstream, settings: loadSettings
     }[A.section];
     window.scrollTo(0, 0);
@@ -472,6 +503,175 @@
     (A.data.codes || []).forEach(function (r) { if (A.codeSel[r.code]) out.push(r.code); });
     return out;
   }
+  /* ======================= ALS 授权码（发行方密钥） =======================
+     与「激活码」(HS- 平台账号码) 是两套体系：ALS 授权码填在软件「授权中心」框，
+     走 admin_console.db，离线/在线校验。这里复用运营后台统一管理签发。 */
+  function alsCounts() {
+    var rows = A.data.als || [];
+    return {
+      all: rows.length,
+      unused: rows.filter(function (r) { return r.status === "unused"; }).length,
+      active: rows.filter(function (r) { return r.status === "active"; }).length,
+      other: rows.filter(function (r) { return ["unused", "active"].indexOf(r.status) < 0; }).length
+    };
+  }
+  function filteredAls() {
+    var rows = A.data.als || [];
+    var f = A.alsFilter || "all";
+    var q = (A.alsQuery || "").toLowerCase();
+    var p = A.alsPlan || "all";
+    return rows.filter(function (r) {
+      if (f === "unused" && r.status !== "unused") return false;
+      if (f === "active" && r.status !== "active") return false;
+      if (f === "other" && ["unused", "active"].indexOf(r.status) >= 0) return false;
+      if (p !== "all" && r.plan !== p) return false;
+      if (q && [r.code, r.note, r.customerName, r.customerContact, r.boundMachine].join(" ").toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+  }
+  async function loadAls() {
+    var d = await adm("/als-licenses");
+    A.data.als = d.items || [];
+    renderAlsView();
+    if (A.alsFocusSearch) {
+      A.alsFocusSearch = false;
+      var si = $("#alsSearch"); if (si) si.focus();
+    }
+  }
+  function renderAlsView() {
+    var c = alsCounts();
+    $("#view").innerHTML =
+      '<div class="page-head">' +
+        '<div><h1>ALS 授权码</h1><div class="desc">发行方密钥，填入软件「授权中心」框即可激活。与「激活码」不同：激活码是平台账号（HS-），ALS 是软件授权码。</div></div>' +
+        '<div class="actions">' +
+          '<button type="button" class="btn ghost sm" data-aa="reload">' + IC.refresh + ' 刷新</button>' +
+          '<button type="button" class="btn" data-aa="open-create-als">' + IC.plus + ' 生成授权码</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="stat-strip" id="alsStats"></div>' +
+      '<div class="card card-pad">' +
+        '<div class="toolbar" style="margin-bottom:14px">' +
+          '<div class="seg" id="alsSeg">' +
+            '<button type="button" data-af="all" class="' + (A.alsFilter === "all" ? "on" : "") + '">全部 <span class="c">' + c.all + '</span></button>' +
+            '<button type="button" data-af="unused" class="' + (A.alsFilter === "unused" ? "on" : "") + '">未使用 <span class="c">' + c.unused + '</span></button>' +
+            '<button type="button" data-af="active" class="' + (A.alsFilter === "active" ? "on" : "") + '">已激活 <span class="c">' + c.active + '</span></button>' +
+            '<button type="button" data-af="other" class="' + (A.alsFilter === "other" ? "on" : "") + '">其他 <span class="c">' + c.other + '</span></button>' +
+          '</div>' +
+          '<span class="sp"></span>' +
+          '<div class="search-in">' + IC.search + '<input class="input" id="alsSearch" placeholder="搜索授权码 / 备注 / 客户 / 机器" value="' + esc(A.alsQuery || "") + '"></div>' +
+          '<select class="input" id="alsPlanFilter" style="width:118px;height:36px">' +
+            '<option value="all"' + (A.alsPlan === "all" ? " selected" : "") + '>全部版本</option>' +
+            Object.keys(PLAN_META).map(function (k) {
+              return '<option value="' + k + '"' + (A.alsPlan === k ? " selected" : "") + '>' + PLAN_META[k].label + '</option>';
+            }).join("") +
+          '</select>' +
+        '</div>' +
+        '<div class="table-wrap">' +
+          '<table class="tbl">' +
+            '<thead><tr><th style="width:210px">授权码</th><th>版本</th><th>状态</th><th>客户</th><th>绑定机器</th><th>到期</th><th>备注</th><th class="right">操作</th></tr></thead>' +
+            '<tbody id="alsRows"></tbody>' +
+          '</table>' +
+        '</div>' +
+      '</div>';
+    renderAlsRows();
+  }
+  function renderAlsRows() {
+    var rows = filteredAls();
+    var c = alsCounts();
+    var stats = $("#alsStats");
+    if (stats) {
+      stats.innerHTML =
+        '<div class="mini-stat"><div class="ic" style="background:var(--accent-soft);color:var(--accent-2)">' + IC.shield + '</div><div><div class="n">' + c.all + '</div><div class="l">全部授权码</div></div></div>' +
+        '<div class="mini-stat"><div class="ic" style="background:var(--green-soft);color:var(--green)"><span class="plan-item-dot" style="width:9px;height:9px;background:var(--green)"></span></div><div><div class="n">' + c.unused + '</div><div class="l">未使用</div></div></div>' +
+        '<div class="mini-stat"><div class="ic" style="background:var(--accent-soft);color:#a9c9ff"><span class="plan-item-dot" style="width:9px;height:9px;background:#5d9bff"></span></div><div><div class="n">' + c.active + '</div><div class="l">已激活</div></div></div>' +
+        '<div class="mini-stat"><div class="ic" style="background:rgba(143,169,201,.1);color:var(--ink-3)"><span class="plan-item-dot" style="width:9px;height:9px;background:#7488a3"></span></div><div><div class="n">' + c.other + '</div><div class="l">其他</div></div></div>';
+    }
+    var seg = $("#alsSeg");
+    if (seg) {
+      $$("button[data-af]", seg).forEach(function (b) {
+        b.classList.toggle("on", b.getAttribute("data-af") === (A.alsFilter || "all"));
+      });
+    }
+    var tb = $("#alsRows");
+    if (!tb) return;
+    if (!rows.length) {
+      tb.innerHTML = '<tr><td colspan="8"><div class="empty">' + ((A.data.als || []).length ? "没有符合条件的授权码" : "还没有授权码，点击右上角「生成授权码」") + '</div></td></tr>';
+      return;
+    }
+    tb.innerHTML = rows.map(function (r) {
+      var exp = r.expiresAt ? fmtTime(r.expiresAt).split(" ")[0] : '<span class="muted">永久</span>';
+      if (r.daysLeft !== null && r.daysLeft !== undefined && r.daysLeft < 30) exp += '<div class="tiny" style="color:var(--amber,#e0a536)">剩 ' + r.daysLeft + ' 天</div>';
+      return '<tr>' +
+        '<td><span class="code">' + esc(r.code) + '<button type="button" class="copy-ic" data-copy="' + esc(r.code) + '" title="复制">' + IC.copy + '</button></span></td>' +
+        '<td>' + planBadge(r.plan) + '</td>' +
+        '<td>' + alsStatusBadge(r.status) + '</td>' +
+        '<td>' + (r.customerName ? esc(r.customerName) : '<span class="muted">—</span>') + '</td>' +
+        '<td>' + (r.boundMachine ? '<span class="code" style="font-size:11px">' + esc(r.boundMachine) + '</span>' : '<span class="muted">—</span>') + '</td>' +
+        '<td>' + exp + '</td>' +
+        '<td>' + (r.note ? esc(r.note) : '<span class="muted">—</span>') + '</td>' +
+        '<td class="right"><div class="row-acts">' +
+          '<button type="button" class="link-btn" data-aa="edit-als" data-code="' + esc(r.code) + '">编辑</button>' +
+          (r.boundMachine ? '<button type="button" class="link-btn" data-aa="unbind-als" data-code="' + esc(r.code) + '">解绑</button>' : '') +
+          (["unused", "active", "suspended"].indexOf(r.status) >= 0 ? '<button type="button" class="link-btn danger" data-aa="disable-als" data-code="' + esc(r.code) + '">停用</button>' : '') +
+        '</div></td>' +
+      '</tr>';
+    }).join("");
+  }
+  function openAlsDrawer(mode, code) {
+    var row = null;
+    if (mode === "edit") {
+      row = (A.data.als || []).filter(function (r) { return r.code === code; })[0];
+      if (!row) return;
+    }
+    var fields = [];
+    if (mode === "create") {
+      fields.push({ id: "alsPlan", label: "版本", type: "select", value: "ultimate",
+        options: Object.keys(PLAN_META).map(function (k) { return [k, PLAN_META[k].label]; }) });
+      fields.push({ id: "alsCount", label: "生成数量", type: "number", value: 1, min: 1, max: 200, hint: "最多 200 把/次" });
+      fields.push({ id: "alsDays", label: "有效天数", type: "number", value: "", placeholder: "留空 = 永久有效", hint: "填天数则到期后失效；留空永久" });
+    }
+    fields.push({ id: "alsCustomer", label: "客户名称", type: "text", value: row ? row.customerName : "", placeholder: "选填，仅后台识别" });
+    fields.push({ id: "alsContact", label: "联系方式", type: "text", value: row ? row.customerContact : "", placeholder: "选填" });
+    if (mode === "create") {
+      fields.push({ id: "alsSeats", label: "席位数", type: "number", value: 30, min: 1, hint: "旗舰版默认 30，其他以后台登记为准" });
+      fields.push({ id: "alsQuota", label: "每日配额", type: "number", value: 0, min: 0, hint: "0 = 不限" });
+    }
+    if (mode === "edit") {
+      fields.push({ id: "alsExtend", label: "延期天数", type: "number", value: "", placeholder: "留空不延期", hint: "在现有到期日基础上顺延" });
+    }
+    fields.push({ id: "alsNote", label: "备注", type: "textarea", value: row ? row.note : "", placeholder: "仅后台识别，客户看不到" });
+    openDrawer({
+      title: mode === "create" ? "生成 ALS 授权码" : "编辑授权码",
+      sub: mode === "create" ? "生成后可复制发给客户，填入软件「授权中心」框激活。" : code,
+      saveText: mode === "create" ? "生成" : "保存修改",
+      html: fields.map(fieldHtml).join(""),
+      onSave: async function () {
+        var body = {
+          customerName: ($("#alsCustomer") || {}).value || "",
+          customerContact: ($("#alsContact") || {}).value || "",
+          note: ($("#alsNote") || {}).value || ""
+        };
+        if (mode === "create") {
+          body.plan = ($("#alsPlan") || {}).value || "ultimate";
+          body.count = parseInt(($("#alsCount") || {}).value, 10) || 1;
+          var days = ($("#alsDays") || {}).value;
+          body.validDays = days === "" ? null : parseInt(days, 10);
+          body.seats = parseInt(($("#alsSeats") || {}).value, 10) || 30;
+          body.dailyQuota = parseInt(($("#alsQuota") || {}).value, 10) || 0;
+          var res = await adm("/als-licenses", { method: "POST", body: body });
+          toast("已生成 " + res.codes.length + " 把授权码（" + planLabel(res.plan) + "）");
+          if (res.codes.length === 1) copyCode(res.codes[0]);
+        } else {
+          var ext = ($("#alsExtend") || {}).value;
+          if (ext !== "" && ext !== undefined) body.extendDays = parseInt(ext, 10) || 0;
+          await adm("/als-licenses/" + encodeURIComponent(code), { method: "PATCH", body: body });
+          toast("已保存修改");
+        }
+        loadAls();
+      }
+    });
+  }
+
   async function loadCodes() {
     var rows = await adm("/codes");
     A.data.codes = rows;
@@ -1252,6 +1452,8 @@
     }
     var of = t.closest("[data-of]");
     if (of) { A.orderFilter = of.getAttribute("data-of") || "all"; renderOrders(); return; }
+    var af = t.closest("[data-af]");
+    if (af) { A.alsFilter = af.getAttribute("data-af") || "all"; renderAlsRows(); return; }
     var bt = t.closest("[data-bt]");
     if (bt) { A.billingTab = bt.getAttribute("data-bt") || "packages"; loadBilling(); return; }
     var btn = t.closest("[data-aa]");
@@ -1297,6 +1499,36 @@
             await adm("/codes/" + encodeURIComponent(dc), { method: "DELETE" });
             toast("已停用 " + dc);
             loadCodes();
+          }
+        });
+        return;
+      }
+
+      /* ----- ALS 授权码 ----- */
+      if (aa === "open-create-als") { openAlsDrawer("create"); return; }
+      if (aa === "edit-als") { openAlsDrawer("edit", btn.getAttribute("data-code") || ""); return; }
+      if (aa === "unbind-als") {
+        var uc = btn.getAttribute("data-code") || "";
+        openConfirm({
+          title: "解绑授权码设备？", desc: "解绑后原电脑立即失效，客户需在新电脑用「" + uc + "」重新激活。",
+          codes: [uc], okText: "确认解绑", danger: true,
+          onOk: async function () {
+            await adm("/als-licenses/" + encodeURIComponent(uc), { method: "PATCH", body: { unbind: true } });
+            toast("已解绑 " + uc);
+            loadAls();
+          }
+        });
+        return;
+      }
+      if (aa === "disable-als") {
+        var dc2 = btn.getAttribute("data-code") || "";
+        openConfirm({
+          title: "停用授权码？", desc: "停用后该授权码无法再激活或续期，后台可随时恢复。",
+          codes: [dc2], okText: "确认停用", danger: true,
+          onOk: async function () {
+            await adm("/als-licenses/" + encodeURIComponent(dc2), { method: "PATCH", body: { status: "revoked" } });
+            toast("已停用 " + dc2);
+            loadAls();
           }
         });
         return;
@@ -1543,6 +1775,11 @@
         renderCodeRows();
         return;
       }
+      if (t.id === "alsPlanFilter") {
+        A.alsPlan = t.value || "all";
+        renderAlsRows();
+        return;
+      }
       if (t.id === "stQr" && t.files && t.files.length) {
         var files = Array.prototype.slice.call(t.files);
         t.value = "";
@@ -1571,6 +1808,10 @@
       pruneSelection();
       renderCodeRows();
     }
+    if (t.id === "alsSearch") {
+      A.alsQuery = t.value || "";
+      renderAlsRows();
+    }
   });
 
   document.addEventListener("keydown", function (ev) {
@@ -1592,14 +1833,31 @@
 
   /* ---------------- 启动 ---------------- */
   async function boot() {
+    var DOWN = "本地服务未响应，请确认软件已启动后刷新本页";
+    var REMOTE = "当前不是从本机地址打开，无法免密登录，请输入管理口令（本机浏览器打开 http://127.0.0.1:8899/ui/platform/admin.html 可免口令）";
     if (!A.token) {
-      if (!(await autoLogin())) { renderLogin(""); return; }
+      $("#admRoot").innerHTML = waitingCard("正在连接本地服务…");
+      if (!(await autoLogin())) { renderLogin(A.autoDenied ? REMOTE : DOWN); return; }
     }
     try {
       await rawFetch("/admin/api/me", { headers: { "X-Admin-Token": A.token } });
       renderShell();
       loadSection();
-    } catch (e) { /* rawFetch 401 已切到登录 */ }
+    } catch (e) {
+      /* rawFetch 401 已切到登录；这里只兜底本地服务暂时连不上的情况（旧令牌 + 网络错误） */
+      if (e && e.message === "网络错误，请稍后重试") {
+        clearToken();
+        $("#admRoot").innerHTML = waitingCard("正在连接本地服务…");
+        if (!(await autoLogin())) { renderLogin(DOWN); return; }
+        try {
+          await rawFetch("/admin/api/me", { headers: { "X-Admin-Token": A.token } });
+          renderShell();
+          loadSection();
+        } catch (e2) {
+          if (e2 && e2.message === "网络错误，请稍后重试") renderLogin(DOWN);
+        }
+      }
+    }
   }
   boot();
 })();

@@ -620,6 +620,13 @@ function protectRemoteView(webContents) {
 
 function attachAuto(entry) {
   if (win && !win.isDestroyed()) {
+    // 执行器为人工验证把页面弹到独立 parking 窗时，绝不能被大屏 400ms 的坐标刷新
+    // 抢回去：否则验证页从独立窗消失、独立窗变白壳，用户也没法过验证（2026-12-20）。
+    // 此时把入口标记为已摘下，等 forceHideParking 后由下一轮坐标刷新自然挂回。
+    if (entry.surface?.isPoppedForVerify?.()) {
+      entry.attached = false;
+      return;
+    }
     // 执行器可能为了人机验证把同一个 surface 临时挪回 parking（或原宿主已换）；
     // 只看 entry.attached 会误判「已挂载」，大屏于是只剩黑底。以原生层实际宿主为准。
     if (entry.attached && entry.surface?.isAttachedTo && !entry.surface.isAttachedTo(win)) {
@@ -1091,6 +1098,10 @@ function installSystemSettingsWatcher() {
 }
 
 function handleViewChannel(channel, argsJson) {
+  if (updater) {
+    const updateResult = updater.handleChannel(channel, argsJson);
+    if (updateResult !== undefined) return updateResult;
+  }
   if (channel === "get-live-dashboard-frames") {
     const views=[...autoViews.entries()]
       .filter(([,entry])=>!entry.view.webContents.isDestroyed())
@@ -1388,6 +1399,47 @@ function showMainWindow(pane) {
 function quitApp() {
   isQuitting = true;
   app.quit();
+}
+
+/* 自动更新（壳侧）：前端更新弹窗的通道/事件契约见 desktop/updater.js 头注释。
+   清单地址默认 https://doudouai.top/download/latest.json，可用 LEADS_UPDATE_MANIFEST_URL 覆盖。 */
+let updater = null;
+let patchUpdater = null;
+try {
+  const updatesDir = path.join(app.getPath("userData"), "updates");
+  patchUpdater = require("./patch-updater").createPatchUpdater({
+    app,
+    updatesDir: updatesDir,
+    resourcesDir: process.resourcesPath,
+    log: (...args) => console.info("[patch-updater]", ...args),
+    sendEvent: (channel, payload) => {
+      if (win && !win.isDestroyed()) win.webContents.send("view-status", { channel, payload });
+    },
+    // backend 文件覆盖后重启后端进程；看门狗会确保在 10s 内拉起。
+    onBackendRestart: async () => {
+      try {
+        stopBackend();
+        await ensureBackend();
+        console.info("[patch-updater] 后端已重启");
+      } catch (e) { console.warn("[patch-updater] 后端重启失败:", (e && e.message) || e); }
+    },
+    // ui 文件覆盖后通知页面刷新（前端据 patch-applied 事件自行 reload）。
+    onUiReload: () => {
+      console.info("[patch-updater] ui 文件已更新，通知页面刷新");
+    },
+  });
+
+  updater = require("./updater").createUpdater({
+    app,
+    getWindow: () => win,
+    dataDir: APP_DATA_DIR,
+    updatesDir: updatesDir,
+    onQuitRequested: () => quitApp(),
+    patchUpdater: patchUpdater,
+    log: (...args) => console.info("[desktop-updater]", ...args),
+  });
+} catch (e) {
+  console.warn("[desktop-updater] 初始化失败:", (e && e.message) || e);
 }
 
 function installExitMenu() {
@@ -1803,6 +1855,9 @@ app.whenReady().then(async () => {
       "\n\n后端与采集执行器仍在运行，可关闭后重新打开应用。");
   }
   startAccountProfileBatchSync();
+  try { if (updater) updater.start(); } catch (e) {
+    console.warn("[desktop-updater] 启动检查失败:", (e && e.message) || e);
+  }
   // 系统设置：实况自动收起 + 缩放/静音/代理的运行期生效
   try {
     installBackgroundPreviewGuard();
@@ -1832,6 +1887,17 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  // 增量更新：若 asar 有变更，在退出阶段替换（此时主进程即将释放文件句柄），
+  // 替换成功后 relaunch 让新主进程代码生效。pending 标记被消费后不会重复重启。
+  let asarUpdated = false;
+  try {
+    if (patchUpdater && patchUpdater.hasPendingAsar()) {
+      const r = patchUpdater.finalizeAsar();
+      asarUpdated = !!(r && r.replaced);
+      console.info("[patch-updater] finalizeAsar:", JSON.stringify(r));
+    }
+  } catch (e) { console.warn("[patch-updater] finalizeAsar 异常:", (e && e.message) || e); }
+
   try {
     require("./douyin_agent").stop();
   } catch (e) { /* 忽略 */ }
@@ -1841,5 +1907,8 @@ app.on("before-quit", () => {
   if (tray) {
     try { tray.destroy(); } catch (e) { /* 忽略 */ }
     tray = null;
+  }
+  if (asarUpdated) {
+    try { app.relaunch(); } catch (e) { console.warn("[patch-updater] relaunch 失败:", (e && e.message) || e); }
   }
 });

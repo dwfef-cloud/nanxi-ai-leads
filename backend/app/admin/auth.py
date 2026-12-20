@@ -4,7 +4,8 @@
   · 口令只存 PBKDF2-HMAC-SHA256 哈希，不存明文。
   · 首次启动自动生成 16 位强口令，写入 data/admin_initial_password.txt
     （登录后建议改密并删除该文件），同时打到启动日志。
-  · 会话令牌只存内存，12 小时过期；服务重启即失效（安全优先于便利）。
+  · 会话令牌磁盘只存 sha256 摘要（不存明文），30 天有效、每次校验滑动续期，
+    服务重启不掉线——管理员自己的浏览器登录一次后长期免口令。
   · 同一来源连续 5 次失败锁定 60 秒。
 """
 from __future__ import annotations
@@ -24,12 +25,16 @@ CRED_FILE = Path(os.getenv("ADMIN_CRED_FILE", str(DATA_DIR / "admin_credentials.
 INITIAL_PW_FILE = Path(os.getenv("ADMIN_INITIAL_PW_FILE", str(DATA_DIR / "admin_initial_password.txt")))
 
 ITERATIONS = 200_000
-SESSION_TTL = int(os.getenv("ADMIN_SESSION_TTL", str(12 * 3600)))
+# 登录会话有效期（默认 30 天，使用中滑动续期）；可用 ADMIN_SESSION_TTL 覆盖
+SESSION_TTL = int(os.getenv("ADMIN_SESSION_TTL", str(30 * 24 * 3600)))
+# 已签发会话的持久化文件：只存令牌 sha256 摘要，服务重启后仍有效
+SESSION_FILE = Path(os.getenv("ADMIN_SESSION_FILE", str(CRED_FILE.parent / "admin_sessions.json")))
+MAX_SESSIONS = 50
 MAX_FAILS = 5
 LOCK_SECONDS = 60
 
 _LOCK = threading.RLock()
-_SESSIONS: dict[str, float] = {}
+_SESSIONS: dict[str, float] = {}  # token 的 sha256 摘要 -> 过期时间戳
 _FAILS: dict[str, tuple[int, float]] = {}
 
 
@@ -117,8 +122,7 @@ def change_password(old: str, new: str) -> tuple[bool, str]:
     if len(new or "") < 8:
         return False, "新口令至少 8 位"
     _write_cred(new)
-    with _LOCK:
-        _SESSIONS.clear()
+    revoke_all_tokens()  # 改密后所有设备（含已记住的浏览器）需重新登录
     if INITIAL_PW_FILE.is_file():
         try:
             INITIAL_PW_FILE.unlink()
@@ -128,30 +132,98 @@ def change_password(old: str, new: str) -> tuple[bool, str]:
 
 
 # ---------- 会话 ----------
-def issue_token() -> str:
-    token = secrets.token_urlsafe(32)
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _save_sessions_locked() -> None:
+    """把内存会话落盘（调用方须已持有 _LOCK）。仅保留未过期的最新 MAX_SESSIONS 条。"""
+    now = time.time()
+    for digest in [d for d, exp in _SESSIONS.items() if exp <= now]:
+        _SESSIONS.pop(digest, None)
+    items = sorted(_SESSIONS.items(), key=lambda kv: kv[1], reverse=True)[:MAX_SESSIONS]
+    _SESSIONS.clear()
+    _SESSIONS.update(dict(items))
+    try:
+        SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SESSION_FILE.with_name(SESSION_FILE.name + ".tmp")
+        tmp.write_text(
+            json.dumps({"sessions": _SESSIONS}, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp, SESSION_FILE)
+        try:
+            os.chmod(SESSION_FILE, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass  # 落盘失败不影响本次进程内使用
+
+
+def _load_sessions() -> None:
+    if not SESSION_FILE.is_file():
+        return
+    try:
+        data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    raw = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return
+    now = time.time()
     with _LOCK:
-        _SESSIONS[token] = time.time() + SESSION_TTL
+        for digest, exp in raw.items():
+            try:
+                exp_f = float(exp)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(digest, str) and len(digest) == 64 and exp_f > now:
+                _SESSIONS.setdefault(digest, exp_f)
+
+
+def issue_token(ttl: int | None = None) -> str:
+    token = secrets.token_urlsafe(32)
+    exp = time.time() + (ttl if ttl is not None else SESSION_TTL)
+    with _LOCK:
+        _SESSIONS[_token_digest(token)] = exp
+        _save_sessions_locked()
     return token
 
 
 def check_token(token: str | None) -> bool:
     if not token:
         return False
+    digest = _token_digest(token)
+    now = time.time()
     with _LOCK:
-        exp = _SESSIONS.get(token)
+        exp = _SESSIONS.get(digest)
         if not exp:
             return False
-        if exp < time.time():
-            _SESSIONS.pop(token, None)
+        if exp < now:
+            _SESSIONS.pop(digest, None)
+            _save_sessions_locked()
             return False
+        # 滑动续期：剩余不足一半时续满，常用浏览器不会莫名掉线
+        if exp - now < SESSION_TTL / 2:
+            _SESSIONS[digest] = now + SESSION_TTL
+            _save_sessions_locked()
         return True
 
 
 def revoke_token(token: str | None) -> None:
+    if not token:
+        return
     with _LOCK:
-        if token:
-            _SESSIONS.pop(token, None)
+        if _SESSIONS.pop(_token_digest(token), None) is not None:
+            _save_sessions_locked()
+
+
+def revoke_all_tokens() -> None:
+    with _LOCK:
+        _SESSIONS.clear()
+        _save_sessions_locked()
+
+
+_load_sessions()
 
 
 # ---------- 失败锁定 ----------

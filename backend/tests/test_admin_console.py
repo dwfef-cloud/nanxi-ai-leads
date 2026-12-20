@@ -270,6 +270,60 @@ def test_auto_login_policy_rejects_remote_and_proxied(monkeypatch):
     assert admin_auth.auto_login_allowed("203.0.113.9", "") is True
 
 
+# ---------------- 会话持久化：自己的浏览器登录一次后长期免口令 ----------------
+def _simulate_restart(admin_auth):
+    """清空内存会话再按磁盘内容重载，模拟后端进程重启。"""
+    with admin_auth._LOCK:
+        admin_auth._SESSIONS.clear()
+    admin_auth._load_sessions()
+
+
+def test_session_survives_restart_and_is_stored_hashed():
+    from app.admin import auth as admin_auth
+    tok = admin_auth.issue_token()
+    raw = admin_auth.SESSION_FILE.read_text(encoding="utf-8")
+    assert tok not in raw                      # 磁盘只存摘要，不存明文令牌
+    assert admin_auth._token_digest(tok) in raw
+    _simulate_restart(admin_auth)
+    assert admin_auth.check_token(tok) is True
+    assert client.get("/admin/api/me", headers={"X-Admin-Token": tok}).status_code == 200
+
+
+def test_session_sliding_renewal_keeps_active_browser_logged_in():
+    from app.admin import auth as admin_auth
+    tok = admin_auth.issue_token(ttl=60)       # 剩余不足一半 → 校验时续期
+    digest = admin_auth._token_digest(tok)
+    before = admin_auth._SESSIONS[digest]
+    assert admin_auth.check_token(tok) is True
+    assert admin_auth._SESSIONS[digest] > before + 3600
+
+
+def test_logout_drops_persisted_session():
+    from app.admin import auth as admin_auth
+    a = admin_auth.issue_token()
+    admin_auth.revoke_token(a)
+    _simulate_restart(admin_auth)
+    assert admin_auth.check_token(a) is False
+
+
+def test_password_change_revokes_all_sessions_including_persisted():
+    from app.admin import auth as admin_auth
+    # 该用例会吊销全部会话（含模块级 HEADERS），结束后恢复现场，避免影响其他用例
+    with admin_auth._LOCK:
+        snap = dict(admin_auth._SESSIONS)
+    b = admin_auth.issue_token()
+    try:
+        ok, _ = admin_auth.change_password(PW, PW)  # 同口令也走改密流程：吊销全部设备
+        assert ok is True
+        _simulate_restart(admin_auth)
+        assert admin_auth.check_token(b) is False
+    finally:
+        with admin_auth._LOCK:
+            admin_auth._SESSIONS.clear()
+            admin_auth._SESSIONS.update(snap)
+            admin_auth._save_sessions_locked()
+
+
 # ---------------- 四档套餐展示名 ----------------
 def test_plan_labels_match_version_table():
     """后台四档套餐展示名与客户端「版本权益对比」表一致：试用/基础/升级/旗舰。"""

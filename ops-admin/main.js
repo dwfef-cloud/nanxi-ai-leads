@@ -135,12 +135,33 @@ function showAuthPage(msg) {
   win.loadFile(AUTH_HTML, { query: { host: BASE_HOST, user: authMemo || "", msg: msg || "" } }).catch(() => {});
 }
 
+/* ------------------------------------------------------------------ 本机免密令牌（发行方自用）
+ * userData/admin-session.json 存 {"token":"..."}（或纯文本令牌）。
+ * 打开后台时以「唯一查询参数 + #token=」带入：hash 不发送到服务器，页面读到后写入本地并抹掉地址栏；
+ * 令牌由服务端持久化会话校验（登录一次长期有效、使用中自动续期）。文件不存在则照常走口令登录。 */
+const SESSION_FILE = path.join(app.getPath("userData"), "admin-session.json");
+function loadAdminToken() {
+  try {
+    const raw = fs.readFileSync(SESSION_FILE, "utf8").trim();
+    if (!raw) return "";
+    let tok = raw;
+    if (raw.startsWith("{")) {
+      try { tok = String(JSON.parse(raw).token || ""); } catch (e) { return ""; }
+    }
+    tok = String(tok || "").trim();
+    return /^[A-Za-z0-9_\-]{20,}$/.test(tok) ? tok : "";
+  } catch (e) { return ""; }
+}
+
 function loadAdmin() {
   if (!win || win.isDestroyed()) return;
   manual = "";
   offlineKey = "";
   stopPolling();
-  win.loadURL(ADMIN_URL).catch(() => {});
+  const tok = loadAdminToken();
+  // 带随机查询参数保证每次都整页加载、重新读取令牌（否则仅 hash 变化可能被当成页内跳转）
+  const url = tok ? ADMIN_URL + "?_ops=" + Date.now() + "#token=" + encodeURIComponent(tok) : ADMIN_URL;
+  win.loadURL(url).catch(() => {});
 }
 
 async function ensureAndLoad() {

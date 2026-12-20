@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote
 
@@ -14,6 +15,14 @@ from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.admin import auth as admin_auth
+from app.admin import keys as admin_keys
+from app.admin.store import (
+    LICENSE_STATUSES as ALS_STATUSES,
+    PLANS as ALS_PLANS,
+    AdminStore as AlsStore,
+    now_iso as als_now_iso,
+    plan_label as als_plan_label,
+)
 from app.platform import service, store
 from app.platform.service import PlatformError
 
@@ -857,6 +866,172 @@ def admin_delete_qr(qr_id: str, x_admin_token: str | None = Header(default=None)
         return service.admin_delete_payment_qr(qr_id)
     except PlatformError as exc:
         raise _err(exc) from exc
+
+
+# ======================================================================
+# 运营后台 · ALS 授权码（发行方密钥，走 admin_console.db）
+# ----------------------------------------------------------------------
+# 与「激活码」（HS- 平台账号码，走 platform.db）是两套体系：
+#   · 激活码 HS-XXXX → 平台账户 + 余额 + 用量，客户在平台激活页用账号密码登录；
+#   · ALS 授权码 → 软件「授权中心」框填入，离线/在线校验，发行方后台签发。
+# 这里把 ALS 的签发与管理也接进运营后台，复用 app.admin.keys / AdminStore。
+# ======================================================================
+def _als_store() -> AlsStore:
+    return AlsStore()
+
+
+def _als_out(row: dict) -> dict[str, Any]:
+    code = str(row.get("code") or "")
+    parsed = admin_keys.parse_code(code) or {}
+    expires = row.get("expires_at")
+    days_left: int | None = None
+    if expires:
+        try:
+            days_left = (datetime.fromisoformat(expires) - datetime.now(timezone.utc)).days
+        except ValueError:
+            days_left = None
+    return {
+        "code": code,
+        "plan": row.get("plan"),
+        "planLabel": als_plan_label(row.get("plan")),
+        "planCode": parsed.get("plan"),
+        "customerName": row.get("customer_name") or "",
+        "customerContact": row.get("customer_contact") or "",
+        "seats": row.get("seats"),
+        "dailyQuota": row.get("daily_quota"),
+        "status": row.get("status"),
+        "issuedAt": row.get("issued_at"),
+        "activatedAt": row.get("activated_at"),
+        "expiresAt": expires,
+        "daysLeft": days_left,
+        "boundMachine": row.get("bound_machine") or "",
+        "note": row.get("note") or "",
+    }
+
+
+@admin_router.get("/als-licenses")
+def admin_als_licenses(
+    status: str = Query(default=""),
+    plan: str = Query(default=""),
+    q: str = Query(default=""),
+    page: int = Query(default=1, ge=1),
+    size: int = Query(default=50, ge=1, le=200),
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _admin(x_admin_token)
+    if status and status not in ALS_STATUSES:
+        raise HTTPException(status_code=400, detail="状态取值不合法")
+    if plan and plan not in ALS_PLANS:
+        raise HTTPException(status_code=400, detail="套餐取值不合法")
+    rows, total = _als_store().list_licenses(status, q, plan, page, size)
+    return {"items": [_als_out(r) for r in rows], "total": total, "page": page, "size": size}
+
+
+@admin_router.post("/als-licenses")
+def admin_als_create(
+    payload: dict = Body(default={}),
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _admin(x_admin_token)
+    plan = str(payload.get("plan") or "ultimate")
+    if plan not in ALS_PLANS:
+        raise HTTPException(status_code=400, detail="套餐取值不合法")
+    try:
+        count = max(1, min(200, int(payload.get("count") or 1)))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="数量必须是整数") from None
+    try:
+        valid_days = payload.get("validDays")
+        valid_days = None if valid_days in (None, "", 0, "0") else int(valid_days)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="有效天数必须是整数") from None
+    try:
+        seats = max(1, int(payload.get("seats") or 1))
+        quota = max(0, int(payload.get("dailyQuota") or 0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="席位数/配额必须是整数") from None
+
+    s = _als_store()
+    expires_at = admin_keys.expiry_from_days(valid_days)
+    created: list[str] = []
+    guard = 0
+    while len(created) < count and guard < count * 20:
+        guard += 1
+        code = admin_keys.make_code(plan, datetime.fromisoformat(expires_at) if expires_at else None)
+        if s.code_exists(code) or code in created:
+            continue
+        s.insert_license({
+            "code": code,
+            "plan": plan,
+            "customer_name": str(payload.get("customerName") or ""),
+            "customer_contact": str(payload.get("customerContact") or ""),
+            "seats": seats,
+            "daily_quota": quota,
+            "status": "unused",
+            "issued_at": als_now_iso(),
+            "expires_at": expires_at,
+            "note": str(payload.get("note") or ""),
+        })
+        created.append(code)
+    if len(created) < count:
+        raise HTTPException(status_code=500, detail="密钥生成冲突过多，请重试")
+    s.audit("生成密钥", target=f"{count} 把", detail=f"套餐={als_plan_label(plan)} 有效期={valid_days or '永久'}天")
+    return {"codes": created, "expiresAt": expires_at, "plan": plan}
+
+
+@admin_router.patch("/als-licenses/{code}")
+def admin_als_update(
+    code: str,
+    payload: dict = Body(default={}),
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _admin(x_admin_token)
+    s = _als_store()
+    cur = s.get_license(code)
+    if not cur:
+        raise HTTPException(status_code=404, detail="密钥不存在")
+    fields: dict[str, Any] = {}
+    if "status" in payload:
+        status = str(payload["status"])
+        if status not in ALS_STATUSES:
+            raise HTTPException(status_code=400, detail="状态取值不合法")
+        fields["status"] = status
+    if "note" in payload:
+        fields["note"] = str(payload["note"] or "")
+    if "customerName" in payload:
+        fields["customer_name"] = str(payload["customerName"] or "")
+    if "customerContact" in payload:
+        fields["customer_contact"] = str(payload["customerContact"] or "")
+    if "seats" in payload:
+        fields["seats"] = max(1, int(payload["seats"] or 1))
+    if "unbind" in payload and payload["unbind"]:
+        fields["bound_machine"] = ""
+    if "extendDays" in payload:
+        try:
+            days = int(payload["extendDays"] or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="延期天数必须是整数") from None
+        base = datetime.now(timezone.utc)
+        if cur.get("expires_at"):
+            try:
+                base = max(base, datetime.fromisoformat(cur["expires_at"]))
+            except ValueError:
+                pass
+        fields["expires_at"] = (base.replace(microsecond=0) + timedelta(days=days)).isoformat()
+    n = s.update_license(code, fields)
+    s.audit("修改密钥", target=code, detail="、".join(fields) or "无变更")
+    return {"ok": True, "updated": n, "license": _als_out(s.get_license(code) or {})}
+
+
+@admin_router.delete("/als-licenses/{code}")
+def admin_als_delete(code: str, x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _admin(x_admin_token)
+    s = _als_store()
+    if not s.get_license(code):
+        raise HTTPException(status_code=404, detail="密钥不存在")
+    s.delete_license(code)
+    s.audit("删除密钥", target=code)
+    return {"ok": True}
 
 
 # 便于测试/排障：显式确保库已初始化
