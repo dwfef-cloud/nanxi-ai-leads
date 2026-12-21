@@ -5,6 +5,11 @@
 html, body { height: 100%; }
 #view { min-height: calc(100vh - 56px); }
 
+/* 爆款复刻：内嵌原生工作台（bokuan-workbench.html）。2026-12-21 用户定。
+   工作台自带浅色主题与左右独立滚动，iframe 铺满 #view 即可，不加主题注入。 */
+.bokuan-frame-wrap{position:relative;width:100%;height:calc(100vh - 56px);min-height:600px;background:#f6f7f9;overflow:hidden}
+.bokuan-frame-wrap > iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#f6f7f9}
+
 .mx-page {
   height: calc(100vh - 56px);
   min-height: 600px;
@@ -796,3 +801,187 @@ html, body { height: 100%; }
 /* 深色原生音频控件 + 示例视频卡片 */
 .av-audio-row audio { color-scheme: dark; }
 .av-media-box.audio audio, .av-audiobox audio { color-scheme: dark; }
+
+/* ==========================================================================
+   数字人工作台 · 排版优化增量（2026-12-21）
+   仅覆盖视觉层级 / 间距 / 空态引导，不改 DOM 与交互；保持深海军蓝科技风。
+   集中放在文件末尾，便于整体回滚（备份 modules.css.bak-20261221-avatar-layout）。
+   ========================================================================== */
+.av-page { gap: 12px; padding: 10px 2px 2px; }
+
+/* 顶部：分段控件与提示分层，提示改胶囊，不再挤成一行 */
+.av-page .av-top { gap: 14px; flex-wrap: nowrap; }
+.av-page .av-seg { padding: 4px; border-radius: 10px; }
+.av-page .av-seg button { padding: 6px 16px; font-size: 12px; border-radius: 7px; }
+.av-page .av-seg button.on {
+  background: linear-gradient(180deg, #4b93ff, #2e7dff); color: #fff;
+  box-shadow: 0 3px 12px rgba(46,125,255,.4);
+}
+.av-page .av-tip {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 7px 13px; border-radius: 999px; font-size: 11px;
+  border: 1px solid rgba(120,180,255,.2);
+  background: linear-gradient(90deg, rgba(46,125,255,.14), rgba(46,125,255,.05));
+  color: var(--ink-3);
+}
+.av-page .av-tip::before {
+  content: "✦"; display: inline-grid; place-items: center;
+  width: 15px; height: 15px; border-radius: 50%;
+  background: rgba(46,125,255,.3); color: #a8d0ff; font-size: 9px;
+}
+
+/* 四栏：均衡宽度 + 更宽间距，消除拥挤 */
+.av-page .av-board { gap: 13px; grid-template-columns: 1.08fr 1.02fr .98fr 1.06fr; }
+
+/* 卡片：圆角、层次、轻悬浮 */
+.av-page .av-card {
+  border-radius: 12px;
+  border: 1px solid rgba(120,180,255,.2);
+  background: linear-gradient(180deg, rgba(13,47,86,.94), rgba(9,34,61,.94));
+  box-shadow: 0 6px 20px rgba(2,12,28,.4), inset 0 1px 0 rgba(255,255,255,.05);
+  transition: border-color .18s, box-shadow .18s;
+}
+.av-page .av-card:hover {
+  border-color: rgba(120,180,255,.36);
+  box-shadow: 0 10px 30px rgba(2,12,28,.52);
+}
+
+/* 卡片头：步骤徽章 + 标题 + 底部分隔 + 左侧强调线 */
+.av-page .av-card > header {
+  position: relative; gap: 9px; padding: 12px 14px 11px;
+  border-bottom: 1px solid rgba(120,180,255,.14);
+  border-radius: 12px 12px 0 0;
+  background: linear-gradient(90deg, rgba(46,125,255,.13), rgba(46,125,255,0) 74%);
+}
+.av-page .av-card > header::before {
+  content: ""; position: absolute; left: 0; top: 11px; bottom: 11px; width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: linear-gradient(180deg, #6aa8ff, #2e7dff);
+  box-shadow: 0 0 10px rgba(46,125,255,.5);
+}
+.av-page .av-card > header .idx,
+.av-page .av-card > header .cam {
+  display: inline-grid; place-items: center; min-width: 26px; height: 26px; padding: 0 6px;
+  border-radius: 7px; background: rgba(46,125,255,.22);
+  box-shadow: inset 0 0 0 1px rgba(46,125,255,.4);
+  color: #c3dcff; font-size: 11px; font-weight: 800;
+}
+.av-page .av-card > header .cam { font-size: 13px; }
+.av-page .av-card > header h2 {
+  font-size: 13.5px; font-weight: 700; letter-spacing: .3px;
+  background: linear-gradient(90deg, #fff, #cfe3ff);
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+}
+
+/* 卡片体：呼吸感 */
+.av-page .av-card .body { gap: 11px; padding: 13px 14px 15px; }
+
+/* 表单控件：舒适字号与聚焦反馈 */
+.av-page .av-f { font-size: 11.5px; gap: 5px; color: var(--ink-2); }
+.av-page .av-f input,
+.av-page .av-f select,
+.av-page .av-f textarea,
+.av-page .av-langsel,
+.av-page .av-words,
+.av-page .av-hlinput,
+.av-page .av-kwinput {
+  font-size: 12px; padding: 7px 9px; border-radius: 7px;
+  border-color: rgba(120,180,255,.18);
+  background: rgba(4,16,31,.42);
+  transition: border-color .15s, box-shadow .15s;
+}
+.av-page .av-f input:focus,
+.av-page .av-f select:focus,
+.av-page .av-f textarea:focus,
+.av-page .av-langsel:focus,
+.av-page .av-words:focus,
+.av-page .av-hlinput:focus,
+.av-page .av-kwinput:focus {
+  border-color: rgba(46,125,255,.7);
+  box-shadow: 0 0 0 3px rgba(46,125,255,.16);
+}
+
+/* 媒体空态：虚线引导框 + 播放图标，替换纯黑块的压抑感 */
+.av-page .av-media-box {
+  border: 1px dashed rgba(120,180,255,.3);
+  background: radial-gradient(120% 100% at 50% 0%, rgba(46,125,255,.12), rgba(4,16,31,.35) 70%);
+  border-radius: 10px;
+}
+.av-page .av-media-box.video:not(:has(video[src]))::before,
+.av-page .av-media-box.audio:not(:has(audio[src]))::before {
+  content: "▶"; display: inline-grid; place-items: center;
+  width: 34px; height: 34px; border-radius: 50%; margin-bottom: 2px;
+  background: rgba(46,125,255,.18); color: #8fc0ff; font-size: 13px;
+  box-shadow: inset 0 0 0 1px rgba(46,125,255,.4);
+}
+.av-page .av-media-box.video { min-height: 180px; }
+.av-page .av-media-box.video.tall { min-height: 234px; }
+
+/* 主生成按钮：光泽与强调 */
+.av-page .av-genbtn,
+.av-page .av-autobtn {
+  background: linear-gradient(180deg, #4b93ff, #2e7dff);
+  border-color: transparent; color: #fff;
+  box-shadow: 0 4px 14px rgba(46,125,255,.32), inset 0 1px 0 rgba(255,255,255,.2);
+  font-weight: 700;
+}
+.av-page .av-genbtn:hover,
+.av-page .av-autobtn:hover {
+  background: linear-gradient(180deg, #5fa0ff, #3f8cff); color: #fff;
+}
+
+/* 列撑满：卡片延伸到底部，消除列下方空白，四列底边齐平 */
+.av-page .av-board { align-items: stretch; }
+.av-page .av-col { height: 100%; }
+/* 含视频预览的卡片吃掉本列剩余高度，视频框随之撑满 */
+.av-page .av-col > .av-card:has(.av-media-box.video) { flex: 1 1 auto; }
+.av-page .av-card:has(.av-media-box.video) > .body { flex: 1 1 auto; }
+.av-page .av-card .av-media-box.video { flex: 1 1 auto; max-height: none; }
+.av-page .av-card .av-media-box.video video { max-height: none; height: 100%; }
+/* 第一列文案框同样吃满，避免该列单独留白 */
+.av-page .av-col > .av-card:has(.av-scriptbox) { flex: 1 1 auto; }
+.av-page .av-card:has(.av-scriptbox) > .body { flex: 1 1 auto; }
+.av-page .av-scriptbox { display: flex; flex-direction: column; flex: 1 1 auto; }
+.av-page .av-scriptbox textarea { flex: 1 1 auto; min-height: 128px !important; }
+/* 无视频/文案框的纯控制卡（如自动化控制台）保持内容高度，不强行拉伸留白 */
+.av-page .av-card:not(:has(.av-media-box.video)):not(:has(.av-scriptbox)) { flex: 0 0 auto; }
+
+/* ==========================================================================
+   数字人工作台 · 视觉打磨 v2（2026-12-21）
+   进一步精修标签可读性 / 空态质感 / 序号徽章 / 主按钮层级；
+   统一用 body:not(.before) 限定，避免影响对比预览页的「优化前」态。
+   ========================================================================== */
+
+/* 表单标签：更清晰可读，必填星号柔和高亮 */
+body:not(.before) .av-page .av-f > span:first-child { font-weight: 600; color: #dbe9fc; letter-spacing: .2px; }
+body:not(.before) .av-page .av-f .req { color: #ff8a8a; }
+
+/* 空态媒体框：双层光环 + 更亮播放键 + 提示文字提亮 */
+body:not(.before) .av-page .av-media-box.video:not(:has(video[src])),
+body:not(.before) .av-page .av-media-box.audio:not(:has(audio[src])) {
+  background: radial-gradient(120% 120% at 50% 28%, rgba(46,125,255,.18), rgba(4,16,31,.55) 72%);
+}
+body:not(.before) .av-page .av-media-box.video:not(:has(video[src]))::before,
+body:not(.before) .av-page .av-media-box.audio:not(:has(audio[src]))::before {
+  width: 44px; height: 44px; font-size: 14px; margin-bottom: 6px; color: #c4ddff;
+  background: linear-gradient(180deg, rgba(75,147,255,.32), rgba(46,125,255,.16));
+  box-shadow: 0 0 0 6px rgba(46,125,255,.09), 0 0 24px rgba(46,125,255,.3), inset 0 0 0 1px rgba(140,190,255,.55);
+}
+body:not(.before) .av-page .av-media-box > div[style*="text-align:center"] { color: #a9c6ec; font-size: 12px; letter-spacing: .3px; }
+
+/* 序号徽章：立体渐变，步骤感更强 */
+body:not(.before) .av-page .av-card > header .idx,
+body:not(.before) .av-page .av-card > header .cam {
+  border-radius: 9px;
+  background: linear-gradient(180deg, #4b93ff, #2e6fd8);
+  color: #fff;
+  box-shadow: 0 3px 9px rgba(46,125,255,.4), inset 0 1px 0 rgba(255,255,255,.3);
+}
+
+/* 付费主按钮（生成口播视频 .grow）：更亮主按钮态，光晕强调 */
+body:not(.before) .av-page .av-genbtn.grow {
+  background: linear-gradient(180deg, #5fa8ff, #2e7dff);
+  border-color: rgba(140,190,255,.5);
+  box-shadow: 0 4px 16px rgba(46,125,255,.5), inset 0 1px 0 rgba(255,255,255,.3);
+}
+body:not(.before) .av-page .av-genbtn.grow:hover { background: linear-gradient(180deg, #74b6ff, #3f8cff); }

@@ -207,9 +207,22 @@
   function renderView() {
     var viewEl = $("#view");
     window.scrollTo(0, 0);
-    if (S.view === "works") renderWorks(viewEl);
+    /* 2026-12-21 用户定：「爆款复刻」改为嵌入本地原生工作台（bokuan-workbench.html），
+       与「视频创作」里那套是同一个页面。工作台是完整独立 HTML（自带登录/样式/脚本），
+       只能 iframe 嵌入；这里用 ../bokuan-workbench.html 相对本目录(ui/platform/)加载。 */
+    if (S.view === "bokuan") renderBokuanWorkbench(viewEl);
+    else if (S.view === "works") renderWorks(viewEl);
     else if (S.view === "account") renderAccount(viewEl);
     else renderStudio(viewEl, S.view);
+  }
+
+  /* 爆款复刻：内嵌原生工作台独立页 */
+  function renderBokuanWorkbench(viewEl) {
+    viewEl.innerHTML =
+      '<div class="bokuan-frame-wrap">' +
+        '<iframe src="../bokuan-workbench.html" title="爆款复刻工作台" ' +
+          'allow="clipboard-read; clipboard-write" frameborder="0"></iframe>' +
+      '</div>';
   }
 
   /* ---------------- 登录 / 激活 ---------------- */
