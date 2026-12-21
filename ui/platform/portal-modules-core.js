@@ -385,6 +385,17 @@
     });
   };
 
+  /* 全屏状态同步：进入时保证视频 contain（完整显示不裁切），退出时还原卡片样式 */
+  function syncFsVideoFit() {
+    var fs = document.fullscreenElement || document.webkitFullscreenElement || null;
+    Array.prototype.forEach.call(document.querySelectorAll("video[data-fs-fit]"), function (v) {
+      if (v === fs) { v.style.objectFit = "contain"; v.style.background = "#000"; }
+      else { delete v.dataset.fsFit; v.style.objectFit = ""; v.style.background = ""; }
+    });
+  }
+  document.addEventListener("fullscreenchange", syncFsVideoFit);
+  document.addEventListener("webkitfullscreenchange", syncFsVideoFit);
+
   /* ---------------- 事件总线（核心委托，模块处理器返回 true 表示已消费） ---------------- */
   viewEl.addEventListener("click", function (ev) {
     var t = ev.target;
@@ -436,7 +447,24 @@
     var vfull = t.closest("[data-vfull]");
     if (vfull) {
       var c3 = vfull.closest(".ex-card"); var v3 = c3 && c3.querySelector("video");
-      if (v3) { try { if (v3.requestFullscreen) v3.requestFullscreen(); else if (v3.webkitEnterFullscreen) v3.webkitEnterFullscreen(); } catch (e) { /* ignore */ } }
+      if (v3) {
+        /* 先标记再全屏：JS 同步改 inline object-fit，双保险避免竖屏视频被裁成中间一条 */
+        v3.dataset.fsFit = "1";
+        v3.style.objectFit = "contain";
+        v3.style.background = "#000";
+        try {
+          var pr = v3.requestFullscreen ? v3.requestFullscreen() : (v3.webkitEnterFullscreen ? v3.webkitEnterFullscreen() : null);
+          if (pr && pr.catch) pr.catch(function () {});
+        } catch (e) { /* ignore */ }
+        /* 全屏打开即播放，避免停在 0:00 静音首帧 */
+        if (v3.paused) {
+          var m3 = c3.querySelector("[data-vplay]");
+          v3.muted = v3.dataset.userUnmuted !== "1";
+          var p3 = v3.play(); if (p3 && p3.catch) p3.catch(function () {});
+          if (m3) m3.textContent = "❚❚";
+          v3.onended = function () { if (m3) m3.textContent = "▶"; };
+        }
+      }
       return;
     }
 

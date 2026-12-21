@@ -986,12 +986,11 @@ body:not(.before) .av-page .av-genbtn.grow {
 }
 body:not(.before) .av-page .av-genbtn.grow:hover { background: linear-gradient(180deg, #74b6ff, #3f8cff); }
 
-/* 示例视频全屏播放：竖屏视频完整显示，不裁切（两侧留黑边），避免只看到局部特写 */
+/* 示例视频全屏播放：竖屏视频完整显示，不裁切（两侧留黑边），避免只看到局部特写
+   注意：不能把 ::-webkit-full-screen（伪元素，Chrome 不识别）或带前缀的选择器写进列表，否则整条规则失效 */
 .ex-card > video:fullscreen,
-.ex-card > video:-webkit-full-screen,
-.ex-card > video::-webkit-full-screen,
-video:fullscreen,
-video:-webkit-full-screen {
+video:fullscreen {
   object-fit: contain !important;
-  background: #000;
+  object-position: center center !important;
+  background: #000 !important;
 }
