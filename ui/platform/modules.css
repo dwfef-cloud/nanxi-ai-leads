@@ -985,3 +985,13 @@ body:not(.before) .av-page .av-genbtn.grow {
   box-shadow: 0 4px 16px rgba(46,125,255,.5), inset 0 1px 0 rgba(255,255,255,.3);
 }
 body:not(.before) .av-page .av-genbtn.grow:hover { background: linear-gradient(180deg, #74b6ff, #3f8cff); }
+
+/* 示例视频全屏播放：竖屏视频完整显示，不裁切（两侧留黑边），避免只看到局部特写 */
+.ex-card > video:fullscreen,
+.ex-card > video:-webkit-full-screen,
+.ex-card > video::-webkit-full-screen,
+video:fullscreen,
+video:-webkit-full-screen {
+  object-fit: contain !important;
+  background: #000;
+}
