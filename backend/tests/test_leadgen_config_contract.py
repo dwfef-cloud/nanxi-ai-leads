@@ -554,6 +554,29 @@ def test_form_binding_is_checked_per_account_at_start_instead_of_false_missing_t
     assert not cfg.inspect({**form, "accountId": "a"})["success"]
 
 
+def test_deleted_account_ids_do_not_trigger_false_missing_template(isolated):
+    """设置页自检：选中账号里已删除的失效残留 id 不该被当成「未绑定智能体」。
+
+    用户实测：账号池只剩 8 个有效账号（都绑了智能体），但 selectedAccounts 里
+    残留 6 个已删除账号 id，自检面板就误报「主评/回复模板需一行一条」，表现成
+    「任务配置失败」。传入账号池有效集合后应通过；真正有效账号漏绑仍要拦截。
+    """
+    _, payload, _, _ = isolated
+    form = {k: v for k, v in payload.items() if k not in {"accountId", "taskId", "leadgenTaskId"}}
+    form.update(aiReplyMode=False, videoCommentMode="ai", commentReplyMode="ai",
+                videoCommentContent="", commentContent="",
+                selectedAccounts=["a", "deleted-stale-id-1", "deleted-stale-id-2"],
+                accountPersonas={"a": "persona-one"})
+    active = {"a"}  # 只有 a 在账号池里真实存在
+    # 不传有效集合（旧行为）：失效 id 被当成未绑定 → 误报
+    assert not cfg.inspect(form)["success"]
+    # 传有效集合：只按会执行的 a 判断，a 已绑定 → 通过
+    assert cfg.inspect(form, active_account_ids=active)["success"]
+    # 真正有效的账号没绑 → 仍要报错，不放过
+    unbound = {**form, "accountPersonas": {}}
+    assert not cfg.inspect(unbound, active_account_ids=active)["success"]
+
+
 def test_allow_other_accounts_still_serializes_same_video_and_blocks_unknown_outcome(isolated, tmp_path, monkeypatch):
     from app.execution.persistent_gate import PersistentWriteSafetyGate
     db, payload, _, _ = isolated

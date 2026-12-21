@@ -374,8 +374,19 @@ def _device_id() -> str:
 
 
 def _version(_: dict) -> dict:
+    # 版本号单一来源：主进程启动时把 package.json 的 version 写入 DATA_DIR/runtime-version.json，
+    # 这里读回并作为 appVersion 返回给前端「关于」弹窗。读不到时回退到兼容值，不影响其它字段。
+    app_version = ""
+    try:
+        vf = Path(DATA_DIR) / "runtime-version.json"
+        if vf.exists():
+            data = json.loads(vf.read_text("utf-8"))
+            app_version = str(data.get("version") or "").strip()
+    except (OSError, ValueError):
+        app_version = ""
     return {
-        "success": True, "version": "0.1.0+bridge", "platform": platform.system().lower(),
+        "success": True, "version": "0.1.0+bridge", "appVersion": app_version,
+        "platform": platform.system().lower(),
         "arch": platform.machine().lower(), "electron": None, "demo": False, "live": True,
     }
 
@@ -1539,7 +1550,21 @@ def _preview_leadgen_live(payload: dict) -> dict:
 
 def _validate_leadgen_config(payload: dict) -> dict:
     from app.execution.leadgen_config import inspect
-    return inspect(payload, account_id=str(payload.get("accountId") or ""))
+    # 设置页自检面板不带 account_id：判断「智能体是否已绑定」时只按账号池里
+    # 真实存在、会执行的账号算，忽略任务配置中已删除账号的失效残留 id，
+    # 避免把「配置检查」误报成「主评/回复模板需一行一条」。
+    # 读失败时回退为 None（旧行为：按全部 selectedAccounts 判断），不影响启动链路。
+    active = None
+    try:
+        con = sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            active = {str(r[0]) for r in con.execute("SELECT id FROM accounts")}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        active = None
+    return inspect(payload, account_id=str(payload.get("accountId") or ""),
+                   active_account_ids=active)
 
 
 def _cancel_leadgen_prepared(payload):

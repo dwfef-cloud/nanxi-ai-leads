@@ -86,6 +86,12 @@ const APP_DATA_DIR = process.env.DATA_DIR || (app.isPackaged
   : path.resolve(BACKEND_DIR, "..", "data"));
 try { fs.mkdirSync(APP_DATA_DIR, { recursive: true }); } catch (_) {}
 process.env.DATA_DIR = APP_DATA_DIR;
+/* 版本号单一来源：主进程把 package.json 的 version 落到运行库，后端 _version 读取后回给前端。
+   这样「关于」弹窗显示的版本永远和安装包一致，升级只需改 package.json。 */
+try {
+  fs.writeFileSync(path.join(APP_DATA_DIR, "runtime-version.json"),
+    JSON.stringify({ version: app.getVersion(), updatedAt: Date.now() }), "utf-8");
+} catch (_) {}
 process.env.LEADS_PROFILE_QR_ROOT=path.join(app.isPackaged?APP_DATA_DIR:path.resolve(__dirname,'..'),'用户主页二维码');
 const PYTHON = (() => {
   // 安装包使用可搬迁的 Python 运行时；开发模式继续使用项目虚拟环境。

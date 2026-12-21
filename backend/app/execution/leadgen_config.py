@@ -248,7 +248,15 @@ def normalize(payload, *, sample=True, account_id=""):
     return config
 
 
-def inspect(payload, *, account_id=""):
+def inspect(payload, *, account_id="", active_account_ids=None):
+    """校验任务配置。
+
+    active_account_ids: 账号池里当前有效的账号 id 集合（可选）。设置页自检面板
+    不带 account_id 时，会用「所有选中账号都绑了智能体」来判断是否可走 AI 生成、
+    不必填自定义模板。但任务配置里可能残留已被删除的账号 id —— 它们既不在账号池、
+    也永远不会执行，却会被当成「未绑定智能体」而误报模板错误。传入有效集合后，
+    这里只按真正会执行的账号判断，避免失效残留 id 造成误报。
+    """
     errors, warnings = [], []
     try:
         config = normalize(payload, sample=False, account_id=account_id)
@@ -263,6 +271,11 @@ def inspect(payload, *, account_id=""):
         budget_max = budget_min
     assignments = config.get("accountPersonas") or {}
     selected = config.get("selectedAccounts") or []
+    # 只按「真正会执行的账号」判断智能体绑定：剔除账号池里已删除的失效残留 id。
+    # 否则设置页自检会把这些永不执行的账号当成「未绑定」，误报主评/回复模板错误。
+    if active_account_ids is not None and isinstance(selected, list):
+        valid_ids = {str(x) for x in active_account_ids}
+        selected = [a for a in selected if str(a) in valid_ids]
     pending_persona = (not config.get("accountId") and isinstance(assignments, dict) and isinstance(selected, list)
                        and bool(selected) and all(isinstance(a, str) and isinstance(assignments.get(a), str)
                            and assignments[a] not in {"", "none"} for a in selected))
