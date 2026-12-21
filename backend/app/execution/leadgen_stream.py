@@ -941,8 +941,15 @@ def run(ctx, scope):
             # 以前只打类型名，用户只能看到一句「顺序浏览失败（GenerationError）」，
             # 真正该修的模型配置反而被埋掉了。
             message = str(exc) or "AI 生成失败，已停止"
+        elif isinstance(exc, sqlite3.OperationalError):
+            # 以前只写类型名，看不出是磁盘满还是库被锁。数据库写入失败通常是
+            # 本机磁盘空间不足（磁盘写满时 uvicorn 日志同时会报 Errno 28），
+            # 把底层原因带出来，用户才知道该清盘而不是反复点开始。
+            detail = str(exc).strip().replace("\n", " ")[:160] or "未知原因"
+            message = "顺序浏览失败（本地数据库写入失败：" + detail + "），已停止；请检查本机磁盘剩余空间"
         else:
-            message = "顺序浏览失败（" + type(exc).__name__ + "），已停止"
+            detail = str(exc).strip().replace("\n", " ")[:160]
+            message = "顺序浏览失败（" + type(exc).__name__ + ("：" + detail if detail else "") + "），已停止"
         reason = "stream_failed"
     finally:
         finish()

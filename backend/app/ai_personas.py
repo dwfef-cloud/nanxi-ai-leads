@@ -623,6 +623,13 @@ def _http_error_message_with_body(exc: error.HTTPError, body: str) -> str:
                 "或让服务商把本机出口 IP 加入放行；未发表评论")
     if "INSUFFICIENT_BALANCE" in body.upper() or "INSUFFICIENT_QUOTA" in body.upper() or "NO_BALANCE" in body.upper():
         return "AI 模型账户余额不足（INSUFFICIENT_BALANCE）：请到模型服务商充值后再试，重试不会成功；未发表评论"
+    # 502/503/504 是上游网关/中转站临时故障或容量不足，跟密钥、模型名无关；
+    # 以前走下面的通用文案写成“请核对服务地址、模型名称和凭据权限”，用户会白折腾。
+    if exc.code in (502, 503, 504):
+        return (f"模型上游服务暂时不可用（HTTP {exc.code}）：中转站或模型服务商临时故障/限流，"
+                "不是密钥或模型名的问题；请稍后重试，或在模型设置里配置备用模型自动切换；未发表评论")
+    if exc.code == 429:
+        return "模型接口限流（HTTP 429）：请求过于频繁，请稍后重试或切换备用模型；未发表评论"
     if _is_permanent_llm_error(exc.code, body):
         return (f"AI 模型凭据或模型名无效（HTTP {exc.code}）：请核对服务地址、模型名称和密钥，"
                 "重试不会成功；未发表评论")

@@ -3708,36 +3708,64 @@ async function searchVideos(cmd) {
     }
     await wait(loadPage(view, url, 3200));
 
-    const preProbe = await wait(evaluate(view, `({ title: document.title || "", url: location.href })`, 6000)).catch(() => null);
-    if (preProbe && isVerificationTitle(preProbe.title)) {
-      const state = await waitForVerificationIfNeeded({ ...preProbe, verify: true });
-      if (state?.url && !state.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
-    }
-    const filters=await applyLeadgenSearchFilters(view,cmd,wait);
-    if(!filters.ok)return filters;
-
-    // 先用一个极轻的脚本判断当前是什么页面。
-    // 为什么要先探一次：验证码中间页会让页面内的定时器停走，SEARCH_ITEMS_JS
-    // 里的 await sleep 永远不 resolve，一路挂到 45s evaluate 超时 —— 明明是
-    // 「被风控拦了」，日志里却只写成「页面脚本执行超时」，用户根本不知道要
-    // 去过验证。先探标题就能立刻分辨，也不用白等。
-    let quick = await wait(evaluate(
-      view,
-      `(() => ({ title: document.title || "",
-                 links: document.querySelectorAll('a[href*="/video/"]').length,
-                 bodyLen: (document.body.innerText || "").length }))()`,
-      8000
-    )).catch((error) => {
+    // 关键词搜索节奏（2026-12-21）：像人一样，打开搜索页（等同在搜索框输入关键词）
+    // 后先停 5 秒等结果刷出来，确认结果页真的渲染出来了，最后才点筛选。
+    // 以前加载一返回就点筛选：页面还停在「发现更多精彩视频」骨架页或标题为空，
+    // 筛选菜单打不开，被误报成“筛选项未找到”，整轮关键词白停。
+    const sleep = ms => wait(new Promise(resolve => setTimeout(resolve, ms)));
+    const probe = () => wait(evaluate(view, `(() => ({ title: document.title || "", url: location.href,
+      links: document.querySelectorAll('a[href*="/video/"]').length,
+      text: (document.body && document.body.innerText || "").slice(0, 800) }))()`, 8000)).catch((error) => {
       if (error?.code === "COMMAND_STOPPED") throw error;
       return null;
     });
-    if (quick && isVerificationTitle(quick.title)) {
-      const state = await waitForVerificationIfNeeded({ ...quick, verify: true });
-      if (state?.url && !state.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
-      quick = await wait(evaluate(view, `(() => ({ title: document.title || "",
-        links: document.querySelectorAll('a[href*="/video/"]').length,
-        bodyLen: (document.body.innerText || "").length }))()`, 8000)).catch(() => null);
+    // 刷出来的判据只看「搜索页地址 + 真出了视频卡片（或明确的空结果/未登录提示）」。
+    // 不能要求标题非空：2026-12-21 真机探针实测结果页 document.title 就是空串，
+    // 但页面上已有 26 张视频卡片、正文完整。
+    const isReadyPage = s => !!s && s.url.includes(searchPath) &&
+      (s.links > 0 || /暂无搜索结果|登录后即可搜索|扫码登录/.test(String(s.text || "")));
+    await sleep(5000);
+    const searchWaitStart = Date.now();
+    const searchWaitDeadline = searchWaitStart + 50000;
+    let quick = null, ready = false, reloaded = false;
+    while (Date.now() < searchWaitDeadline && liveViews.has(view)) {
+      quick = await probe();
+      if (quick && isVerificationTitle(quick.title)) {
+        const state = await waitForVerificationIfNeeded({ ...quick, verify: true });
+        if (state?.url && !state.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
+        continue;
+      }
+      if (!quick) {
+        const state = await readVerificationState();
+        if (state?.verify || state?.unavailable) {
+          const resumed = await waitForVerificationIfNeeded(state);
+          if (resumed?.url && !resumed.url.includes(searchPath)) await wait(loadPage(view, url, 3200));
+          continue;
+        }
+      }
+      if (isReadyPage(quick)) { ready = true; break; }
+      // 停 5 秒后还是标题为空 / 搜索落地骨架页：再等；过了 12 秒仍没刷出来就整页重载一次、
+      // 重载后再等 5 秒。总等待封顶 50 秒，留出读取结果的预算，别把整条指令拖过 180 秒。
+      if (!reloaded && Date.now() - searchWaitStart > 12000) {
+        reloaded = true;
+        trace("搜索页 5 秒内未刷出结果，重载一次:", keyword, "title=" + ((quick && quick.title) || "空"));
+        await wait(loadPage(view, url, 3200, true));
+        await sleep(5000);
+        continue;
+      }
+      await sleep(1000);
     }
+    if (!ready) {
+      const diag = quick
+        ? `页面标题「${quick.title || '空'}」，视频卡片 ${quick.links} 个`
+        : "页面脚本暂时不可读";
+      return { ok: false, diag: quick || {}, needVerify: false,
+               error: `抖音搜索页未刷出结果（关键词“${keyword}”，等待后${diag}）；未进行筛选` };
+    }
+    const filters=await applyLeadgenSearchFilters(view,cmd,wait);
+    if(!filters.ok)return filters;
+    // 点选筛选后结果列表会重新加载：停 1.5 秒让列表稳定，再让提取脚本去读
+    await sleep(1500);
 
     // SPA navigation can outlive did-finish-load's timeout guard. Observe the
     // requested search page before running its extraction script; a slow load
@@ -4555,7 +4583,15 @@ async function inspectLeadgenVideo(cmd) {
     for(let round=0;round<2&&liveViews.has(view);round++){
       for(let i=0;i<20&&liveViews.has(view);i++){
         tries++;
-        item=await wait(evaluate(view,VIDEO_METADATA_JS,8000));
+        try {
+          item=await wait(evaluate(view,VIDEO_METADATA_JS,8000));
+        } catch (error) {
+          if(error?.code==='COMMAND_STOPPED') throw error;
+          // 页面脚本偶发 8 秒不响应（切屏/解码/大量并发时容易发生）：不直接判整轮失败，
+          // 隔 800ms 再试一次，直到用完这次的轮询次数。
+          if(i<19){ await wait(new Promise(resolve=>setTimeout(resolve,800))); continue; }
+          throw error;
+        }
         if(item?.verify){
           item=await resumeIfVerification(item);
           if(!item)return {ok:false,stopped:true,error:'视频页验证等待已停止',diag:{tries,reloaded}};

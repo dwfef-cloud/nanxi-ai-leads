@@ -70,8 +70,12 @@ if (process.platform === "win32") app.setAppUserModelId("com.nanxi.lead-desktop"
  */
 if (!app.requestSingleInstanceLock()) {
   console.warn("[desktop-shell] 已有实例在运行，本实例退出（同一时刻只允许一个壳驱动采集）");
+  trace("启动即退出：单实例锁被已有壳占用", "pid=" + process.pid);
   app.exit(0);
 }
+// 2026-12-21：启动/退出原因必须落盘。之前用户看到「启动就立马退出」，主进程 console 在快捷方式下全丢，
+// agent.log 里一个字都没有，分不清是崩溃、单实例退出还是被别处调了 quit。
+trace("壳进程启动", "pid=" + process.pid, "argv=" + JSON.stringify(process.argv.slice(1)));
 
 // 后端与桌面壳同包分发（nanxi-ai-leads/backend）。按壳自身位置解析，整个目录
 // 拷到任何路径都能跑；只有需要指向别处的后端实例时才用 BRIDGE_BACKEND_DIR 覆盖。
@@ -316,6 +320,19 @@ async function spawnBackend() {
     // 壳只显示「已自动拉起」然后整页数据空白，日志里一个字都没有。
     const logDir = path.join(APP_DATA_DIR, "logs");
     try { fs.mkdirSync(logDir, { recursive: true }); } catch (e) { /* 只读目录就放弃日志 */ }
+    // 启动前给日志瘦身：uvicorn.out.log 记的是每次长轮询，十几小时就能涨到 200MB。
+    // 曾经把 C 盘写到只剩 0.3GB，SQLite 写入报 OperationalError（database or disk is full），
+    // 正在跑的探索任务直接「顺序浏览失败（OperationalError）」停掉。
+    const rotateLog = (file, maxBytes) => {
+      try {
+        if (fs.statSync(file).size > maxBytes) {
+          try { fs.unlinkSync(file + ".1"); } catch (e) { /* 没有旧备份 */ }
+          fs.renameSync(file, file + ".1");
+        }
+      } catch (e) { /* 文件不存在就算了 */ }
+    };
+    rotateLog(path.join(logDir, "uvicorn.out.log"), 30 * 1024 * 1024);
+    rotateLog(path.join(logDir, "uvicorn.err.log"), 5 * 1024 * 1024);
     const outFd = (() => {
       try { return fs.openSync(path.join(logDir, "uvicorn.out.log"), "a"); }
       catch (e) { return "ignore"; }
@@ -1404,6 +1421,10 @@ function showMainWindow(pane) {
 
 function quitApp() {
   isQuitting = true;
+  try {
+    const site = (new Error().stack || "").split("\n").map((s) => s.trim()).find((s) => s && !s.includes("quitApp") && s.includes("main.js"));
+    trace("收到退出请求 quitApp", "pid=" + process.pid, "调用点=" + (site || "未知"));
+  } catch (_) {}
   app.quit();
 }
 
@@ -1797,7 +1818,7 @@ app.whenReady().then(async () => {
   installExitMenu();
   installGgaiAssetCache();
   // 第二实例被锁挡住后，把已在运行的那个窗口唤到前台
-  app.on("second-instance", () => showMainWindow());
+  app.on("second-instance", () => { trace("收到第二实例启动：把已有主窗唤到前台"); showMainWindow(); });
   // 探测默认 session 是否有抖音登录 cookie，喂给分区绑定：
   // 有 → 存量账号继续绑默认分区（老登录态不丢）；没有 → 新账号各开独立分区。
   // cookies.get 是异步的，指令到达前通常已完成；未完成时按「有登录态」处理更安全。
@@ -1888,10 +1909,12 @@ app.on("window-all-closed", () => {
   // 常驻模式：关窗只是隐藏，进程要继续活着跑采集与排期。
   // 只有拿不到托盘（图标资源坏了等极端情况）才退回「关窗即退出」，
   // 否则会留下一个看不见、又杀不掉的僵尸进程。
+  trace("window-all-closed", "tray=" + !!tray, "isQuitting=" + isQuitting);
   if (!tray) app.quit();
 });
 
 app.on("before-quit", () => {
+  trace("before-quit 开始退出清理", "pid=" + process.pid);
   isQuitting = true;
   // 增量更新：若 asar 有变更，在退出阶段替换（此时主进程即将释放文件句柄），
   // 替换成功后 relaunch 让新主进程代码生效。pending 标记被消费后不会重复重启。
@@ -1910,6 +1933,7 @@ app.on("before-quit", () => {
   // 后端跟着一起收：留孤儿后端会让排期在「没有执行器」的状态下空转到天亮。
   const killed = stopBackend();
   console.info("[desktop-shell] 退出：" + (killed ? "已停止后端" : "后端由外部启动，保留"));
+  trace("before-quit 后端处理完成", killed ? "已停止后端" : "后端由外部启动，保留");
   if (tray) {
     try { tray.destroy(); } catch (e) { /* 忽略 */ }
     tray = null;
