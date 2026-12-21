@@ -35,6 +35,7 @@ patch.json 中每个文件的 url = <base-url>/files/<target>/<相对路径>（�
   - 删除的文件不处理（增量更新只做覆盖/新增，不做删除，避免误删数据）
 """
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -42,10 +43,17 @@ import shutil
 import sys
 from pathlib import Path
 
-BACKEND_IGNORE_DIRS = {"__pycache__", ".venv", ".pytest_cache", "logs", "data", "tools"}
+BACKEND_IGNORE_DIRS = {"__pycache__", ".venv", ".pytest_cache", "logs", "data"}
 BACKEND_IGNORE_SUFFIX = (".pyc", ".bak", ".log", ".db")
 UI_IGNORE_DIRS = {"_verify", "__pycache__"}
 UI_IGNORE_SUFFIX = (".bak", ".old")
+
+# backend/tools 下只有启动必需的脚本允许进补丁；测试脚本、密钥脚本、json 仍排除。
+# 2026-12-21：prepare_live_stream_scope.py / prepare_comment_like_scope.py 曾被误判为测试脚本
+# 从安装包和补丁中一并排除，导致客户机点「启动评论获客任务」报「任务配置校验失败」。
+BACKEND_TOOLS_PATCH_ALLOW = ("tools/prepare_live_stream_scope.py",
+                              "tools/prepare_comment_like_scope.py",
+                              "tools/prepare_live_workflow_scope.py")
 
 
 def sha256_file(p: Path) -> str:
@@ -69,10 +77,14 @@ def iter_files(root: Path, ignore_dirs, ignore_suffix):
             yield rel, fp
 
 
-def snapshot(root: Path, sub: str, ignore_dirs, ignore_suffix):
+def snapshot(root: Path, sub: str, ignore_dirs, ignore_suffix, tools_allow=None):
     base = root / sub
     snap = {}
     for rel, fp in iter_files(base, ignore_dirs, ignore_suffix):
+        # tools 目录：默认整目录排除；显式给出 tools_allow 时只放行白名单脚本。
+        if rel.startswith("tools/"):
+            if tools_allow is None or rel not in tools_allow:
+                continue
         try:
             snap[rel] = (sha256_file(fp), fp.stat().st_size, fp)
         except OSError:
@@ -135,8 +147,8 @@ def main():
             add("ui", rel, digest, size, src)
 
     print("== backend ==")
-    old_be = snapshot(old, "backend", BACKEND_IGNORE_DIRS, BACKEND_IGNORE_SUFFIX)
-    new_be = snapshot(new, "backend", BACKEND_IGNORE_DIRS, BACKEND_IGNORE_SUFFIX)
+    old_be = snapshot(old, "backend", BACKEND_IGNORE_DIRS, BACKEND_IGNORE_SUFFIX, BACKEND_TOOLS_PATCH_ALLOW)
+    new_be = snapshot(new, "backend", BACKEND_IGNORE_DIRS, BACKEND_IGNORE_SUFFIX, BACKEND_TOOLS_PATCH_ALLOW)
     for rel, (digest, size, src) in sorted(new_be.items()):
         if rel not in old_be or old_be[rel][0] != digest:
             add("backend", rel, digest, size, src)
