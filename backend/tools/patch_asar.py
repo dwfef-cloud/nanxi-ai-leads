@@ -70,6 +70,19 @@ def patch(path, repl):
     files = walk(hdr)
     assert not [1 for _, m in files if m.get("unpacked")], "asar 含 unpacked 条目，需单独处理"
     ordered = sorted(files, key=lambda x: int(x[1]["offset"]))
+    # 版本号以 desktop/package.json 为准同步进 asar：否则增量补丁覆盖 asar 后
+    # app.getVersion() 仍是旧版本，客户端会反复弹出同一个更新提示。
+    dev_version = str(json.loads((DEV / "package.json").read_text(encoding="utf-8")).get("version") or "").strip()
+    if dev_version:
+        for _name, _meta in ordered:
+            if _name == "package.json":
+                _c = raw[ds + int(_meta["offset"]) : ds + int(_meta["offset"]) + _meta["size"]]
+                _obj = json.loads(_c.decode("utf-8"))
+                if _obj.get("version") != dev_version:
+                    _obj["version"] = dev_version
+                    repl = dict(repl)
+                    repl["package.json"] = (json.dumps(_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                break
     fb, changed, added = [], [], []
     names = set()
     for name, meta in ordered:

@@ -725,6 +725,9 @@ const SEARCH_ITEMS_JS = `(async () => {
       const card = cardOf(a);
       const cardText = clean(card.innerText);
       const userA = card.querySelector('a[href*="/user/"]');
+      const userM = userA && /\\/user\\/([^/?#]+)/.exec(userA.href || '');
+      const authorId = userM ? userM[1] : '';
+      const authorUrl = authorId ? 'https://www.douyin.com/user/' + authorId : '';
       let author = clean((userA && userA.innerText) || '').split('\\n')[0].slice(0, 40);
       // 搜索结果卡片不一定有作者主页链接，但文案里通常带 @昵称。
       // 线索采集要「谁在发」，拿不到就退一步从文案里取。
@@ -775,7 +778,7 @@ const SEARCH_ITEMS_JS = `(async () => {
       out.push({
         videoId: m[1],
         url: 'https://www.douyin.com/video/' + m[1],
-        author,
+        author, authorId, authorUrl,
         title: title.slice(0, 80),
         description: title.slice(0, 500),
         publishedAt,
@@ -3453,8 +3456,11 @@ async function suggestKeywords(cmd) {
 }
 
 const SEARCH_FILTERS = {
+  searchSort: {heading: ["排序依据", "排序方式", "排序"], values: {"0": "综合排序", "1": "最新发布", "2": "最多点赞"}},
   searchPublishTime: {heading: ["发布时间"], values: {"0": "不限", "1": "一天内", "2": "一周内", "3": "半年内"}},
+  searchDuration: {heading: ["视频时长"], values: {"0": "不限", "1": "1分钟以下", "2": "1-5分钟", "3": "5分钟以上"}},
   searchScope: {heading: ["搜索范围", "范围"], values: {"0": "不限", "1": "关注的人", "2": "最近看过", "3": "还未看过"}},
+  searchFormat: {heading: ["内容形式"], values: {"0": "不限", "1": "视频", "2": "图文"}},
 };
 
 const SEARCH_FILTER_OPTION_JS = `(headingLabels, optionLabel, action) => {
@@ -3562,6 +3568,9 @@ async function applyLeadgenSearchFilters(view, cmd, wait) {
   for(const field of Object.keys(SEARCH_FILTERS)){
     const setting=SEARCH_FILTERS[field], value=String(cmd[field]??"0"), label=setting.values[value];
     if(!label)return {ok:false,error:"搜索筛选值无效，请重新保存任务配置"};
+    // 默认「不限 / 综合排序」不需要点：过去每次都把 5 组逐个点成「不限」，
+    // 既拖慢还可能把用户选中的其他筛选冲掉。
+    if(value==="0")continue;
     const find=()=>evaluate(view,`(${SEARCH_FILTER_OPTION_JS})(${JSON.stringify(setting.heading)},${JSON.stringify(label)})`,8000).catch(()=>null);
     const waitOption=async(ms)=>{
       const deadline=Date.now()+ms;
@@ -4096,7 +4105,11 @@ async function readComments(cmd) {
   const { VIDEO_STATE_JS } = require("./leadgen-read");
   const urls = Array.isArray(cmd.videoUrls) ? cmd.videoUrls
     : (cmd.videoUrl ? [cmd.videoUrl] : []);
-  const limit = Math.max(4, Math.min(parseInt(cmd.limit, 10) || 40, 200));
+  // perVideoLimit：「每条视频最多读多少条评论」（线索采集的 maxCommentsPerVideo）。
+  // 不传时保持旧语义：limit 是整批视频的总上限。传了以后 limit 只是总量放大后的
+  // 兜底（每条视频独立截断），否则第一条视频读满就把后面几条全 break 掉了。
+  const perVideo = Math.max(0, Math.min(parseInt(cmd.perVideoLimit, 10) || 0, 200));
+  const limit = Math.max(4, Math.min(parseInt(cmd.limit, 10) || 40, perVideo > 0 ? 1200 : 200));
   // 自己作品「每篇停留」：自动回复逐篇读评论区时按页面设置的随机区间停留（毫秒；0=不停留）。
   // 不传这两个字段的调用方（监控/评论获客）保持原行为，不额外等待。
   const stayLo = Math.max(0, Math.min(parseInt(cmd.ownWorkDwellMinMs, 10) || 0, 180000));
@@ -4220,7 +4233,7 @@ async function readComments(cmd) {
         // 60 条上限时实测约 30s，留够余量给慢网络下的懒加载。
         // thorough（吞评检测）要滚几十屏读满 200 条，90s 不够，放宽到 240s
         const extractTimeout = cmd.thorough === true ? 240000 : 90000;
-        let page = await evaluate(view, commentExtractScript({ ...cmd, limit }), extractTimeout);
+        let page = await evaluate(view, commentExtractScript({ ...cmd, limit: perVideo > 0 ? perVideo : limit }), extractTimeout);
         // 兜底：窗口明明 show 了但被别的窗口盖住（远程桌面 / 息屏唤醒常见），
         // Chromium 仍判 hidden，懒加载照样不触发。这时短暂真显示 + 置顶逼它认一帧，
         // 重读一次；置顶立即还回去，不挡用户。
@@ -4228,7 +4241,7 @@ async function readComments(cmd) {
           try { if (typeof view.showForCheck === "function") view.showForCheck(); } catch (_) {}
           await new Promise((r) => setTimeout(r, 450));
           try { if (typeof view.releaseTopmost === "function") view.releaseTopmost(); } catch (_) {}
-          page = await evaluate(view, commentExtractScript({ ...cmd, limit }), extractTimeout);
+          page = await evaluate(view, commentExtractScript({ ...cmd, limit: perVideo > 0 ? perVideo : limit }), extractTimeout);
         }
         if (immersiveFeed) {
           const panelAfterRead = await readPanel();
@@ -4242,7 +4255,10 @@ async function readComments(cmd) {
           navigation: reusedCurrentPage ? "reused-current-video" : "loaded-target-video",
           currentVideoId: currentId || null };
         if (page.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
+        const before = out.length;
+        const videoCap = Math.max(0, Math.min(perVideo > 0 ? perVideo : limit, limit - before));
         for (const c of page.comments || []) {
+          if (out.length - before >= videoCap) break;
           out.push({ ...c, videoId, videoUrl: url, caption: page.caption || "" });
           if (out.length >= limit) break;
         }
@@ -5642,6 +5658,9 @@ async function runOne(cmd) {
       ? Math.max(6*60*1000,(Math.max(0,Math.min(3600,Number(cmd.seconds)))+120)*1000) : 6*60*1000;
     if (cmd.type === "inspect-video" || cmd.type === "watch-video") hardTimeoutMs = 8 * 60 * 60 * 1000;
     if (cmd.type === "search-videos") hardTimeoutMs = 8 * 60 * 60 * 1000;
+    // 一次读多条视频的评论（线索采集按 perVideoLimit 批量下发）比旧场景慢，
+    // 但必须略小于后端 browser.TIMEOUTS 的 600s，让壳先给出可读的失败原因。
+    if (cmd.type === "read-comments") hardTimeoutMs = Math.max(hardTimeoutMs, 9 * 60 * 1000);
     if (cmd.type === "warmup-watch" && (cmd.titleKeywords?.length || cmd.persona?.aiRole || cmd.persona?.aiPrompt || cmd.persona?.aiGoal)) {
       const remainingMs = Math.min(8 * 60 * 60 * 1000, Number(cmd.deadlineMs) - Date.now());
       if (remainingMs > 0) hardTimeoutMs = Math.max(hardTimeoutMs, remainingMs + 20000);

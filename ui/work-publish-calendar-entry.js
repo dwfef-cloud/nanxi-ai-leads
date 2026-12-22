@@ -329,10 +329,41 @@
     if (v < 1e12) v *= 1000;  /* 兼容秒级时间戳 */
     return Math.floor(v);
   }
+  function parseTimestamp(value) {
+    if (value == null || value === "") return 0;
+    var raw = String(value).trim();
+    var numeric = Number(raw);
+    if (isFinite(numeric) && numeric > 0) {
+      if (numeric < 1e12) numeric *= 1000;  /* 兼容秒级时间戳 */
+      return Math.floor(numeric);
+    }
+    var parsed = Date.parse(raw);
+    return isFinite(parsed) ? parsed : 0;
+  }
+  function immediateRunAt(it, task) {
+    var defaults = task && task.planDefaults;
+    if (!defaults || String(defaults.mode || "") !== "immediate") return 0;
+    var candidates = [
+      it && it.publishedAt,
+      it && it.submittedAt,
+      it && it.startedAt,
+      task && task.startedAt,
+      it && it.createdAt,
+      task && task.createdAt,
+      task && task.updatedAt
+    ];
+    for (var i = 0; i < candidates.length; i++) {
+      var ms = parseTimestamp(candidates[i]);
+      if (ms > 0) return ms;
+    }
+    return 0;
+  }
   function effRunAt(it, task) {
     var t = parseRunAt(it && it.schedule);
     if (t) return t;
-    return parseRunAt(task && task.schedule);
+    t = parseRunAt(task && task.schedule);
+    if (t) return t;
+    return immediateRunAt(it, task);
   }
   function classify(it, task) {
     var s = String((it && it.status) || "draft");

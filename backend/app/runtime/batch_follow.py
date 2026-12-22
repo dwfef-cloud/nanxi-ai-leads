@@ -19,9 +19,11 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 # 领取规则的跳过原因（页面「领取规则」文案对应的 8 类）
@@ -708,6 +710,12 @@ def start_batch(db_path, payload: Any) -> dict:
         return {"ok": False, "reason": "请至少选择一个执行账号"}
     if config.get("share") and not str(config.get("profileShareFriends") or "").strip():
         return {"ok": False, "reason": "请填写接收主页的好友昵称、备注名或群聊名称"}
+    try:
+        free_bytes = shutil.disk_usage(Path(db_path).resolve().parent).free
+    except OSError as exc:
+        return {"ok": False, "reason": f"无法检查数据盘剩余空间，批量跟进未启动：{exc}"}
+    if free_bytes < 1024 ** 3:
+        return {"ok": False, "reason": "数据盘剩余空间不足 1 GB，批量跟进未启动。请先释放空间再启动。"}
     blocked = _start_block_reason(db_path)
     if blocked:
         return {"ok": False, "reason": blocked}
@@ -744,7 +752,7 @@ def stop_batch(db_path, payload: Any) -> dict:
     stopped = len(requested_stop) + len(reconciled)
     if requested_stop:
         placeholders = ",".join("?" for _ in requested_stop)
-        with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
+        with sqlite3.connect(str(db_path), timeout=15) as con:
             con.execute(
                 f"UPDATE batch_follow_runs SET status='stopping' WHERE id IN ({placeholders}) "
                 "AND status IN ('running','paused','pending','preparing','queued')",

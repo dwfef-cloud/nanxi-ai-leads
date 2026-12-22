@@ -177,8 +177,8 @@ def _persona_payload(cfg: Mapping[str, Any], account_id: str) -> dict:
 
 
 def _comment_text(db_path, cfg: Mapping[str, Any], account_id: str, *, nickname: str,
-                  works_title: str) -> tuple[str, str]:
-    """返回 (正文, 失败原因)。AI 模式失败时返回空正文 —— 不拿话术冒充 AI 结果。"""
+                  works_title: str) -> tuple[str, str, str]:
+    """返回 (正文, 原因, 结果码)。AI 模式失败时返回空正文 —— 不拿话术冒充 AI 结果。"""
     if cfg.get("profileCommentUseAi") is not False:
         from app.execution.live_leadgen import GenerationError, generate
 
@@ -186,14 +186,15 @@ def _comment_text(db_path, cfg: Mapping[str, Any], account_id: str, *, nickname:
             generated = generate(db_path, _persona_payload(cfg, account_id), {
                 "title": works_title, "nickname": nickname})
         except GenerationError as exc:
-            return "", f"AI 生成评论失败：{exc}"
+            return "", f"AI 生成评论失败：{exc}", "generation_failed"
         if not generated.get("ok"):
-            return "", str(generated.get("reason") or "AI 未生成可发送的评论")
-        return str(generated.get("text") or ""), ""
+            return ("", str(generated.get("reason") or "AI 未生成可发送的评论"),
+                    str(generated.get("code") or "generation_failed"))
+        return str(generated.get("text") or ""), "", ""
     text = _fill(_pick_line(cfg.get("commentTemplate")), nickname)
     if not 5 <= len(text) <= 60:
-        return "", "评论话术为空或长度不在 5 到 60 字之间"
-    return text, ""
+        return "", "评论话术为空或长度不在 5 到 60 字之间", "invalid_template"
+    return text, "", ""
 
 
 def _dm_text(db_path, cfg: Mapping[str, Any], account_id: str, *, nickname: str) -> tuple[str, str]:
@@ -388,10 +389,13 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
                 random.randint(1, 100) <= int(cfg.get("profileFirstWorkCollectPercent") or 0):
             run_action("favorite-video", video_url=work_url, nickname=nickname)
         if cfg.get("enableProfileFirstComment") is not False and not stopped():
-            text, why = _comment_text(db_path, cfg, account_id, nickname=nickname,
-                                      works_title=works_title)
+            text, why, code = _comment_text(db_path, cfg, account_id, nickname=nickname,
+                                            works_title=works_title)
             if not text:
-                stats["failed"] += 1
+                if code == "not_suitable":
+                    stats["skipped"] += 1
+                else:
+                    stats["failed"] += 1
                 problems.append(f"post-comment:{why}")
             else:
                 _append_reviewed_comment(live_scope.monitor_scope_file(run_id, account_id),

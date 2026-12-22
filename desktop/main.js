@@ -642,6 +642,9 @@ function protectRemoteView(webContents) {
 }
 
 function attachAuto(entry) {
+  if (!entry.view.webContents.isDestroyed()) {
+    entry.view.webContents.setAudioMuted(!!systemSettings.get().allViewsMuted);
+  }
   if (win && !win.isDestroyed()) {
     // 执行器为人工验证把页面弹到独立 parking 窗时，绝不能被大屏 400ms 的坐标刷新
     // 抢回去：否则验证页从独立窗消失、独立窗变白壳，用户也没法过验证（2026-12-20）。
@@ -671,6 +674,9 @@ function detachAuto(entry) {
     entry.surface.park();
   }
   entry.attached = false;
+  if (!entry.view.webContents.isDestroyed()) {
+    entry.view.webContents.setAudioMuted(true);
+  }
 }
 
 function sendStatus(kind, payload) {

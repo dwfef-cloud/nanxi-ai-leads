@@ -668,6 +668,13 @@ def _leads_for_batch(args: dict) -> dict:
     limit = min(50000, max(1, int(args.get("limit") or 50000)))
     filters = args.get("filters") if isinstance(args.get("filters"), Mapping) else {}
     where, params, _ = _leads_where(filters)
+    if _scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='batch_follow_items'"
+    ):
+        where.append(
+            "id NOT IN (SELECT DISTINCT lead_id FROM batch_follow_items "
+            "WHERE status='success' AND lead_id IS NOT NULL AND lead_id!='')"
+        )
     clause = " WHERE " + " AND ".join(where) if where else ""
     rows = _rows(f"SELECT * FROM leads{clause} ORDER BY {_LEAD_ORDER} LIMIT ?", tuple(params) + (limit,))
     items = _public_rows(rows)
@@ -4993,7 +5000,8 @@ def _browser_probe(payload: Any) -> dict:
         # 探针要能复现任务的真实搜索：同一账号分区 + 同样的发布时间/搜索范围筛选
         if args.get("accountId") or record.get("accountId"):
             cmd["accountId"] = str(args.get("accountId") or record.get("accountId"))
-        for filter_key in ("searchPublishTime", "searchScope"):
+        for filter_key in ("searchSort", "searchPublishTime", "searchDuration",
+                           "searchScope", "searchFormat"):
             raw = args.get(filter_key, record.get(filter_key))
             if raw is not None and str(raw) != "":
                 cmd[filter_key] = str(raw)

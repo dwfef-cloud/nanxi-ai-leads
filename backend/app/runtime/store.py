@@ -55,6 +55,14 @@ _DDL = [
         first_seen_ms INTEGER NOT NULL,
         PRIMARY KEY(task_id, item_key)
     )""",
+    # 线索采集已读评论的视频：同一任务下次再搜到同一批视频时跳过，
+    # 否则每次启动都只读到搜索结果头部那条视频、其余评论永远采不到。
+    """CREATE TABLE IF NOT EXISTS entity_seen (
+        task_id TEXT NOT NULL,
+        video_id TEXT NOT NULL,
+        first_seen_ms INTEGER NOT NULL,
+        PRIMARY KEY(task_id, video_id)
+    )""",
     """CREATE TABLE IF NOT EXISTS monitor_live_targets (
         task_id TEXT NOT NULL,
         target_key TEXT NOT NULL,
@@ -288,6 +296,38 @@ def seen_mark(db_path, task_id: str, keys: list[str]) -> int:
             cur = con.execute(
                 "INSERT OR IGNORE INTO monitor_seen(task_id, item_key, first_seen_ms) "
                 "VALUES(?,?,?)", (task_id, str(key)[:200], stamp))
+            added += 1 if cur.rowcount else 0
+        con.commit()
+        return added
+    finally:
+        con.close()
+
+
+# --------------------------------------------------------------------------
+# 线索采集：已读评论的视频去重（按任务）
+# --------------------------------------------------------------------------
+def entity_seen_ids(db_path, task_id: str) -> set[str]:
+    con = connect(db_path)
+    try:
+        return {str(r[0]) for r in con.execute(
+            "SELECT video_id FROM entity_seen WHERE task_id=?", (str(task_id),))}
+    finally:
+        con.close()
+
+
+def entity_seen_mark(db_path, task_id: str, video_ids: list[str]) -> int:
+    """标记本任务已读评论的视频；返回真正新增的条数。"""
+    ids = [str(v).strip() for v in (video_ids or []) if str(v).strip()]
+    if not ids:
+        return 0
+    stamp = int(time.time() * 1000)
+    con = connect(db_path)
+    try:
+        added = 0
+        for vid in ids:
+            cur = con.execute(
+                "INSERT OR IGNORE INTO entity_seen(task_id, video_id, first_seen_ms) "
+                "VALUES(?,?,?)", (str(task_id), vid[:80], stamp))
             added += 1 if cur.rowcount else 0
         con.commit()
         return added

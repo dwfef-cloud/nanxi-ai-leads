@@ -23,7 +23,12 @@
  */
 "use strict";
 
-const fs = require("fs");
+// Electron 主进程里 require("fs") 被 asar 补丁接管：对以 .asar 结尾的路径
+// （如 staging/asar/app.asar、resources/app.asar）做 write/copy/rename/read 时，
+// 会被当成打开归档解析并抛 "Invalid package <路径>"。
+// 补丁搬运 asar 必须走 original-fs 绕过这层拦截。
+let fs;
+try { fs = require("original-fs"); } catch (_) { fs = require("fs"); }
 const path = require("path");
 const crypto = require("crypto");
 const http = require("http");

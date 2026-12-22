@@ -181,6 +181,29 @@ def _int(value: Any, default: int, lo: int, hi: int) -> int:
     return max(lo, min(num, hi))
 
 
+def _pos_int(value: Any, default: int, lo: int, hi: int) -> int:
+    """同 _int，但 0 / 负数 / 非数字回落到默认值。
+
+    页面数字输入框没填时存的是 0：以前 _int(0, 40, 4, 60) 会被钳成 4，
+    用户看到的就是「采集评论只采回 4 条就停」。
+    """
+    try:
+        num = int(float(value))
+    except (TypeError, ValueError):
+        return default
+    if num <= 0:
+        return default
+    return max(lo, min(num, hi))
+
+
+def _video_id_of(item: dict | None, url: str = "") -> str:
+    vid = str((item or {}).get("videoId") or "").strip()
+    if vid:
+        return vid
+    m = re.search(r"/video/(\d{6,})", str(url or ""))
+    return m.group(1) if m else ""
+
+
 def _num(value: Any, default: float, lo: float, hi: float) -> float:
     try:
         num = float(value)
@@ -374,8 +397,11 @@ def run_entity(db_path, rec: dict, ctx: Ctx) -> None:
     # 上限必须和设置页/配置层同口径（leadgen_config.MAX_VIDEOS=200）。
     # 2026-11-19 之前这里硬写 20：页面能填 200、壳侧按 200 抓，到了执行器被静默砍成 20，
     # 用户看到的就是「填了 60 只跑 20，日志也不说为什么」。
-    video_max = _int(_pick(cfg, "videoMax", "videosPerKeyword"), 6, 1, leadgen_config.MAX_VIDEOS)
-    comment_limit = _int(_pick(cfg, "maxCommentsPerVideo", "commentLimit", "commentsPerVideo"), 40, 4, 60)
+    video_max = _pos_int(_pick(cfg, "videoMax", "videosPerKeyword"), 20, 1, leadgen_config.MAX_VIDEOS)
+    # maxCommentsPerVideo 是「每条视频最多读多少条评论」；页面没填时存 0，
+    # 必须回落到 40，不能被 _int 钳成下限 4（那样每次只采回 4 条就结束）。
+    comment_limit = _pos_int(
+        _pick(cfg, "maxCommentsPerVideo", "commentLimit", "commentsPerVideo"), 40, 4, 60)
     threshold = _threshold()
 
     if not (keywords or video_urls or author_urls):
@@ -386,7 +412,7 @@ def run_entity(db_path, rec: dict, ctx: Ctx) -> None:
 
     log(ctx, f"开始线索采集：关键词 {('、'.join(keywords) or '无')}，"
              f"指定视频 {len(video_urls)} 条，博主 {len(author_urls)} 个，"
-             f"每个关键词最多 {video_max} 条视频", "normal")
+             f"每个关键词最多 {video_max} 条视频、每条视频最多 {comment_limit} 条评论", "normal")
 
     targets: list[dict] = [{"type": "keyword", "value": kw} for kw in keywords]
     targets += [{"type": "video", "value": u} for u in video_urls]
@@ -419,9 +445,19 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     keyword = ""
     if target["type"] == "keyword":
         keyword = target["value"]
-        log(ctx, f"搜索关键词「{keyword}」（最多 {video_max} 条视频）")
-        res = browser.execute({"type": "search-videos", "keyword": keyword,
-                               "limit": video_max},
+        # 多搜一些候选：排在搜索头部的视频可能已经采过，只按 video_max 搜的话
+        # 每次拿到的都是同一小批视频。
+        pool = min(max(video_max * 3, 15), 60)
+        log(ctx, f"搜索关键词「{keyword}」（最多采 {video_max} 条视频，每条最多 {comment_limit} 条评论）")
+        search_cmd = {"type": "search-videos", "keyword": keyword, "limit": pool}
+        # 官方搜索筛选（排序/发布时间/时长/范围/内容形式）以前只给「顺序浏览」传了，
+        # 线索采集从来没传过 —— 页面设了「一周内 / 还未看过」，实际搜的却是不限。
+        for field in ("searchSort", "searchPublishTime", "searchDuration",
+                      "searchScope", "searchFormat"):
+            value = str((filters or {}).get(field) or "0").strip()
+            if value and value != "0":
+                search_cmd[field] = value
+        res = browser.execute(search_cmd,
                               db_path=ctx.db_path,
                               log=lambda m, l="normal": log(ctx, m, l),
                               stop_check=ctx.stop.is_set,
@@ -434,7 +470,31 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
         ctx.bump(videos=len(items))
         log(ctx, f"关键词「{keyword}」找到 {len(items)} 条视频"
                  + ("（含作者信息）" if any(i.get("author") for i in items) else ""))
-        urls = [str(i.get("url") or "") for i in items if i.get("url")][:video_max]
+        # 已采过评论的视频直接跳过：同一关键词每次搜到的头部结果相同，
+        # 不跳过就会每次重复读同一条视频（日志里「重复跳过 55 条」）。
+        seen_ids = store.entity_seen_ids(ctx.db_path, ctx.task_id)
+        seen_urls = set()
+        urls = []
+        skipped_seen = 0
+        for item in items:
+            url = str(item.get("url") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            vid = _video_id_of(item, url)
+            if vid and vid in seen_ids:
+                skipped_seen += 1
+                continue
+            seen_urls.add(url)
+            urls.append(url)
+            if len(urls) >= video_max:
+                break
+        stats["fresh"] = len(urls)
+        if skipped_seen:
+            log(ctx, f"关键词「{keyword}」跳过已采过评论的视频 {skipped_seen} 条")
+        if not urls:
+            log(ctx, f"关键词「{keyword}」这 {len(items)} 条视频都已采过评论，"
+                     f"没有新的可采视频；请换关键词或调整搜索筛选后再试", "warning")
+            return stats
         # 作者本身也是线索：先把「谁在发」记下来
         for item in items:
             author = str(item.get("author") or "").strip()
@@ -447,6 +507,7 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
                 keyword=keyword, source="entity_author", task_id=ctx.task_id,
                 video_url=str(item.get("url") or ""), video=str(item.get("title") or ""),
                 video_id=str(item.get("videoId") or ""),
+                comment_user_id=str(item.get("authorId") or ""),
                 account=ctx.account_id, status="collected")
             if created:
                 stats["leads"] += 1
@@ -482,24 +543,49 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
 
     if not urls:
         return stats
-    # filters 在这里就是整份任务配置（调用方按位置把 cfg 传进来的），
-    # 「采集二级评论」开关一直存在，但这条链路从来没传过 —— 开了等于没开。
-    command = {"type": "read-comments", "videoUrls": urls, "limit": comment_limit}
-    if (filters or {}).get("expandSubComments") is True:
-        command["expandSubComments"] = True
-    res = browser.execute(command,
-                          db_path=ctx.db_path,
-                          log=lambda m, l="normal": log(ctx, m, l),
-                          stop_check=ctx.stop.is_set,
+    # filters 在这里就是整份任务配置（调用方按位置把 cfg 传进来的）。
+    # 旧实现把 maxCommentsPerVideo 当成「整批视频的评论总上限」下发，而指令里的
+    # limit 是壳侧的总条数上限：第一条视频读满（60 条）或只读了 4 条（0 被钳了下限）
+    # 就 break，后面 5 条视频根本没打开 —— 用户看到的就是「采几条就停」。
+    # 现在按视频逐条下发：perVideoLimit 控制每条视频的评论上限，总量按视频数放大；
+    # 壳端按 12 条一批处理，这里每批 6 条分批下发，单批失败不影响其余视频。
+    expand_sub = (filters or {}).get("expandSubComments") is True
+    comments: list[dict] = []
+    read_urls: list[str] = []
+    failed_batches = 0
+    first_error = ""
+    chunks = [urls[i:i + 4] for i in range(0, len(urls), 4)]
+    for chunk in chunks:
+        if ctx.stop.is_set():
+            break
+        command = {"type": "read-comments", "videoUrls": chunk,
+                   "limit": comment_limit * len(chunk),
+                   "perVideoLimit": comment_limit}
+        if expand_sub:
+            command["expandSubComments"] = True
+        res = browser.execute(command,
+                              db_path=ctx.db_path,
+                              log=lambda m, l="normal": log(ctx, m, l),
+                              stop_check=ctx.stop.is_set,
                               account_id=ctx.account_id, engine=ctx.engine)
-    if not res.get("ok"):
-        _fail(ctx, f"读取评论失败：{res.get('error') or '未知原因'}")
+        if not res.get("ok"):
+            failed_batches += 1
+            first_error = first_error or str(res.get("error") or "未知原因")
+            _fail(ctx, f"读取评论失败：{res.get('error') or '未知原因'}")
+            continue
+        batch = res.get("comments") or []
+        comments.extend(batch)
+        read_urls.extend(chunk)
+        # 读过的视频记入去重表：哪怕这条 0 条评论，下次也不再重复消耗。
+        store.entity_seen_mark(ctx.db_path, ctx.task_id,
+                               [_video_id_of(None, u) for u in chunk if _video_id_of(None, u)])
+        if not batch:
+            log(ctx, f"这批 {len(chunk)} 条视频没读到评论：{res.get('note') or '评论区为空'}", "warning")
+    if failed_batches and not read_urls:
         return stats
-    comments = res.get("comments") or []
     stats["comments"] = len(comments)
     ctx.bump(comments=len(comments))
     if not comments:
-        log(ctx, f"这一批 {len(urls)} 条视频没读到评论：{res.get('note') or '评论区为空'}", "warning")
         return stats
 
     filters = filters or {}
