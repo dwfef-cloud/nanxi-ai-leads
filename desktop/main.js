@@ -557,6 +557,46 @@ function ensureAutoViewFor(viewKey) {
   return entry;
 }
 
+/* 实况大屏 · 采集窗口实时抓帧（MediaCrawler）：
+   MediaCrawler 采集时自己的 Chrome 另起进程，画面由后端抓帧、页面 <img> 渲染在大屏卡片里。
+   这些账号的卡片不能再叠壳里的原生 BrowserView（否则会盖住抓帧画面），
+   所以壳每秒问一次后端 /live-collect/frames，把在抓帧的账号记下来，坐标同步时跳过。 */
+const liveCollectAccounts = new Map(); // accountId -> 最近一次上报时间
+function startLiveCollectWatch() {
+  if (startLiveCollectWatch.__started) return;
+  startLiveCollectWatch.__started = true;
+  const poll = () => {
+    let req;
+    try {
+      req = http.get(BRIDGE_BASE + "/live-collect/frames", (res) => {
+        if (res.statusCode !== 200) { res.resume(); return; }
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { if (body.length < 512 * 1024) body += chunk; });
+        res.on("end", () => {
+          let data = null;
+          try { data = JSON.parse(body); } catch (_) { return; }
+          if (!data || !Array.isArray(data.frames)) return;
+          const now = Date.now();
+          for (const f of data.frames) {
+            const acc = String((f && f.accountId) || "").trim();
+            if (!acc) continue;
+            if (f.active) liveCollectAccounts.set(acc, now);
+            else liveCollectAccounts.delete(acc);
+          }
+          for (const [acc, at] of liveCollectAccounts) {
+            if (now - at > 15000) liveCollectAccounts.delete(acc);
+          }
+        });
+      });
+      req.on("error", () => {});
+      req.setTimeout(1500, () => req.destroy());
+    } catch (_) { /* 后端还没起：下一轮再试 */ }
+  };
+  poll();
+  setInterval(poll, 1000).unref?.();
+}
+
 /* ---------------------------- 原生执行页的可见性确认，不再采样/镜像画面 */
 let liveFollowTimer = null;
 
@@ -642,6 +682,11 @@ function protectRemoteView(webContents) {
 }
 
 function attachAuto(entry) {
+  if (entry.accountId && liveCollectAccounts.has(String(entry.accountId))) {
+    // 该账号的采集画面正在大屏由实时抓帧展示，原生视图不要再叠上去
+    entry.attached = false;
+    return;
+  }
   if (!entry.view.webContents.isDestroyed()) {
     entry.view.webContents.setAudioMuted(!!systemSettings.get().allViewsMuted);
   }
@@ -1250,6 +1295,19 @@ function handleViewChannel(channel, argsJson) {
         note: "dashboard inactive",
       };
     }
+    const liveAccount = viewKeyAccount(viewKey);
+    if (liveAccount && liveCollectAccounts.has(liveAccount)) {
+      const activeEntry = resolveAutoView(viewKey).entry;
+      if (activeEntry && activeEntry.attached && !activeEntry.surface?.isPoppedForVerify?.()) {
+        try { detachAuto(activeEntry); } catch (_) { /* 摘除失败不影响抓帧展示 */ }
+      }
+      return {
+        success: true,
+        mode: "live-frame",
+        viewKey,
+        note: "live-collect frame shown on dashboard",
+      };
+    }
     // 大屏发的是任务级 key（entity_/monitor_/publish_），视图是账号级的 → 归一后再找。
     // 未登记时取该账号现有执行页面，禁止为大屏另开平台页。
     const resolved = resolveAutoView(viewKey);
@@ -1722,6 +1780,7 @@ async function createWindow(pane) {
   });
   startBoundsLoop();
   startLiveFollow();
+  startLiveCollectWatch();
   startGgaiThemeWatch(win);
   // Login and dashboard now reuse the execution surface; no spare platform tab.
 

@@ -14,6 +14,7 @@ WebUI API（127.0.0.1:8080）启动抖音搜索/评论采集，再把产出
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import subprocess
@@ -22,6 +23,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 # 与 app/services/crawl_service.py 同源的源码定位顺序
@@ -140,12 +142,30 @@ def _int(raw: Any, default: int = 0) -> int:
         return default
 
 
-def _outputs_dir() -> Path:
-    return root() / "data" / "douyin" / "json"
+def _outputs_dir(task_id: str = "") -> Path:
+    """任务输出目录：带 task_id 时读 MediaCrawler 的独立子目录（多账号并行互不串数据）。"""
+    base = root() / "data" / "douyin" / "json"
+    tag = _task_tag(task_id)
+    return (base / tag) if tag else base
 
 
-def _snapshot_outputs() -> dict[str, float]:
-    d = _outputs_dir()
+def _task_tag(task_id: str) -> str:
+    """与 MediaCrawler api/services/crawler_manager.task_output_tag 同口径：t + sha1 前 12 位。"""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return ""
+    return "t" + hashlib.sha1(tid.encode("utf-8")).hexdigest()[:12]
+
+
+def live_dir() -> Path:
+    """实况抓帧目录：MediaCrawler 抓帧写这里，后端 /live-collect/* 接口从这里读。"""
+    from app import paths
+
+    return paths.DATA_DIR / "live_collect"
+
+
+def _snapshot_outputs(task_id: str = "") -> dict[str, float]:
+    d = _outputs_dir(task_id)
     if not d.is_dir():
         return {}
     return {str(p): p.stat().st_mtime for p in d.glob("*.json*")}
@@ -177,11 +197,11 @@ def _read_json_file(path: Path) -> list[dict]:
     return [data] if isinstance(data, dict) else []
 
 
-def _read_outputs(before: dict[str, float]) -> tuple[list[dict], list[dict]]:
+def _read_outputs(before: dict[str, float], task_id: str = "") -> tuple[list[dict], list[dict]]:
     """读取本次新产出的 (视频, 评论)。"""
     videos: list[dict] = []
     comments: list[dict] = []
-    d = _outputs_dir()
+    d = _outputs_dir(task_id)
     if not d.is_dir():
         return videos, comments
     for path in sorted(d.glob("*.json*")):
@@ -427,7 +447,10 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
     if not cookie_str:
         log("当前账号未导出 CK，MediaCrawler 将使用扫码登录", "warning")
 
-    before = _snapshot_outputs()
+    # 多账号并行：每次运行用独立 task_id（run_id）→ MediaCrawler 起独立子进程 + 独立输出目录，
+    # 互不争抢单进程、互不串数据；account_id/live_dir 用于实况大屏抓帧。
+    mc_task_id = str(getattr(ctx, "run_id", "") or f"{ctx.task_id}:{ctx.account_id}")
+    before = _snapshot_outputs(mc_task_id)
     payload = {
         "platform": "dy",
         "login_type": login_type,
@@ -440,6 +463,9 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         "headless": False,
         "max_notes_count": min(max(video_max, 1), 60),
         "max_comments_count": comment_limit,
+        "task_id": mc_task_id,
+        "account_id": str(ctx.account_id or ""),
+        "live_dir": str(live_dir()),
     }
     if cookie_str:
         payload["cookies"] = cookie_str
@@ -458,7 +484,7 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         if time.time() >= deadline:
             # 别浪费已经采到的数据：先停子进程，再按已落盘的部分结果继续过滤入库
             try:
-                _request("POST", "/api/crawler/stop", timeout=5)
+                _request("POST", "/api/crawler/stop", {"task_id": mc_task_id}, timeout=5)
             except Exception:
                 pass
             time.sleep(3)
@@ -466,13 +492,13 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
             break
         if stop_check and stop_check():
             try:
-                _request("POST", "/api/crawler/stop", timeout=5)
+                _request("POST", "/api/crawler/stop", {"task_id": mc_task_id}, timeout=5)
             except Exception:
                 pass
             return {"ok": False, "error": "已手动停止"}
         time.sleep(2)
         try:
-            st = _request("GET", "/api/crawler/status", timeout=5)
+            st = _request("GET", "/api/crawler/status?task_id=" + quote(mc_task_id, safe=""), timeout=5)
         except Exception:
             continue
         if st.get("status") in ("idle", "error"):
@@ -483,7 +509,7 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
             last_note = time.time()
             log(f"MediaCrawler 采集中：关键词「{keyword}」（{st.get('status')}）")
 
-    raw_videos, raw_comments = _read_outputs(before)
+    raw_videos, raw_comments = _read_outputs(before, mc_task_id)
     videos = filter_videos(raw_videos, cfg, log)
     # 评论只对通过视频筛选的作品生效，避免「一周内」筛掉的视频评论仍入库
     if raw_videos:

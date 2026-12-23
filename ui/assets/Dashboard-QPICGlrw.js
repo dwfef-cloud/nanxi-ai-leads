@@ -3792,6 +3792,7 @@ const ks = { class: "dashboard-view" },
                                       "div",
                                       {
                                         key: s.id,
+                                        "data-account": String(s.accountId || s.id || ""),
                                         class: ne([
                                           "task-window",
                                           { "active-window": Y.value === s.id },

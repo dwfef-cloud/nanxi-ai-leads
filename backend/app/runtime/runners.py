@@ -307,6 +307,29 @@ def existing_account_ids(db_path, ids, platform: str = "douyin"):
     return [value for value in wanted if value in existing]
 
 
+def selected_accounts(db_path, rec: dict, cfg: dict) -> list[str]:
+    """实体线索采集的执行账号清单：任务里多选的账号（还在账号池里的）全部返回，供并行采集。
+
+    返回 [] 表示没勾选/全失效，由调用方回落单账号口径。
+    """
+    raw = _pick(cfg, "selectedAccounts", "accounts", default=[])
+    candidates: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                val = str(item.get("id") or item.get("accountId") or "").strip()
+            else:
+                val = str(item or "").strip()
+            if val and val not in candidates:
+                candidates.append(val)
+    if not candidates:
+        return []
+    valid = existing_account_ids(db_path, candidates, platform="douyin")
+    if valid is None:
+        return candidates
+    return list(valid)
+
+
 def resolve_account(db_path, rec: dict, cfg: dict) -> str:
     """任务归属账号：优先任务自身记录，其次唯一活跃账号。
 

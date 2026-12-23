@@ -57,8 +57,9 @@ class Handle:
     trigger: str
 
 
-def _key(kind: str, task_id: str) -> str:
-    return f"{kind}:{task_id}"
+def _key(kind: str, task_id: str, account_id: str = "") -> str:
+    """运行表键：一个任务每个账号一个实例（多账号并行线索采集各跑各的）。"""
+    return f"{kind}:{task_id}:{account_id}"
 
 
 def _record(db_path, kind: str, task_id: str) -> dict | None:
@@ -80,12 +81,6 @@ def start(db_path, kind: str, task_id: str, trigger: str = "manual") -> dict:
         return {"success": False, "error": f"不支持的运行时类型：{kind}"}
     if not task_id:
         return {"success": False, "error": "缺少任务 id"}
-
-    with _LOCK:
-        existing = _RUNS.get(_key(kind, task_id))
-        if existing and existing.thread.is_alive():
-            return {"success": True, "status": "running", "runId": existing.run_id,
-                    "note": "任务已在运行，本次未重复启动", "already": True}
 
     rec = _record(db_path, kind, task_id)
     if not isinstance(rec, dict):
@@ -148,81 +143,126 @@ def start(db_path, kind: str, task_id: str, trigger: str = "manual") -> dict:
                     "retryAfterSec": remaining,
                     "error": f"距上次养号结束不足 3 分钟，请 {remaining} 秒后再启动"}
 
-    with _LOCK:
-        busy = [h for h in _RUNS.values()
-                if h.account_id == account_id and h.thread.is_alive()]
-        if account_id in _ACCOUNT_LEASES:
-            return {"success": False, "busy": True, "error": "该账号正在读取评论或执行受限互动，请先停止"}
-        if busy:
-            return {"success": False, "busy": True,
-                    "error": f"账号 {account_id} 正在执行其他任务（{busy[0].name}），稍后重试"}
-
-    run_id = store.run_begin(
-        db_path, kind, task_id, str(rec.get("name") or ""), account_id,
-        trigger=trigger, engine=engine)
-    ctx = runners.Ctx(kind=kind, db_path=Path(db_path), task_id=task_id,
-                      name=str(rec.get("name") or task_id), account_id=account_id,
-                      run_id=run_id, trigger=trigger, engine=engine)
+    # 常规线索采集（MediaCrawler 引擎）多选账号时，每个账号各起一个运行时实例并行采集；
+    # 其它任务（养号/监控/吞评检测/自动回复）仍单账号。
+    account_ids = [account_id]
+    if entity_mc:
+        picked = runners.selected_accounts(db_path, rec, cfg)
+        if picked:
+            account_ids = picked
 
     runner = {"entity": runners.run_entity, "monitor": runners.run_monitor,
               "warmup": runners.run_warmup}[kind]
     if auto_reply:
         runner = runners.run_auto_reply
 
-    def _worker() -> None:
-        try:
-            # 养号自己会打一条信息量更大的开始日志（含时长/停留/概率/运行号），
-            # 这里不再重复一条「运行时已启动」，否则一次点击会出现两行、看不出区别。
-            if kind != "warmup":
-                runners.log(ctx, f"运行时已启动（触发方式：{trigger}，引擎：{engine}）")
-            runners._evt(ctx, "status", status="running")  # noqa: SLF001 同一模块约定
-            runner(db_path, rec, ctx)
-        except Exception as exc:  # noqa: BLE001 线程内异常必须落证据
-            # 带上出错位置：否则日志只有一行「执行异常：NameError」，还得靠猜。
-            import traceback
-
-            frames = traceback.extract_tb(exc.__traceback__)
-            where = ""
-            if frames:
-                last = frames[-1]
-                where = f"（{(last.filename or '').split(chr(92))[-1]}:{last.lineno} {last.name}）"
-            msg = f"执行异常：{type(exc).__name__}: {exc}{where}"
-            try:
-                runners.log(ctx, msg, "error")
-                runners._evt(ctx, "finished", status="failed", endReason="error",
-                             stats=ctx.stats, message=msg)  # noqa: SLF001
-                store.run_end(db_path, run_id, "failed", ctx.stats, msg)
-            except Exception:  # noqa: BLE001
-                pass
-        finally:
-            with _LOCK:
-                _RUNS.pop(_key(kind, task_id), None)
-
-    thread = threading.Thread(target=_worker, name=f"{kind}-{task_id}", daemon=True)
-    handle = Handle(kind=kind, task_id=task_id, run_id=run_id, account_id=account_id,
-                    name=str(rec.get("name") or task_id), ctx=ctx, thread=thread,
-                    trigger=trigger)
+    run_ids: list[str] = []
+    started_accounts: list[str] = []
+    skipped_already: list[str] = []
+    skipped_busy: list[tuple[str, str]] = []
+    busy_error = ""
     with _LOCK:
-        if account_id in _ACCOUNT_LEASES or any(
-                h.account_id == account_id and h.thread.is_alive() for h in _RUNS.values()):
-            store.run_end(db_path, run_id, "failed", ctx.stats, "账号正在执行其他任务")
-            return {"success": False, "busy": True, "error": "该账号正在执行其他任务，请稍后重试"}
-        _RUNS[_key(kind, task_id)] = handle
-        thread.start()
-    return {"success": True, "status": "running", "runId": run_id,
-            "taskId": task_id, "kind": kind, "accountId": account_id, "engine": engine}
+        for acc in account_ids:
+            key = _key(kind, task_id, acc)
+            existing = _RUNS.get(key)
+            if existing and existing.thread.is_alive():
+                skipped_already.append(acc)
+                run_ids.append(existing.run_id)
+                continue
+            busy = [h for h in _RUNS.values()
+                    if h.account_id == acc and h.thread.is_alive()]
+            if acc in _ACCOUNT_LEASES:
+                skipped_busy.append((acc, "该账号正在读取评论或执行受限互动，请先停止"))
+                busy_error = busy_error or skipped_busy[-1][1]
+                continue
+            if busy:
+                msg = f"账号 {acc} 正在执行其他任务（{busy[0].name}），稍后重试"
+                skipped_busy.append((acc, msg))
+                busy_error = busy_error or msg
+                continue
+
+            run_id = store.run_begin(
+                db_path, kind, task_id, str(rec.get("name") or ""), acc,
+                trigger=trigger, engine=engine)
+            ctx = runners.Ctx(kind=kind, db_path=Path(db_path), task_id=task_id,
+                              name=str(rec.get("name") or task_id), account_id=acc,
+                              run_id=run_id, trigger=trigger, engine=engine)
+
+            def _worker(ctx=ctx, run_id=run_id, key=key) -> None:
+                try:
+                    # 养号自己会打一条信息量更大的开始日志（含时长/停留/概率/运行号），
+                    # 这里不再重复一条「运行时已启动」，否则一次点击会出现两行、看不出区别。
+                    if kind != "warmup":
+                        runners.log(ctx, f"运行时已启动（触发方式：{trigger}，引擎：{engine}）")
+                    runners._evt(ctx, "status", status="running")  # noqa: SLF001 同一模块约定
+                    runner(db_path, rec, ctx)
+                except Exception as exc:  # noqa: BLE001 线程内异常必须落证据
+                    # 带上出错位置：否则日志只有一行「执行异常：NameError」，还得靠猜。
+                    import traceback
+
+                    frames = traceback.extract_tb(exc.__traceback__)
+                    where = ""
+                    if frames:
+                        last = frames[-1]
+                        where = f"（{(last.filename or '').split(chr(92))[-1]}:{last.lineno} {last.name}）"
+                    msg = f"执行异常：{type(exc).__name__}: {exc}{where}"
+                    try:
+                        runners.log(ctx, msg, "error")
+                        runners._evt(ctx, "finished", status="failed", endReason="error",
+                                     stats=ctx.stats, message=msg)  # noqa: SLF001
+                        store.run_end(db_path, run_id, "failed", ctx.stats, msg)
+                    except Exception:  # noqa: BLE001
+                        pass
+                finally:
+                    with _LOCK:
+                        _RUNS.pop(key, None)
+
+            thread = threading.Thread(target=_worker, name=f"{kind}-{task_id}-{acc}", daemon=True)
+            handle = Handle(kind=kind, task_id=task_id, run_id=run_id, account_id=acc,
+                            name=str(rec.get("name") or task_id), ctx=ctx, thread=thread,
+                            trigger=trigger)
+            _RUNS[key] = handle
+            thread.start()
+            run_ids.append(run_id)
+            started_accounts.append(acc)
+
+    if not started_accounts:
+        if skipped_already:
+            return {"success": True, "status": "running", "runId": run_ids[0],
+                    "runIds": run_ids, "taskId": task_id, "kind": kind,
+                    "accountId": skipped_already[0], "accountIds": skipped_already,
+                    "engine": engine, "note": "任务已在运行，本次未重复启动", "already": True}
+        if skipped_busy:
+            return {"success": False, "busy": True,
+                    "error": busy_error or "账号正在执行其他任务，请稍后重试"}
+        return {"success": False,
+                "error": "任务没有可执行账号：请先在账号池里添加并登录一个抖音账号"}
+
+    out = {"success": True, "status": "running", "runId": run_ids[0], "runIds": run_ids,
+           "taskId": task_id, "kind": kind, "accountId": started_accounts[0],
+           "accountIds": started_accounts, "engine": engine}
+    if skipped_already:
+        out["alreadyAccounts"] = skipped_already
+    if skipped_busy:
+        out["busyAccounts"] = [acc for acc, _ in skipped_busy]
+        out["busyError"] = busy_error
+    return out
 
 
 def stop(db_path, kind: str, task_id: str, wait: float = 0.0) -> dict:
+    """停止该任务的全部账号实例（多账号并行采集时每个账号一个实例）。"""
     with _LOCK:
-        handle = _RUNS.get(_key(str(kind), str(task_id)))
-    if handle is None:
+        handles = [h for h in _RUNS.values()
+                   if h.kind == str(kind) and h.task_id == str(task_id)]
+    if not handles:
         return {"success": True, "stopped": 0, "note": "任务未在运行"}
-    handle.ctx.stop.set()
+    for handle in handles:
+        handle.ctx.stop.set()
     if wait:
-        handle.thread.join(timeout=wait)
-    return {"success": True, "stopped": 1, "runId": handle.run_id,
-            "note": "已下发停止"}
+        for handle in handles:
+            handle.thread.join(timeout=wait)
+    return {"success": True, "stopped": len(handles), "runId": handles[0].run_id,
+            "runIds": [h.run_id for h in handles], "note": "已下发停止"}
 
 
 def stop_all(db_path, kind: str = "") -> dict:
