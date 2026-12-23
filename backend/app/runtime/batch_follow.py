@@ -392,7 +392,18 @@ def _log_count(db_path, run_id: str) -> int:
 
 
 def run_details(db_path, payload: Any) -> dict:
-    """运行详情：kind=logs 返回日志，kind=results 返回每条线索的结果。"""
+    """运行详情：kind=logs 返回日志，kind=results 返回每条线索的结果。
+
+    前端契约（线索库 BatchFollowHistory / 实况大屏批量详情）：
+      * results 行除了 status/reason 还要带 leadName / type / success / skipped /
+        error / skipReason / accountName —— 以前只给 nickname/action/status，
+        前端按 success 判成功，undefined 恒为假 → 详情列表全部显示「失败」、
+        线索对象空白。
+      * logs 的 page 传 Number.MAX_SAFE_INTEGER 表示「看最新一页」（followLatest），
+        以前直接拿它算 OFFSET → 越界 0 行而 total=43 → 「暂无日志」「共 43 条」。
+        这里把超界页码夹到最后一页。
+      * run 上补 resultCount / logCount（详情头部「匹配 x/y」「日志 n」）。
+    """
     data = payload if isinstance(payload, Mapping) else {}
     run_id = str(data.get("id") or data.get("runId") or "").strip()
     kind = str(data.get("kind") or "logs")
@@ -405,6 +416,21 @@ def run_details(db_path, payload: Any) -> dict:
         run = con.execute("SELECT * FROM batch_follow_runs WHERE id=?", (run_id,)).fetchone()
         if not run:
             return {"run": None, "items": [], "total": 0, "page": page}
+        try:
+            account_rows = con.execute("SELECT id, name, nickname FROM accounts").fetchall()
+        except sqlite3.Error:
+            account_rows = []
+        account_names: dict[str, str] = {}
+        for a in account_rows:
+            aid = str(a["id"] or "")
+            if aid:
+                account_names[aid] = str(a["nickname"] or a["name"] or aid)
+        result_all = con.execute(
+            "SELECT COUNT(*) FROM batch_follow_items WHERE run_id=?", (run_id,)).fetchone()[0]
+        logs_cleared = bool(run["logs_cleared"])
+        logs_total = 0 if logs_cleared else con.execute(
+            "SELECT COUNT(*) FROM batch_follow_logs WHERE run_id=?", (run_id,)).fetchone()[0]
+        sel = _json(run["selection"], {})
         run_public = {
             "id": run["id"], "runId": run["id"], "taskId": run["task_id"] or "",
             "taskName": run["task_name"] or "", "type": run["kind"] or "immediate",
@@ -414,8 +440,11 @@ def run_details(db_path, payload: Any) -> dict:
             "success": run["success"] or 0, "failed": run["failed"] or 0,
             "skipped": run["skipped"] or 0,
             "accounts": _json(run["account_ids"], []),
-            "selection": _json(run["selection"], {}),
+            "selection": sel,
             "progress": _json(run["progress"], {}),
+            "resultCount": int(result_all or 0),
+            "logCount": int(logs_total or 0),
+            "genderFilter": str(sel.get("genderFilter") or "all") if isinstance(sel, dict) else "all",
             "of": 0,
         }
         if kind == "results":
@@ -428,18 +457,31 @@ def run_details(db_path, payload: Any) -> dict:
                 params.append(_status_key(status))
             where = " WHERE " + " AND ".join(clauses)
             total = con.execute(f"SELECT COUNT(*) FROM batch_follow_items{where}", params).fetchone()[0]
+            last_page = max(1, (int(total or 0) + size - 1) // size)
+            page = min(page, last_page)
             rows = con.execute(
                 f"SELECT * FROM batch_follow_items{where} ORDER BY created_ms DESC LIMIT ? OFFSET ?",
                 tuple(params) + (size, (page - 1) * size)).fetchall()
-            items = [{
-                "id": r["id"], "leadId": r["lead_id"] or "", "nickname": r["nickname"] or "",
-                "accountId": r["account_id"] or "", "action": r["action"] or "",
-                "status": r["status"] or "", "reason": r["reason"] or "",
-                "time": _fmt_ms(r["created_ms"]), "ts": r["created_ms"] or 0,
-            } for r in rows]
+            items = []
+            for r in rows:
+                st = r["status"] or ""
+                reason = r["reason"] or ""
+                aid = r["account_id"] or ""
+                items.append({
+                    "id": r["id"], "leadId": r["lead_id"] or "", "nickname": r["nickname"] or "",
+                    "leadName": r["nickname"] or "",
+                    "accountId": aid, "accountName": account_names.get(str(aid), ""),
+                    "action": r["action"] or "", "type": r["action"] or "",
+                    "status": st,
+                    "success": st == "success", "skipped": st == "skipped",
+                    "error": reason if st == "failed" else "",
+                    "skipReason": reason if st == "skipped" else "",
+                    "reason": reason,
+                    "time": _fmt_ms(r["created_ms"]), "ts": r["created_ms"] or 0,
+                    "timestamp": r["created_ms"] or 0,
+                })
             return {"run": run_public, "items": items, "total": total, "page": page,
                     "pageSize": size, "through": _now_ms()}
-        logs_cleared = bool(run["logs_cleared"])
         if logs_cleared:
             return {"run": run_public, "items": [], "total": 0, "page": page,
                     "pageSize": size, "through": _now_ms()}
@@ -449,14 +491,20 @@ def run_details(db_path, payload: Any) -> dict:
             params += [f"%{search}%", f"%{search}%"]
         where = " WHERE " + " AND ".join(clauses)
         total = con.execute(f"SELECT COUNT(*) FROM batch_follow_logs{where}", params).fetchone()[0]
+        last_page = max(1, (int(total or 0) + size - 1) // size)
+        page = min(page, last_page)
         rows = con.execute(
             f"SELECT * FROM batch_follow_logs{where} ORDER BY ts_ms ASC, id ASC LIMIT ? OFFSET ?",
             tuple(params) + (size, (page - 1) * size)).fetchall()
-        items = [{
-            "id": r["id"], "time": _fmt_ms(r["ts_ms"]), "ts": r["ts_ms"] or 0,
-            "level": r["level"] or "normal", "account": r["account"] or "",
-            "accountName": r["account"] or "", "message": r["message"] or "",
-        } for r in rows]
+        items = []
+        for r in rows:
+            raw_account = r["account"] or ""
+            items.append({
+                "id": r["id"], "time": _fmt_ms(r["ts_ms"]), "ts": r["ts_ms"] or 0,
+                "level": r["level"] or "normal", "account": raw_account,
+                "accountName": account_names.get(raw_account, raw_account),
+                "message": r["message"] or "",
+            })
         return {"run": run_public, "items": items, "total": total, "page": page,
                 "pageSize": size, "through": _now_ms()}
 
@@ -801,7 +849,7 @@ def runtime_state(db_path) -> dict:
     try:
         rows = con.execute(
             "SELECT id, task_id, task_name, status, total, current, success, failed, skipped, "
-            "account_ids FROM batch_follow_runs WHERE status IN ('running','paused','pending','stopping') "
+            "account_ids, logs_cleared FROM batch_follow_runs WHERE status IN ('running','paused','pending','stopping') "
             "ORDER BY started_ms DESC").fetchall()
     except sqlite3.Error:
         rows = []
@@ -821,6 +869,16 @@ def runtime_state(db_path) -> dict:
                 f"WHERE run_id IN ({placeholders}) ORDER BY created_ms DESC, id DESC LIMIT 1",
                 run_ids).fetchone()
 
+    account_names: dict[str, str] = {}
+    try:
+        with _connect(db_path) as acon:
+            for a in acon.execute("SELECT id, name, nickname FROM accounts").fetchall():
+                aid = str(a["id"] or "")
+                if aid:
+                    account_names[aid] = str(a["nickname"] or a["name"] or aid)
+    except sqlite3.Error:
+        account_names = {}
+
     for r in rows:
         account_ids = _json(r["account_ids"], []) or []
         for aid in account_ids:
@@ -830,6 +888,27 @@ def runtime_state(db_path) -> dict:
             keys.add(f"douyin_{aid}")
         for field in ("total", "current", "success", "failed", "skipped"):
             progress[field] += int(r[field] or 0)
+        # 实况大屏右侧「批量详情 / 轨迹详情」与卡片终端读 card.logs；以前运行态里
+        # 没有任何日志，卡片右侧永远「暂无运行日志...」。这里附带本次运行最近 120 条
+        # 日志（account 可能是账号 id 或昵称，一并带回 accountName 供前端按账号筛选）。
+        run_logs: list[dict] = []
+        if not bool(r["logs_cleared"]):
+            try:
+                with _connect(db_path) as lcon:
+                    lrows = lcon.execute(
+                        "SELECT ts_ms, level, account, message FROM batch_follow_logs "
+                        "WHERE run_id=? ORDER BY ts_ms DESC, id DESC LIMIT 120",
+                        (str(r["id"]),)).fetchall()
+                for x in reversed(lrows):
+                    raw_account = x["account"] or ""
+                    run_logs.append({
+                        "ts": int(x["ts_ms"] or 0), "level": x["level"] or "normal",
+                        "account": raw_account,
+                        "accountName": account_names.get(raw_account, raw_account),
+                        "message": x["message"] or "",
+                    })
+            except sqlite3.Error:
+                run_logs = []
         runs.append({
             "runId": str(r["id"]), "taskId": str(r["task_id"]),
             "taskName": str(r["task_name"] or ""), "status": str(r["status"]),
@@ -837,6 +916,7 @@ def runtime_state(db_path) -> dict:
             "total": int(r["total"] or 0), "current": int(r["current"] or 0),
             "success": int(r["success"] or 0), "failed": int(r["failed"] or 0),
             "skipped": int(r["skipped"] or 0),
+            "logs": run_logs,
         })
 
     if latest_item:

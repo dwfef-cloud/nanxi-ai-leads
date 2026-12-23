@@ -389,27 +389,31 @@ const ks = { class: "dashboard-view" },
         Oe = null,
         qe = null;
       const Ie = G(!1);
+      let batchDetailTimer = 0;
+      // 弹窗打开期间每 1.8s 重拉一次：以前只在点开的一瞬间拉一次，任务刚开始时
+      // 第一条线索还没跑完 → 表格永远「暂无数据」、计数也是旧的。
       async function loadBatchExecutionDetails() {
+        if (batchDetailTimer) { clearTimeout(batchDetailTimer); batchDetailTimer = 0; }
         try {
           const page = await ye("get-batch-follow-runs-page", { page: 1, pageSize: 20 });
           const runs = Array.isArray(page?.items) ? page.items : [];
           const runId = m.batchProgress.runId || m.batchRuntimeRuns?.find(item => Number(item.total) === Number(m.batchProgress.total))?.runId;
-          const run = (runId && runs.find(item => String(item.id || item.runId) === String(runId))) || runs[0];
+          const run = (runId && runs.find(item => String(item.id || item.runId) === String(runId))) || m.batchRuntimeRuns?.[0] && runs.find(item => String(item.id || item.runId) === String(m.batchRuntimeRuns[0].runId)) || runs[0];
           if (!run) return;
           const detail = await ye("get-batch-follow-run-details-page", {
-            id: run.id, kind: "results", page: 1, pageSize: 500,
+            id: run.id || run.runId, kind: "results", page: 1, pageSize: 500,
           });
           const accounts = new Map(m.accounts.map(item => [String(item.id), item]));
           m.batchProgress.results = (Array.isArray(detail?.items) ? detail.items : []).map(item => {
             const account = accounts.get(String(item.accountId));
             return {
               id: item.id,
-              accountName: account?.nickname || account?.name || item.accountId || "未知账号",
-              leadName: item.nickname || item.leadId || "未知线索",
-              type: item.action,
-              success: item.status === "success",
+              accountName: account?.nickname || account?.name || item.accountName || item.accountId || "未知账号",
+              leadName: item.leadName || item.nickname || item.leadId || "未知线索",
+              type: item.type || item.action,
+              success: item.status === "success" || item.success === true,
               status: item.status,
-              error: item.reason || "",
+              error: item.reason || item.error || item.skipReason || "",
               time: item.time || "",
             };
           });
@@ -418,6 +422,8 @@ const ks = { class: "dashboard-view" },
           });
         } catch (error) {
           console.warn("[Dashboard] 读取批量执行明细失败:", error?.message || error);
+        } finally {
+          if (Ie.value) batchDetailTimer = setTimeout(() => { batchDetailTimer = 0; if (Ie.value) loadBatchExecutionDetails(); }, 1800);
         }
       }
       const wn = [
@@ -1302,6 +1308,22 @@ const ks = { class: "dashboard-view" },
                 taskId: String(run.runId || ""),
                 batchTaskId: String(run.taskId || ""),
                 batchStatus: String(run.status || ""),
+                logs: (() => {
+                  // 右侧「轨迹详情/批量详情」与卡片终端读 card.logs；日志里的 account
+                  // 可能是账号 id（逐条动作）或账号昵称（账号级提示），两种都认。
+                  const all = Array.isArray(run.logs) ? run.logs : [];
+                  const mine = all.filter((line) => {
+                    const who = String((line && line.account) || "");
+                    return who && (who === String(aid) || (acc.nickname && who === String(acc.nickname)) || (acc.name && who === String(acc.name)));
+                  });
+                  return (mine.length ? mine : all).map((line) => ({
+                    ts: Number(line.ts || 0),
+                    level: line.level || "normal",
+                    message: String(line.message || ""),
+                    account: String(line.account || ""),
+                    accountName: String(line.accountName || line.account || ""),
+                  }));
+                })(),
               };
               const prior = y.get(card.id);
               if (!prior || prior.isSessionFinished || prior.taskKind !== "batch") {
@@ -3320,6 +3342,7 @@ const ks = { class: "dashboard-view" },
                         columns: wn,
                         size: "small",
                         pagination: { pageSize: 10 },
+                        locale: { emptyText: h(m).isBatchActive ? "批量任务执行中，第一条线索完成后这里会自动出现明细" : "暂无明细记录" },
                         class: "result-table",
                       },
                       {
