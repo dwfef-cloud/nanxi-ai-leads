@@ -329,6 +329,17 @@ def account_display_name(db_path, account_id: str) -> str:
     return aid
 
 
+def _notify_leads_changed(ctx: Ctx, added: int, account: str = "") -> None:
+    """线索入库后通知界面刷新：线索库页面订阅 leads-updated，采集时列表/统计自动更新。"""
+    try:
+        event_bus.publish("leads-updated", {
+            "taskId": ctx.task_id, "account": account or "",
+            "added": int(added), "at": int(time.time() * 1000),
+        })
+    except Exception:  # noqa: BLE001 推送失败不影响入库
+        pass
+
+
 def selected_accounts(db_path, rec: dict, cfg: dict) -> list[str]:
     """实体线索采集的执行账号清单：任务里多选的账号（还在账号池里的）全部返回，供并行采集。
 
@@ -522,6 +533,7 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
                 stats["leads"] += int(ing["inserted"])
                 ctx.bump(leads=int(ing["inserted"]))
                 _evt(ctx, "stats", stats=dict(ctx.stats))
+                _notify_leads_changed(ctx, int(ing["inserted"]), acct_label)
 
         def _live_counts(videos_n: int, comments_n: int) -> None:
             ctx.stats["videos"] = base_videos + int(videos_n)
@@ -586,6 +598,7 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
                 account=acct_label, status="collected")
             if created:
                 stats["leads"] += 1
+                _notify_leads_changed(ctx, 1, acct_label)
     elif target["type"] == "author":
         log(ctx, f"读取博主主页作品：{target['value'][:80]}")
         res = browser.execute({"type": "read-author-works", "authorUrls": [target["value"]],
@@ -691,6 +704,8 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     dupe_final = max(0, int(ingest["duplicated"]) - live_n)
     stats["leads"] += int(ingest["inserted"]) + live_n
     ctx.bump(leads=ingest["inserted"], duplicated=dupe_final)
+    if int(ingest["inserted"]):
+        _notify_leads_changed(ctx, int(ingest["inserted"]), acct_label)
     if live_n:
         log(ctx, f"入库：新增 {int(ingest['inserted']) + live_n} 条"
                  f"（采集中实时入库 {live_n} 条，收尾补入 {ingest['inserted']} 条），"
@@ -1443,6 +1458,7 @@ def _match_comments(ctx: Ctx, comments: list[dict], keywords: list[str],
             level=_level(score, threshold),
             status="collected")
         if created:
+            _notify_leads_changed(ctx, 1, str(account_display_name(ctx.db_path, account_id)))
             log(ctx, f"命中「{hit_kw}」@{nick}：{text[:40]}"
                      + (f"（AI：{ai_reason}）" if ai_reason else f"（意向 {score} 分）" if score else ""))
         if track_events:
