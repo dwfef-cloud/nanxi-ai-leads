@@ -470,6 +470,9 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     stats = {"videos": 0, "comments": 0, "leads": 0}
     urls: list[str] = []
     keyword = ""
+    base_videos = int(ctx.stats.get("videos") or 0)
+    base_comments = int(ctx.stats.get("comments") or 0)
+    live_ingested = 0
     # 关键词线索采集统一走 MediaCrawler 源码引擎：搜索 + 评论一次完成，
     # 不再向桌面壳下发 search-videos / read-comments 浏览器指令。
     mc_comments: list[dict] | None = None
@@ -480,16 +483,42 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
         limit_label = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
         log(ctx, f"搜索关键词「{keyword}」（采集引擎，最多采 {video_max} 条视频，"
                  f"每条视频评论最多{limit_label}）")
+
+        def _live_ingest(rows: list[dict]) -> None:
+            """采集过程中把新合格的评论实时写入线索库，大屏「已采集」即时增长。"""
+            nonlocal live_ingested
+            if remaining:
+                rows = rows[: max(0, remaining - live_ingested)]
+            if not rows:
+                return
+            ing = collector.ingest_comments(ctx.db_path, rows, keyword or "线索采集",
+                                            task_id=ctx.task_id, account=ctx.account_id)
+            if ing.get("inserted"):
+                live_ingested += int(ing["inserted"])
+                stats["leads"] += int(ing["inserted"])
+                ctx.bump(leads=int(ing["inserted"]))
+                _evt(ctx, "stats", stats=dict(ctx.stats))
+
+        def _live_counts(videos_n: int, comments_n: int) -> None:
+            ctx.stats["videos"] = base_videos + int(videos_n)
+            ctx.stats["comments"] = base_comments + int(comments_n)
+            _evt(ctx, "stats", stats=dict(ctx.stats))
+
         mc_res = mc.run_keyword(ctx, keyword, video_max, comment_limit, filters or {},
                                 log=lambda m, l="normal": log(ctx, m, l),
-                                stop_check=ctx.stop.is_set)
+                                stop_check=ctx.stop.is_set,
+                                on_live_ingest=_live_ingest,
+                                on_live_counts=_live_counts)
         if not mc_res.get("ok"):
             _fail(ctx, f"关键词「{keyword}」采集失败：{mc_res.get('error') or '未知原因'}")
             return stats
         items = mc_res.get("items") or []
         mc_comments = mc_res.get("comments")
         stats["videos"] = len(items)
-        ctx.bump(videos=len(items))
+        if mc_comments is not None:
+            ctx.stats["videos"] = base_videos + len(items)
+        else:
+            ctx.bump(videos=len(items))
         log(ctx, f"关键词「{keyword}」找到 {len(items)} 条视频"
                  + ("（含作者信息）" if any(i.get("author") for i in items) else ""))
         # 已采过评论的视频直接跳过：同一关键词每次搜到的头部结果相同，
@@ -611,7 +640,10 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     if failed_batches and not read_urls:
         return stats
     stats["comments"] = len(comments)
-    ctx.bump(comments=len(comments))
+    if mc_comments is not None:
+        ctx.stats["comments"] = base_comments + len(comments)
+    else:
+        ctx.bump(comments=len(comments))
     if not comments:
         return stats
 
@@ -631,9 +663,16 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     comments = eligible[:remaining] if remaining else eligible
     ingest = collector.ingest_comments(ctx.db_path, comments, keyword or "线索采集",
                                        task_id=ctx.task_id, account=ctx.account_id)
-    stats["leads"] += ingest["inserted"]
-    ctx.bump(leads=ingest["inserted"], duplicated=ingest["duplicated"])
-    log(ctx, f"入库：新增 {ingest['inserted']} 条，重复跳过 {ingest['duplicated']} 条")
+    live_n = int(live_ingested)
+    dupe_final = max(0, int(ingest["duplicated"]) - live_n)
+    stats["leads"] += int(ingest["inserted"]) + live_n
+    ctx.bump(leads=ingest["inserted"], duplicated=dupe_final)
+    if live_n:
+        log(ctx, f"入库：新增 {int(ingest['inserted']) + live_n} 条"
+                 f"（采集中实时入库 {live_n} 条，收尾补入 {ingest['inserted']} 条），"
+                 f"重复跳过 {dupe_final} 条")
+    else:
+        log(ctx, f"入库：新增 {ingest['inserted']} 条，重复跳过 {ingest['duplicated']} 条")
 
     for c in comments:
         if ctx.stop.is_set():

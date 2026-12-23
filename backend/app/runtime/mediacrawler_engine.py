@@ -442,29 +442,78 @@ def filter_comments(comments: list[dict], cfg: dict,
     return out
 
 
+def _map_comment_row(c: dict, video_by_id: dict[str, dict]) -> dict:
+    """把 MediaCrawler 产出的评论行映射成 runners / collector 的字段契约。"""
+    aid = str(c.get("aweme_id") or "")
+    meta = video_by_id.get(aid, {})
+    created = _int(c.get("create_time"))
+    if created and created < 1_000_000_000_000:
+        created *= 1000
+    published = ""
+    if created:
+        try:
+            published = datetime.fromtimestamp(created / 1000).strftime("%Y-%m-%d %H:%M")
+        except (OverflowError, OSError, ValueError):
+            published = ""
+    # 抖音原生评论时间文案就是「时间 · 地区」；collector.ingest_comments 也按「·」拆出 leads.region
+    region = str(c.get("ip_location") or "").strip()
+    published_text = f"{published} · {region}" if (published and region) else (published or region)
+    mapped = {
+        "text": str(c.get("content") or c.get("text") or ""),
+        "nickname": str(c.get("nickname") or ""),
+        "videoUrl": meta.get("url", ""),
+        "caption": meta.get("title", ""),
+        "videoId": aid,
+        "commentId": str(c.get("comment_id") or ""),
+        "userId": str(c.get("user_id") or ""),
+        "publishedText": published_text,
+        "region": region,
+        "createTimeMs": created,
+    }
+    works = c.get("user_works_count")
+    if works is not None and str(works).strip() != "":
+        try:
+            mapped["worksCount"] = max(0, int(float(works)))
+        except (TypeError, ValueError):
+            pass
+    return mapped
+
+
 def _short_text(text: str, limit: int = 44) -> str:
     flat = " ".join(str(text or "").split())
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
 class _LiveProgress:
-    """采集过程实时日志：正在采哪条视频、累计采了多少评论、每条评论的意向度。
+    """采集过程实时日志与实时入库：采到哪条视频、采了多少评论、意向度，已采集条数实时增长。
 
     采集子进程把视频/评论逐条写进任务自己的输出目录（json 数组，每次刷新整个文件），
-    这里每个轮询周期读一次，按 id 去重后把新增的评论逐条推成任务日志，让用户在实况
-    大屏的日志里实时看到采集进度，而不是等整轮结束才出汇总。
+    这里每个轮询周期读一次：按任务筛选条件（视频过滤 + 评论区筛选，与结束时同一套
+    函数）算出当前已合格的评论，新增的立刻交给 on_ready 入库，计数通过 on_counts
+    实时反馈到运行统计，让实况大屏的「已采集」和日志同步增长，而不是整轮结束才出数。
     """
 
-    def __init__(self, log: Callable[[str, str], None]):
+    def __init__(self, log: Callable[[str, str], None], cfg: dict | None = None,
+                 on_ready: Callable[[list[dict]], None] | None = None,
+                 on_counts: Callable[[int, int], None] | None = None):
         self.log = log
+        self.cfg = cfg or {}
+        self.on_ready = on_ready
+        self.on_counts = on_counts
         self.videos: dict[str, dict] = {}
         self.video_order: list[str] = []
         self.comment_ids: set[str] = set()
         self.announced: set[str] = set()
         self.videos_with_comments: set[str] = set()
+        self.ready_keys: set[str] = set()
         self.total = 0
         self.high = 0
         self.milestone = 0
+
+    @staticmethod
+    def _comment_key(c: dict) -> str:
+        return str(c.get("comment_id") or "") or "|".join(
+            str(c.get(k) or "") for k in ("aweme_id", "content", "create_time", "user_id"))
 
     def poll(self, task_id: str) -> None:
         try:
@@ -520,8 +569,40 @@ class _LiveProgress:
                 self.milestone = (self.total // 10) * 10
                 self.log(f"采集进度：已采评论 {self.total} 条（高意向 {self.high} 条，"
                          f"覆盖视频 {len(self.videos_with_comments)} 条）")
+            self._flush_ready(video_rows, comment_rows)
         except Exception:  # noqa: BLE001 进度日志失败绝不影响采集主流程
             pass
+
+    def _flush_ready(self, video_rows: list[dict], comment_rows: list[dict]) -> None:
+        """按任务筛选条件算当前已合格的评论，新增的立刻交给回调（入库 + 更新计数）。"""
+        if not self.cfg or not (self.on_ready or self.on_counts):
+            return
+        videos = filter_videos(video_rows, self.cfg, None)
+        allowed = {str(v.get("aweme_id") or "") for v in videos}
+        video_by_id: dict[str, dict] = {}
+        for v in videos:
+            vid = str(v.get("aweme_id") or "")
+            url = str(v.get("aweme_url") or (f"https://www.douyin.com/video/{vid}" if vid else ""))
+            video_by_id[vid] = {"url": url, "title": str(v.get("title") or v.get("desc") or "")}
+        dedup: dict[str, dict] = {}
+        for c in comment_rows:
+            if str(c.get("aweme_id") or "") not in allowed:
+                continue
+            dedup[self._comment_key(c)] = c
+        ready = filter_comments(list(dedup.values()), self.cfg, None)
+        new_keys: list[str] = []
+        new_rows: list[dict] = []
+        for c in ready:
+            key = self._comment_key(c)
+            if key in self.ready_keys:
+                continue
+            new_keys.append(key)
+            new_rows.append(_map_comment_row(c, video_by_id))
+        if new_rows and self.on_ready:
+            self.on_ready(new_rows)
+        self.ready_keys.update(new_keys)
+        if self.on_counts:
+            self.on_counts(len(videos), len(ready))
 
     def _announce_video(self, aid: str) -> None:
         if not aid or aid in self.announced:
@@ -540,7 +621,9 @@ class _LiveProgress:
 
 def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict,
                 log: Callable[[str, str], None],
-                stop_check: Callable[[], bool] | None = None) -> dict:
+                stop_check: Callable[[], bool] | None = None,
+                on_live_ingest: Callable[[list[dict]], None] | None = None,
+                on_live_counts: Callable[[int, int], None] | None = None) -> dict:
     """通过 MediaCrawler 源码跑一次关键词搜索 + 评论采集，返回已过滤的视频与评论。"""
     if not ensure_service(log):
         return {"ok": False, "error": "采集服务未就绪"}
@@ -557,6 +640,29 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
     attach_url = shell_cdp_url()
     if not attach_url:
         log("桌面壳联调端口不可用，采集将使用独立浏览器（实况大屏不显示采集画面）", "warning")
+    # 搜索筛选：进搜索页/第一次请求就带上排序与发布时间，不再等采完整轮才在本地筛掉旧视频
+    publish_map = {"1": 1, "2": 7, "3": 180}
+    publish_time = publish_map.get(str(cfg.get("searchPublishTime") or "0").strip(), 0)
+    # 界面 searchSort：0 综合排序、1 最新发布、2 最多点赞；抖音接口 sort_type：0 综合、2 最新、1 最多点赞
+    sort_map = {"0": 0, "1": 2, "2": 1}
+    sort_type = sort_map.get(str(cfg.get("searchSort") or "0").strip(), 0)
+    sort_label = {0: "综合排序", 2: "最新发布", 1: "最多点赞"}.get(sort_type, "综合排序")
+    publish_label = {1: "一天内", 7: "一周内", 180: "半年内"}.get(publish_time, "不限")
+    cond = [f"排序 {sort_label}", f"发布时间 {publish_label}"]
+    dur = str(cfg.get("searchDuration") or cfg.get("localVideoDuration") or "0").strip()
+    if dur in ("1", "2", "3"):
+        cond.append("视频时长 " + {"1": "1分钟以内", "2": "1-5分钟", "3": "5分钟以上"}[dur])
+    for key, label in (("minVideoLike", "点赞"), ("minVideoComment", "评论"),
+                       ("minVideoCollect", "收藏"), ("minVideoShare", "转发")):
+        if _int(cfg.get(key)):
+            cond.append(f"{label}≥{_int(cfg.get(key))}")
+    scope_label = {1: "关注的人", 2: "最近看过", 3: "还未看过"}.get(_int(cfg.get("searchScope")))
+    if scope_label:
+        cond.append(f"搜索范围 {scope_label}")
+    if _int(cfg.get("maxCommentsPerVideo")):
+        cond.append(f"每条视频评论最多 {_int(cfg.get('maxCommentsPerVideo'))} 条")
+    log("开始筛选：" + " · ".join(cond) + "（进入搜索即生效，采到符合条件的新线索实时入库）")
+
     before = _snapshot_outputs(mc_task_id)
     payload = {
         "platform": "dy",
@@ -570,6 +676,10 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         "headless": False,
         "max_notes_count": min(max(video_max, 1), 60),
         "max_comments_count": comment_limit,
+        "sort_type": sort_type,
+        "publish_time": publish_time,
+        "video_duration": _int(cfg.get("searchDuration")),
+        "search_scope": _int(cfg.get("searchScope")),
         "task_id": mc_task_id,
         "account_id": str(ctx.account_id or ""),
     }
@@ -587,7 +697,7 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         return {"ok": False, "error": f"采集启动失败：{exc}"}
 
     deadline = time.time() + 25 * 60
-    progress = _LiveProgress(log)
+    progress = _LiveProgress(log, cfg=cfg, on_ready=on_live_ingest, on_counts=on_live_counts)
     while True:
         if time.time() >= deadline:
             # 别浪费已经采到的数据：先停子进程，再按已落盘的部分结果继续过滤入库
@@ -655,40 +765,6 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
             "videoId": vid,
             "authorId": "",
         })
-    mapped_comments: list[dict] = []
-    for c in comments:
-        aid = str(c.get("aweme_id") or "")
-        meta = video_by_id.get(aid, {})
-        created = _int(c.get("create_time"))
-        if created and created < 1_000_000_000_000:
-            created *= 1000
-        published = ""
-        if created:
-            try:
-                published = datetime.fromtimestamp(created / 1000).strftime("%Y-%m-%d %H:%M")
-            except (OverflowError, OSError, ValueError):
-                published = ""
-        # 抖音原生评论时间文案就是「时间 · 地区」；collector.ingest_comments 也按「·」拆出 leads.region
-        region = str(c.get("ip_location") or "").strip()
-        published_text = f"{published} · {region}" if (published and region) else (published or region)
-        mapped = {
-            "text": str(c.get("content") or c.get("text") or ""),
-            "nickname": str(c.get("nickname") or ""),
-            "videoUrl": meta.get("url", ""),
-            "caption": meta.get("title", ""),
-            "videoId": aid,
-            "commentId": str(c.get("comment_id") or ""),
-            "userId": str(c.get("user_id") or ""),
-            "publishedText": published_text,
-            "region": region,
-            "createTimeMs": created,
-        }
-        works = c.get("user_works_count")
-        if works is not None and str(works).strip() != "":
-            try:
-                mapped["worksCount"] = max(0, int(float(works)))
-            except (TypeError, ValueError):
-                pass
-        mapped_comments.append(mapped)
+    mapped_comments = [_map_comment_row(c, video_by_id) for c in comments]
     return {"ok": True, "items": items, "comments": mapped_comments,
             "raw_videos": len(raw_videos), "raw_comments": len(raw_comments)}
