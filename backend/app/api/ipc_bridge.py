@@ -269,6 +269,44 @@ def _batch_result_for(row: Mapping, cache: Mapping[str, dict] | None = None) -> 
     return max(cands, key=lambda x: x.get("at") or 0) if cands else None
 
 
+def _rule_intent_analysis(row: Mapping) -> dict | None:
+    """采集时规则引擎已给出的意向度/等级/分类 → 直接作为「AI意向」列展示值。
+
+    没有 AI 分析结果（或上次 AI 调用失败）时不再让页面等 LLM / 显示「待筛选·筛选失败」，
+    用入库时算好的 score / intent_level / intent_category 立即可见（与任务日志一致）。
+    """
+    level = str(row.get("intent_level") or "").strip().upper()
+    if level not in {"S", "A", "B", "C"}:
+        return None
+    try:
+        score = int(row.get("score") or 0)
+    except (TypeError, ValueError):
+        score = 0
+    category = str(row.get("intent_category") or "").strip()
+    tags: list[str] = []
+    try:
+        raw_tags = json.loads(row.get("tags") or "[]")
+        if isinstance(raw_tags, list):
+            tags = [str(t) for t in raw_tags if str(t).strip()][:6]
+    except (TypeError, ValueError):
+        pass
+    if not category and tags:
+        category = tags[0]
+    reason_parts: list[str] = []
+    if score:
+        reason_parts.append(f"意向度 {score} 分")
+    reason_parts.append(f"{level} 级")
+    if category:
+        reason_parts.append(category)
+    return {
+        "status": "completed", "intentLevel": level,
+        "reason": " · ".join(reason_parts),
+        "customerNeed": str(row.get("customer_need") or ""),
+        "tags": tags, "source": "rule", "score": score, "category": category,
+        "updatedAt": str(row.get("updated_at") or ""),
+    }
+
+
 def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None,
                  batch: Mapping[str, Any] | None = None) -> dict:
     """leads 表 -> 线索库页最小展示集。禁止带回任何平台 uid。
@@ -319,8 +357,14 @@ def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None,
     try:
         insight = json.loads(row.get("insight_json") or "{}")
         analysis = insight.get("aiIntentAnalysis") if isinstance(insight, dict) else None
-        if isinstance(analysis, dict):
+        if isinstance(analysis, dict) and analysis.get("status") == "completed":
             item["aiIntentAnalysis"] = analysis
+        else:
+            rule_analysis = _rule_intent_analysis(row)
+            if rule_analysis is not None:
+                item["aiIntentAnalysis"] = rule_analysis
+            elif isinstance(analysis, dict):
+                item["aiIntentAnalysis"] = analysis
         # 作品数：详情/页内批量跟进回写后存在 insight_json.worksCount，之前不回读列表永远是空
         if isinstance(insight, dict):
             raw_works = insight.get("worksCount", insight.get("works_count"))
