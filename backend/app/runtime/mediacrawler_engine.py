@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from app.runtime import video_history
 
 # 与 app/services/crawl_service.py 同源的源码定位顺序
 _CANDIDATES = (
@@ -495,11 +496,13 @@ class _LiveProgress:
 
     def __init__(self, log: Callable[[str, str], None], cfg: dict | None = None,
                  on_ready: Callable[[list[dict]], None] | None = None,
-                 on_counts: Callable[[int, int], None] | None = None):
+                 on_counts: Callable[[int, int], None] | None = None,
+                 on_videos: Callable[[list[dict]], None] | None = None):
         self.log = log
         self.cfg = cfg or {}
         self.on_ready = on_ready
         self.on_counts = on_counts
+        self.on_videos = on_videos
         self.videos: dict[str, dict] = {}
         self.video_order: list[str] = []
         self.comment_ids: set[str] = set()
@@ -597,6 +600,11 @@ class _LiveProgress:
         if not self.cfg or not (self.on_ready or self.on_counts):
             return
         videos = filter_videos(video_rows, self.cfg, None)
+        if self.on_videos:
+            try:
+                self.on_videos(videos)
+            except Exception:  # noqa: BLE001 记历史视频失败不影响采集
+                pass
         allowed = {str(v.get("aweme_id") or "") for v in videos}
         video_by_id: dict[str, dict] = {}
         for v in videos:
@@ -682,6 +690,52 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         cond.append(f"每条视频评论最多 {_int(cfg.get('maxCommentsPerVideo'))} 条")
     log("开始筛选：" + " · ".join(cond) + "（进入搜索即生效，采到符合条件的新线索实时入库）")
 
+    # 历史视频去重库（跨任务）：搜到的历史视频让采集子进程直接划过，不下载、不读评论、不写任何记录
+    history = video_history.load(ctx.db_path)
+    excluded_ids = set(history.history_ids_for_crawler())
+    recorded_history: set[str] = set()
+
+    def _history_rows(videos_now: list[dict]) -> list[dict]:
+        out_rows: list[dict] = []
+        for v in videos_now or []:
+            if not isinstance(v, dict):
+                continue
+            vid = str(v.get("aweme_id") or "")
+            url = str(v.get("aweme_url") or (f"https://www.douyin.com/video/{vid}" if vid else ""))
+            if not url or url in recorded_history or vid in excluded_ids:
+                continue
+            recorded_history.add(url)
+            published_at = ""
+            try:
+                ct = _int(v.get("create_time"))
+                if ct > 1_000_000_000_000:
+                    ct //= 1000
+                if ct > 1_000_000_000:
+                    from datetime import datetime as _dt, timezone as _tz
+                    published_at = _dt.fromtimestamp(ct, tz=_tz.utc).isoformat()
+            except Exception:  # noqa: BLE001
+                published_at = ""
+            out_rows.append({
+                "url": url,
+                "title": str(v.get("title") or v.get("desc") or ""),
+                "author": str(v.get("nickname") or ""),
+                "publishedAt": published_at,
+                "keyword": keyword,
+            })
+        return out_rows
+
+    def _record_history(videos_now: list[dict]) -> None:
+        rows = _history_rows(videos_now)
+        if rows:
+            video_history.record_history(ctx.db_path, rows, account_id=str(ctx.account_id or ""),
+                                         task_id=str(ctx.task_id or ""),
+                                         run_id=str(getattr(ctx, "run_id", "") or ""),
+                                         keyword=keyword)
+
+    if excluded_ids:
+        log(f"历史视频去重库：已载入 {len(excluded_ids)} 条历史视频，搜索遇到会自动划过"
+            "（不采集评论、不做任何操作）")
+
     before = _snapshot_outputs(mc_task_id)
     payload = {
         "platform": "dy",
@@ -701,6 +755,7 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         "search_scope": _int(cfg.get("searchScope")),
         "task_id": mc_task_id,
         "account_id": str(ctx.account_id or ""),
+        "exclude_note_ids": ",".join(sorted(excluded_ids)),
     }
     if attach_url:
         payload["attach_cdp_url"] = attach_url
@@ -716,7 +771,8 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         return {"ok": False, "error": f"采集启动失败：{exc}"}
 
     deadline = time.time() + 25 * 60
-    progress = _LiveProgress(log, cfg=cfg, on_ready=on_live_ingest, on_counts=on_live_counts)
+    progress = _LiveProgress(log, cfg=cfg, on_ready=on_live_ingest,
+                             on_counts=on_live_counts, on_videos=_record_history)
     while True:
         if time.time() >= deadline:
             # 别浪费已经采到的数据：先停子进程，再按已落盘的部分结果继续过滤入库
@@ -750,6 +806,13 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
     progress.poll(mc_task_id)
     raw_videos, raw_comments = _read_outputs(before, mc_task_id)
     videos = filter_videos(raw_videos, cfg, log)
+    if excluded_ids:
+        kept_videos = [v for v in videos if str(v.get("aweme_id") or "") not in excluded_ids]
+        if len(kept_videos) != len(videos):
+            log(f"历史视频去重：再过滤掉 {len(videos) - len(kept_videos)} 条历史视频（不读评论、不做操作）")
+        videos = kept_videos
+        raw_videos = [v for v in raw_videos if str(v.get("aweme_id") or "") not in excluded_ids]
+    _record_history(videos)
     # 评论只对通过视频筛选的作品生效，避免「一周内」筛掉的视频评论仍入库
     if raw_videos:
         allowed_ids = {str(v.get("aweme_id") or "") for v in videos}

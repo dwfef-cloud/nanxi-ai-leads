@@ -2530,6 +2530,33 @@ _VIDEO_URL_EXPR = (
     "THEN 'https://www.douyin.com/video/'||video_id END)")
 
 
+def _publish_time_fields(row: dict, meta: dict) -> tuple:
+    """历史视频的发布时间：精确时间给 publishTimeMs（前端格式化绝对时间），
+    只有相对/中文文案（如「3天前」「11月26日」）时给 publishTimeText 原样展示。"""
+    at = str(meta.get("published_at") or row.get("published_at") or "").strip()
+    text = str(meta.get("published_text") or row.get("published_text") or "").strip()
+    ms = 0
+    if at:
+        try:
+            num = float(at)
+            if num >= 1_000_000_000_000:
+                ms = int(num)
+            elif num >= 1_000_000_000:
+                ms = int(num * 1000)
+        except ValueError:
+            try:
+                dt = datetime.fromisoformat(at.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ms = int(dt.timestamp() * 1000)
+            except ValueError:
+                if not text:
+                    text = at
+    if ms <= 0 and not text and at:
+        text = at
+    return (ms if ms > 0 else 0), text
+
+
 def _processed_videos(_: dict) -> dict:
     """历史视频：按**视频 URL**合并任务访问记录与已入库线索。
 
@@ -2593,13 +2620,16 @@ def _processed_videos(_: dict) -> dict:
                 current["published_text"] = row.get("published_text") or current.get("published_text") or ""
 
     rows = sorted(by_url.values(), key=lambda row: (int(row.get("seen_ms") or 0),
-                                                    str(row.get("url") or "")), reverse=True)[:30]
+                                                    str(row.get("url") or "")), reverse=True)
+    # 不再截断成 30 条：历史视频是跨任务去重库，之前 [:30] 让更早看过的视频
+    # 既不出现在列表里、也不参与跳过（页面「共 30 条」与实际几千条不符）。
     account_labels = _account_labels([r.get("account") for r in rows])
     evidence_meta = _video_evidence_meta([str(r.get("url") or "") for r in rows])
     items = []
     for row in rows:
         url = str(row.get("url") or "")
         meta = evidence_meta.get(url, {})
+        _pub_ms, _pub_text = _publish_time_fields(row, meta)
         item = {
             "id": hashlib.md5(url.encode("utf-8")).hexdigest()[:8],
             "url": url,
@@ -2608,8 +2638,11 @@ def _processed_videos(_: dict) -> dict:
                            row.get("evidence_author") or ""),
             "createTime": (meta.get("published_at") or row.get("published_at") or
                            meta.get("published_text") or row.get("published_text") or ""),
+            "publishTimeMs": _pub_ms,
+            "publishTimeText": _pub_text,
             "publishedText": meta.get("published_text") or row.get("published_text") or "",
             "collectedAt": _fmt(row.get("latest_seen")),
+            "timestamp": int(row.get("seen_ms") or 0) or None,
             "account": account_labels.get(str(row.get("account") or ""),
                                            str(row.get("account") or "")),
             "state": "已入库" if row.get("n") else "已浏览",
@@ -3701,6 +3734,24 @@ def _remove_processed_videos(payload: Any) -> dict:
         else:
             removed += _hide_values("history", [str(item or "")])
     return {"success": True, "removed": removed}
+
+
+def _clear_all_memory(_: Any) -> dict:
+    """清空历史视频库：「历史已分析」去重记录 = 当前历史视频全部进隐藏名单。
+
+    与逐条移除同一口径（collected_hidden kind='history'），不动 leads / 证据本体；
+    隐藏后列表为空，去重库也不再命中，同一视频可以重新采集。"""
+    result = _processed_videos({})
+    items = result.get("items") if isinstance(result, Mapping) else None
+    if not isinstance(items, list) or not items:
+        return {"success": True, "cleared": 0}
+    values: list[str] = []
+    for item in items:
+        if isinstance(item, Mapping):
+            values.append(str(item.get("url") or ""))
+            values.append(str(item.get("title") or ""))
+    _hide_values("history", values)
+    return {"success": True, "cleared": len(items)}
 
 
 def _clear_collected_library(payload: Any) -> dict:
@@ -6038,6 +6089,7 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "delete-touched-leads": _delete_touched_leads,
     "append-imported-leads": _append_imported_leads,
     "remove-processed-videos": _remove_processed_videos,
+    "clear-all-memory": _clear_all_memory,
     "clear-collected-library": _clear_collected_library,
     # 系统设置（2026-11-17）：持久化在后端 app_settings，壳按同一份文件应用
     "get-ui-zoom-factor": _get_ui_zoom,

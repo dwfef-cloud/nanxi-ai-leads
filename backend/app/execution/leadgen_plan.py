@@ -473,6 +473,14 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                         else:
                             skipped.append({"type": "post-comment", "reason": "该作品已主评或结果待核验"})
 
+    # 历史视频去重库：非「指定视频」来源的候选，若是历史视频直接划过（不读评论、不生成文案、不互动）
+    history_skip = None
+    if config.get("videoSources") != ["specific"]:
+        from app.runtime import video_history as _video_history
+        _hist = _video_history.load(db_path)
+        if len(_hist.ids):
+            history_skip = _hist
+
     for candidate in candidates:
         check()
         main_rejected = False
@@ -481,6 +489,12 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
         if candidate["videoUrl"] in seen:
             continue
         seen.add(candidate["videoUrl"])
+        if history_skip is not None and history_skip.has(candidate["videoUrl"]):
+            record("search-video", candidate, "skipped", "历史视频自动划过")
+            skipped.append({"type": "search-video", "reason": "历史视频自动划过"})
+            progress("视频「" + str(candidate.get("title") or candidate["videoUrl"])[:40]
+                     + "」在历史视频库里，自动划过，不执行任何操作")
+            continue
         reason = settings.video_reason(config, candidate, video_time_config=video_time_config)
         if reason.endswith("平台未提供指标") or reason in {"视频发布时间未知", "未读到视频标题"}:
             metadata = read({"type": "inspect-video", "videoUrl": candidate["videoUrl"]})

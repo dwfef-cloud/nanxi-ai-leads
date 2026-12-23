@@ -10,7 +10,7 @@ import sqlite3
 import time
 
 from app.execution import leadgen_config as settings
-from app.runtime import browser
+from app.runtime import browser, video_history
 
 # 搜索结果「深取」倍数：一次多读几倍候选，把已经处理过的跳掉再取前 videoMax 条。
 # 为什么必须这么做：同一个关键词的综合排序是固定的，平台每次返回同一批头部视频；
@@ -132,6 +132,9 @@ def run(ctx, scope):
             return ctx.stop.is_set() or ctx.pause.is_set()
 
     check = Check()
+    # 历史视频去重库（跨任务共享）：遇到的视频如果在历史视频里，自动划过，
+    # 不读评论、不点赞不评论不关注不私信，也不计入已浏览视频数。
+    history = video_history.load(ctx.db_path)
 
     def finish():
         if ctx.stop.is_set():
@@ -201,6 +204,7 @@ def run(ctx, scope):
                         found = [item for item in (result.get("items", []) if isinstance(result, dict) else [])[:pool]
                                  if isinstance(item, dict) and valid_video(item.get("url"))]
                         fresh = [item for item in found if item["url"] not in seen
+                                 and not history.has(item["url"])
                                  and not already_processed(ctx.db_path, ctx.account_id, item["url"])]
                         if not isinstance(result, dict) or not result.get("ok") or not fresh:
                             retries[keyword] += 1
@@ -225,7 +229,7 @@ def run(ctx, scope):
                         ctx.stats["searchedVideos"] = ctx.stats.get("searchedVideos", 0) + len(items)
                         if skipped:
                             runner._log(ctx, f"关键词“{keyword}”搜到 {len(found)} 条，"
-                                             f"跳过已处理（已主评/结果待核验/本轮已看）{skipped} 条")
+                                             f"跳过历史视频/已处理（历史视频、已主评、结果待核验、本轮已看）{skipped} 条")
                         runner._log(ctx, f"关键词“{keyword}”找到 {len(found)} 条（未处理 {len(fresh)} 条），"
                                          f"随机抽 {len(items)} 条浏览")
                         for item in items:
@@ -313,8 +317,10 @@ def run(ctx, scope):
                          if isinstance(item, dict) and valid_video(item.get("url"))]
                 preferred = next((item for item in found if item["url"] == preferred_url
                                   and item["url"] not in seen
+                                  and not history.has(item["url"])
                                   and not already_processed(ctx.db_path, ctx.account_id, item["url"])), None)
                 target = preferred or next((item for item in found if item["url"] not in seen
+                                  and not history.has(item["url"])
                                   and not already_processed(ctx.db_path, ctx.account_id, item["url"])), None)
                 if isinstance(result, dict) and result.get("ok") and target:
                     target = {**target, "videoUrl": target["url"], "keyword": keyword}
@@ -793,7 +799,7 @@ def run(ctx, scope):
                                                 next_action=f"恢复{label}视频流并继续浏览"):
                                 raise FlowStop
                             continue
-                if url in seen or already_processed(ctx.db_path, ctx.account_id, url):
+                if url in seen or history.has(url) or already_processed(ctx.db_path, ctx.account_id, url):
                     skip_streak += 1
                     if skip_streak >= 15:
                         delay = RECOVERY_BACKOFF[min(skip_streak - 15, len(RECOVERY_BACKOFF) - 1)]
@@ -817,7 +823,10 @@ def run(ctx, scope):
                             entry_fail += 1
                             runner._log(ctx, f"重新进入{label}暂未成功；保留任务继续恢复", "warning")
                         continue
-                    runner._log(ctx, "这条视频已经处理过（已主评或结果待核验），快速滑过")
+                    if url not in seen and history.has(url) and not already_processed(ctx.db_path, ctx.account_id, url):
+                        runner._log(ctx, "这条视频在历史视频库里，自动划过，不执行任何操作")
+                    else:
+                        runner._log(ctx, "这条视频已经处理过（已主评或结果待核验），快速滑过")
                     seen.add(url)
                     continue
                 skip_streak = 0
@@ -852,6 +861,11 @@ def run(ctx, scope):
                 break
             url = candidate["videoUrl"]
             if url in seen:
+                continue
+            if source != "specific" and history.has(url):
+                seen.add(url)
+                runner._log(ctx, f"视频「{str(candidate.get('title') or url)[:60]}」在历史视频库里，"
+                                 "自动划过，不执行任何操作")
                 continue
             if (source == "search" and not nav["entered"] and
                     config.get("skipAdVideos", True) and _text_is_ad(candidate)):
@@ -888,6 +902,10 @@ def run(ctx, scope):
                         runner._log(ctx, "「下一个」没切成新视频（"
                                     + str(step_error or "未检测到新视频") + "），改为按地址打开下一条", "warning")
             if url in seen:
+                continue
+            if history.has(url):
+                seen.add(url)
+                runner._log(ctx, "「下一个」切到的视频在历史视频库里，自动划过，不执行任何操作")
                 continue
             if already_processed(ctx.db_path, ctx.account_id, url):
                 runner._log(ctx, "这条视频已经处理过（已主评或结果待核验），跳过")
