@@ -509,6 +509,7 @@ class _LiveProgress:
         self.total = 0
         self.high = 0
         self.milestone = 0
+        self.page_filter_logged = False
 
     @staticmethod
     def _comment_key(c: dict) -> str:
@@ -520,6 +521,24 @@ class _LiveProgress:
             d = _outputs_dir(task_id)
             if not d.is_dir():
                 return
+            # 实况大屏页面筛选设置结果（page_filter.json，MediaCrawler 进搜索页点完筛选面板后写入）
+            pf = d / "page_filter.json"
+            if not self.page_filter_logged and pf.is_file():
+                self.page_filter_logged = True
+                try:
+                    info = json.loads(pf.read_text(encoding="utf-8") or "{}")
+                except Exception:
+                    info = {}
+                if isinstance(info, dict):
+                    applied = [str(x) for x in (info.get("applied") or [])]
+                    missing = [str(x) for x in (info.get("missing") or [])]
+                    err = str(info.get("error") or "")
+                    if applied and not missing and not err:
+                        self.log(f"实况大屏页面已先设好筛选：{'、'.join(applied)}")
+                    elif applied or missing:
+                        self.log(f"实况大屏页面筛选：已设 {'、'.join(applied) or '无'}，未生效 {'、'.join(missing) or '无'}", "warning")
+                    else:
+                        self.log(f"实况大屏页面未能自动设置筛选：{err or '未知原因'}", "warning")
             video_rows: list[dict] = []
             comment_rows: list[dict] = []
             for path in sorted(d.glob("*.json*")):
