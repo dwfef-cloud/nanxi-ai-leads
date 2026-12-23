@@ -519,6 +519,13 @@ function initializeAutoView(entry, requestedUrl, forceReload = false) {
   if (entry.__initPending) return entry.__initPending;
   const agent = require('./douyin_agent');
   const state = agent.liveState(entry.accountId);
+  // 批量跟进/采集指令正占着这个账号的窗口（同一个 webContents）：这时大屏不要
+  // 抢着加载登录页。两边同时 loadURL 会互相 abort：命令侧读到空白/兜底页
+  // （真机 2026-12-23：read-author-profile 读不到昵称、整窗停在「页面加载失败」）。
+  if (state && state.busy) {
+    diagLive("登录页初始化让位给执行中的指令", entry.accountId);
+    return Promise.resolve({ success: true, loaded: false, deferred: true, url: state.url || "" });
+  }
   let timer;
   const pending = Promise.race([
     initializeLoginPage(entry.surface, state, requestedUrl, forceReload),
@@ -528,11 +535,28 @@ function initializeAutoView(entry, requestedUrl, forceReload = false) {
     }),
   ]).then(loaded => {
     const url = entry.view.webContents.getURL();
-    if (!/^https:\/\//.test(url)) throw new Error("登录页面没有成功打开");
+    if (!/^https:\/\//.test(url)) {
+      // 指令占用窗口时地址可能还在 about:blank / 上一页：不能判失败去加载兜底页，
+      // 那会把执行器刚发起的导航 abort 掉。等空闲后下一轮自愈再来。
+      let cur = null;
+      try { cur = agent.liveState(entry.accountId); } catch (_) {}
+      if ((cur && cur.busy) || entry.view.webContents.isLoadingMainFrame()) {
+        diagLive("登录页初始化让位给执行中的指令", entry.accountId, "url=", String(url).slice(0, 60));
+        return { success: false, deferred: true, url };
+      }
+      throw new Error("登录页面没有成功打开");
+    }
     if (loaded) diagLive("登录页初始化完成", entry.accountId, "url=", url.slice(0, 80));
     return { success: true, loaded, url };
   }).catch(async error => {
     const message = String((error && error.message) || error || "未知错误");
+    // 被执行器的导航抢占（ERR_ABORTED）或窗口正被指令占用：不要用兜底页覆盖正在执行的页面。
+    let cur = null;
+    try { cur = agent.liveState(entry.accountId); } catch (_) {}
+    if ((cur && cur.busy) || /ERR_ABORTED/.test(message)) {
+      diagLive("登录页初始化让位给执行中的指令", entry.accountId, message);
+      return { success: false, deferred: true, error: message };
+    }
     diagLive("登录页初始化失败", entry.accountId, message);
     const html = "<!doctype html><meta charset=\"utf-8\"><title>页面加载失败</title>" +
       "<style>body{margin:0;background:#111827;color:#e5e7eb;font:16px sans-serif;display:grid;place-items:center;min-height:100vh}" +

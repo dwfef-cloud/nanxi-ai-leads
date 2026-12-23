@@ -3240,217 +3240,6 @@ const ks = { class: "dashboard-view" },
                 ),
               ]),
               g(
-                gs,
-                { name: "slide-up", onAfterEnter: jt, onAfterLeave: jt },
-                {
-                  default: _(() => [
-                    h(m).isBatchActive
-                      ? (d(),
-                        v(
-                          "div",
-                          {
-                            key: 0,
-                            class: "batch-progress-panel clickable",
-                            onClick: t[4] || (t[4] = (s) => {
-                                Ie.value = !Ie.value;
-                                if (Ie.value) loadBatchExecutionDetails();
-                              }),
-                          },
-                          [
-                            t[49] ||
-                              (t[49] = i(
-                                "div",
-                                { class: "panel-blur" },
-                                null,
-                                -1,
-                              )),
-                            i("div", Ti, [
-                              i("div", Ki, [
-                                i("div", xi, [
-                                  h(m).batchProgress.status === "preparing"
-                                    ? (d(),
-                                      v(
-                                        D,
-                                        { key: 0 },
-                                        [
-                                          g(h(tn), {
-                                            size: 18,
-                                            class: "spin active-icon",
-                                          }),
-                                          t[43] ||
-                                            (t[43] = i(
-                                              "div",
-                                              { class: "text-group" },
-                                              [
-                                                i(
-                                                  "span",
-                                                  { class: "label" },
-                                                  "正在准备自动化环境...",
-                                                ),
-                                                i(
-                                                  "span",
-                                                  { class: "detail" },
-                                                  "正在拉取并初始化账号，请稍后",
-                                                ),
-                                              ],
-                                              -1,
-                                            )),
-                                        ],
-                                        64,
-                                      ))
-                                    : (d(),
-                                      v(
-                                        D,
-                                        { key: 1 },
-                                        [
-                                          g(h(wt), {
-                                            size: 18,
-                                            class: "active-icon",
-                                          }),
-                                          i("div", Mi, [
-                                            h(m).batchRuntimeRuns.some(
-                                              (s) => s.status === "stopping",
-                                            )
-                                              ? (d(),
-                                                v(
-                                                  "span",
-                                                  Li,
-                                                  "正在停止批量跟进…",
-                                                ))
-                                              : h(m).batchRuntimeRuns.some(
-                                                  (s) => s.paused,
-                                                )
-                                              ? (d(),
-                                                v(
-                                                  "span",
-                                                  Ci,
-                                                  "批量跟进正在等待授权连接恢复（点击查看详情）",
-                                                ))
-                                              : (d(),
-                                                v(
-                                                  "span",
-                                                  Li,
-                                                  "正在执行 " +
-                                                    f(
-                                                      h(m).batchRuntimeRuns
-                                                        .length || 1,
-                                                    ) +
-                                                    " 项批量跟进（点击查看详情）",
-                                                  1,
-                                                )),
-                                            i("span", Ai, [
-                                              t[44] ||
-                                                (t[44] = x(" 当前: ", -1)),
-                                              i(
-                                                "strong",
-                                                Ri,
-                                                f(
-                                                  h(m).batchProgress.lastLeadName ||
-                                                  (h(m).batchProgress.status === "executing" ? "执行中" : "准备中"),
-                                                ),
-                                                1,
-                                              ),
-                                              h(m).batchProgress.lastAction
-                                                ? (d(),
-                                                  v(
-                                                    "span",
-                                                    Ii,
-                                                    " (" +
-                                                      f(
-                                                        h(Rt)(
-                                                          h(m).batchProgress
-                                                            .lastAction,
-                                                        ),
-                                                      ) +
-                                                      ") ",
-                                                    1,
-                                                  ))
-                                                : C("", !0),
-                                            ]),
-                                          ]),
-                                        ],
-                                        64,
-                                      )),
-                                ]),
-                                i("div", ki, [
-                                  i("div", zi, [
-                                    t[45] || (t[45] = x("成功: ", -1)),
-                                    i(
-                                      "span",
-                                      Ei,
-                                      f(h(m).batchProgress.success),
-                                      1,
-                                    ),
-                                  ]),
-                                  i("div", Pi, [
-                                    t[46] || (t[46] = x("失败: ", -1)),
-                                    i(
-                                      "span",
-                                      Fi,
-                                      f(h(m).batchProgress.failed),
-                                      1,
-                                    ),
-                                  ]),
-                                  i("div", $i, [
-                                    x("跳过: " + f(h(m).batchProgress.skipped || 0), 1),
-                                  ]),
-                                  i("div", $i, [
-                                    t[47] || (t[47] = x("进度: ", -1)),
-                                    i(
-                                      "strong",
-                                      null,
-                                      f(h(m).batchProgress.current) +
-                                        " / " +
-                                        f(h(m).batchProgress.total),
-                                      1,
-                                    ),
-                                  ]),
-                                ]),
-                              ]),
-                              i("div", Bi, [
-                                i(
-                                  "div",
-                                  {
-                                    class: "progress-bar",
-                                    style: _t({
-                                      width:
-                                        (h(m).batchProgress.current /
-                                          h(m).batchProgress.total) *
-                                          100 +
-                                        "%",
-                                    }),
-                                  },
-                                  null,
-                                  4,
-                                ),
-                              ]),
-                              g(
-                                n,
-                                {
-                                  type: "primary",
-                                  danger: "",
-                                  size: "small",
-                                  disabled: h(m).batchRuntimeRuns.some((s) => s.status === "stopping"),
-                                  onClick: E(Mn, ["stop"]),
-                                  class: "stop-btn",
-                                },
-                                {
-                                  default: _(() => [
-                                    g(h(ge), { size: 14 }),
-                                    t[48] || (t[48] = x(" 停止任务 ", -1)),
-                                  ]),
-                                  _: 1,
-                                },
-                              ),
-                            ]),
-                          ],
-                        ))
-                      : C("", !0),
-                  ]),
-                  _: 1,
-                },
-              ),
-              g(
                 l,
                 {
                   open: Ie.value,
@@ -4406,6 +4195,217 @@ const ks = { class: "dashboard-view" },
                   128,
                 )),
               ])),
+              g(
+                gs,
+                { name: "slide-up", onAfterEnter: jt, onAfterLeave: jt },
+                {
+                  default: _(() => [
+                    h(m).isBatchActive
+                      ? (d(),
+                        v(
+                          "div",
+                          {
+                            key: 0,
+                            class: "batch-progress-panel clickable",
+                            onClick: t[4] || (t[4] = (s) => {
+                                Ie.value = !Ie.value;
+                                if (Ie.value) loadBatchExecutionDetails();
+                              }),
+                          },
+                          [
+                            t[49] ||
+                              (t[49] = i(
+                                "div",
+                                { class: "panel-blur" },
+                                null,
+                                -1,
+                              )),
+                            i("div", Ti, [
+                              i("div", Ki, [
+                                i("div", xi, [
+                                  h(m).batchProgress.status === "preparing"
+                                    ? (d(),
+                                      v(
+                                        D,
+                                        { key: 0 },
+                                        [
+                                          g(h(tn), {
+                                            size: 18,
+                                            class: "spin active-icon",
+                                          }),
+                                          t[43] ||
+                                            (t[43] = i(
+                                              "div",
+                                              { class: "text-group" },
+                                              [
+                                                i(
+                                                  "span",
+                                                  { class: "label" },
+                                                  "正在准备自动化环境...",
+                                                ),
+                                                i(
+                                                  "span",
+                                                  { class: "detail" },
+                                                  "正在拉取并初始化账号，请稍后",
+                                                ),
+                                              ],
+                                              -1,
+                                            )),
+                                        ],
+                                        64,
+                                      ))
+                                    : (d(),
+                                      v(
+                                        D,
+                                        { key: 1 },
+                                        [
+                                          g(h(wt), {
+                                            size: 18,
+                                            class: "active-icon",
+                                          }),
+                                          i("div", Mi, [
+                                            h(m).batchRuntimeRuns.some(
+                                              (s) => s.status === "stopping",
+                                            )
+                                              ? (d(),
+                                                v(
+                                                  "span",
+                                                  Li,
+                                                  "正在停止批量跟进…",
+                                                ))
+                                              : h(m).batchRuntimeRuns.some(
+                                                  (s) => s.paused,
+                                                )
+                                              ? (d(),
+                                                v(
+                                                  "span",
+                                                  Ci,
+                                                  "批量跟进正在等待授权连接恢复（点击查看详情）",
+                                                ))
+                                              : (d(),
+                                                v(
+                                                  "span",
+                                                  Li,
+                                                  "正在执行 " +
+                                                    f(
+                                                      h(m).batchRuntimeRuns
+                                                        .length || 1,
+                                                    ) +
+                                                    " 项批量跟进（点击查看详情）",
+                                                  1,
+                                                )),
+                                            i("span", Ai, [
+                                              t[44] ||
+                                                (t[44] = x(" 当前: ", -1)),
+                                              i(
+                                                "strong",
+                                                Ri,
+                                                f(
+                                                  h(m).batchProgress.lastLeadName ||
+                                                  (h(m).batchProgress.status === "executing" ? "执行中" : "准备中"),
+                                                ),
+                                                1,
+                                              ),
+                                              h(m).batchProgress.lastAction
+                                                ? (d(),
+                                                  v(
+                                                    "span",
+                                                    Ii,
+                                                    " (" +
+                                                      f(
+                                                        h(Rt)(
+                                                          h(m).batchProgress
+                                                            .lastAction,
+                                                        ),
+                                                      ) +
+                                                      ") ",
+                                                    1,
+                                                  ))
+                                                : C("", !0),
+                                            ]),
+                                          ]),
+                                        ],
+                                        64,
+                                      )),
+                                ]),
+                                i("div", ki, [
+                                  i("div", zi, [
+                                    t[45] || (t[45] = x("成功: ", -1)),
+                                    i(
+                                      "span",
+                                      Ei,
+                                      f(h(m).batchProgress.success),
+                                      1,
+                                    ),
+                                  ]),
+                                  i("div", Pi, [
+                                    t[46] || (t[46] = x("失败: ", -1)),
+                                    i(
+                                      "span",
+                                      Fi,
+                                      f(h(m).batchProgress.failed),
+                                      1,
+                                    ),
+                                  ]),
+                                  i("div", $i, [
+                                    x("跳过: " + f(h(m).batchProgress.skipped || 0), 1),
+                                  ]),
+                                  i("div", $i, [
+                                    t[47] || (t[47] = x("进度: ", -1)),
+                                    i(
+                                      "strong",
+                                      null,
+                                      f(h(m).batchProgress.current) +
+                                        " / " +
+                                        f(h(m).batchProgress.total),
+                                      1,
+                                    ),
+                                  ]),
+                                ]),
+                              ]),
+                              i("div", Bi, [
+                                i(
+                                  "div",
+                                  {
+                                    class: "progress-bar",
+                                    style: _t({
+                                      width:
+                                        (h(m).batchProgress.current /
+                                          h(m).batchProgress.total) *
+                                          100 +
+                                        "%",
+                                    }),
+                                  },
+                                  null,
+                                  4,
+                                ),
+                              ]),
+                              g(
+                                n,
+                                {
+                                  type: "primary",
+                                  danger: "",
+                                  size: "small",
+                                  disabled: h(m).batchRuntimeRuns.some((s) => s.status === "stopping"),
+                                  onClick: E(Mn, ["stop"]),
+                                  class: "stop-btn",
+                                },
+                                {
+                                  default: _(() => [
+                                    g(h(ge), { size: 14 }),
+                                    t[48] || (t[48] = x(" 停止任务 ", -1)),
+                                  ]),
+                                  _: 1,
+                                },
+                              ),
+                            ]),
+                          ],
+                        ))
+                      : C("", !0),
+                  ]),
+                  _: 1,
+                },
+              ),
             ])
           );
         }

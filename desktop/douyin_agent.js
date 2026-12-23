@@ -870,46 +870,78 @@ const SEARCH_ITEMS_JS = `(async () => {
   };
 })()`;
 
-/** 作者主页：作品链接（监听主播 / 采集账号作品 / 自动回复浏览自己全部作品用） */
+/** 作者主页：作品链接（监听主播 / 采集账号作品 / 自动回复浏览自己全部作品 / 批量跟进首作） */
 // 2026-12-19：主页作品以前只滚 4 屏、最多 24 条 —— 账号作品一多，后面的作品
-// 「浏览不到」，自动回复永远只看最前面那几篇。现在按 limit 往下滚：找到真正
+// 「浏览不到」，自动回复永远只看最前面几篇。现在按 limit 往下滚：找到真正
 // 可滚动的容器（主页网格常包在内部滚动层里，window.scrollBy 滚不动），每屏滚
 // 0.9 屏，读够 limit / 连续 3 屏没有新作品且滚不动 / 脚本内部 60s 预算到点才停。
+// 2026-12-23（批量跟进首作）：作品列表容器是 [data-e2e="user-post-list"]，旧版全局
+// 找 a[href*="/video/"] 抓到的是页脚 footer.user-page-footer 里的推荐视频（别人的作品），
+// 作者自己的作品在网格 li 里，链接是 /video/<id> 或 /note/<id>（图文/新版短作品）。
+// 现在只认作品列表容器、同时接受 /note/ 与 /video/，并先等列表渲染出来再收集；
+// 置顶作品不再直接丢弃，而是带上 pinned 标记交给调用方按配置取舍
+// （「过滤置顶视频」开关 + 「只有一个作品时忽略过滤」）。
 const AUTHOR_WORKS_JS = `(async () => {
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-  const filterPinned = __FILTER_PINNED_AUTHOR_WORKS__;
   const want = Math.max(1, __AUTHOR_WORKS_LIMIT__);
   const budgetMs = Math.max(5000, __AUTHOR_WORKS_BUDGET_MS__);
   const deadline = Date.now() + budgetMs;
+  const listRoot = () => document.querySelector('[data-e2e="user-post-list"]');
+  const workAnchors = () => {
+    const root = listRoot();
+    const scope = root || document;
+    const all = Array.from(scope.querySelectorAll('a[href*="/note/"], a[href*="/video/"]'));
+    return root ? all.filter(a => root.contains(a)) : all.filter(a => !a.closest('footer, [page-footer]'));
+  };
+  const parse = (href) => {
+    try {
+      const u = new URL(href, location.origin);
+      if (u.hostname !== 'www.douyin.com' && u.hostname !== 'douyin.com') return null;
+      const m = /\\/(video|note)\\/(\\d{6,})\\/?$/.exec(u.pathname);
+      if (!m) return null;
+      return { kind: m[1], videoId: m[2] };
+    } catch (e) { return null; }
+  };
   const seen = new Set();
   const out = [];
-  let pinnedSkipped = 0;
   const grab = () => {
-    document.querySelectorAll('a[href*="/video/"]').forEach(a => {
-      const m = /\\/video\\/(\\d{6,})/.exec(a.href || '');
-      if (!m || seen.has(m[1])) return;
-      seen.add(m[1]);
-      const wrap = a.closest('li') || a.parentElement || a;
-      const text = String(wrap.innerText || '').replace(/\\s+/g, ' ').trim();
+    for (const a of workAnchors()) {
+      const p = parse(a.href || '');
+      if (!p || seen.has(p.videoId)) continue;
+      seen.add(p.videoId);
+      const li = a.closest('li') || a.parentElement || a;
+      const text = String(li.innerText || '').replace(/\\s+/g, ' ').trim();
+      const img = li.querySelector('img[alt]');
+      const alt = img ? String(img.getAttribute('alt') || '').trim() : '';
       const pinned = /置顶/.test(text);
-      if (filterPinned && pinned) { pinnedSkipped++; return; }
       out.push({
-        videoId: m[1],
-        url: 'https://www.douyin.com/video/' + m[1],
-        title: text.slice(0, 80),
+        videoId: p.videoId,
+        kind: p.kind,
+        url: 'https://www.douyin.com/' + p.kind + '/' + p.videoId,
+        title: (alt || text).slice(0, 100),
         pinned,
       });
-    });
+    }
   };
+  // 首屏常常先出骨架/空列表，早读会得到 0 条：等作品列表渲染出来（最多约 9s）
+  for (let w = 0; w < 20 && Date.now() < deadline; w++) {
+    grab();
+    if (out.length >= want) break;
+    if (w >= 3 && out.length > 0) break;
+    await sleep(450);
+  }
   const findScroller = () => {
-    const first = document.querySelector('a[href*="/video/"]');
+    const first = workAnchors()[0] || null;
     let n = first;
-    for (let i = 0; n && n !== document.body && i < 14; i++, n = n.parentElement) {
+    for (let i = 0; n && n !== document.body && i < 16; i++, n = n.parentElement) {
       if (n.scrollHeight > n.clientHeight + 40) return n;
+    }
+    let m = listRoot();
+    for (let i = 0; m && m !== document.body && i < 16; i++, m = m.parentElement) {
+      if (m.scrollHeight > m.clientHeight + 40) return m;
     }
     return document.scrollingElement || document.documentElement;
   };
-  grab();
   let scroller = findScroller();
   const pageLevel = () => scroller === document.scrollingElement ||
     scroller === document.documentElement || scroller === document.body;
@@ -937,18 +969,32 @@ const AUTHOR_WORKS_JS = `(async () => {
     if (pageLevel()) window.scrollTo(0, 0); else scroller.scrollTop = 0;
   } catch (e) {}
   const loginWall = !!document.querySelector('#login-pannel, [data-e2e="login-guide"], .login-mask');
-  const nameEl = document.querySelector('[data-e2e="user-detail"] h1, h1');
-  return { items: out, loginWall, pinnedSkipped, exhausted, author: nameEl ? String(nameEl.innerText || '').trim() : '', url: location.href };
+  const nameEl = document.querySelector('[data-e2e="user-detail"] h1, h1, [data-e2e="user-title"]');
+  const privateAccount = /私密账号|仅朋友可见/.test(String(document.body && document.body.innerText || ''));
+  return { items: out, loginWall, privateAccount,
+    pinnedSkipped: out.filter(x => x.pinned).length,
+    totalSeen: out.length, exhausted,
+    author: nameEl ? String(nameEl.innerText || '').trim() : '', url: location.href };
 })()`;
 
 function authorWorksScript(options = {}) {
   const limit = Math.max(1, Math.min(parseInt(options.limit, 10) || 12, 200));
   const budget = Math.max(5000, Math.min(parseInt(options.budgetMs, 10) || 60000, 120000));
-  return AUTHOR_WORKS_JS.replace('__FILTER_PINNED_AUTHOR_WORKS__',
-    options.filterPinnedAuthorWorks === true ? 'true' : 'false')
+  return AUTHOR_WORKS_JS
     .replace(/__AUTHOR_WORKS_LIMIT__/g, String(limit))
     .replace(/__AUTHOR_WORKS_BUDGET_MS__/g, String(budget));
 }
+
+/** 作者主页轻量只读：只取昵称/私密/登录墙，不滚作品列表（批量跟进 关注/私信/分享 用）。 */
+const AUTHOR_PROFILE_JS = `(() => {
+  const loginWall = !!document.querySelector('#login-pannel, [data-e2e="login-guide"], .login-mask');
+  const verify = !!document.querySelector('#captcha_container, [data-e2e="verify-dialog"]');
+  const nameEl = document.querySelector('[data-e2e="user-detail"] h1, h1, [data-e2e="user-title"]');
+  const privateAccount = /私密账号|仅朋友可见/.test(String(document.body && document.body.innerText || ''));
+  const works = document.querySelectorAll('[data-e2e="user-post-list"] li').length;
+  return { loginWall, verify, privateAccount, works,
+    author: nameEl ? String(nameEl.innerText || '').trim() : '', url: location.href };
+})()`;
 
 // The platform may restart a paused video asynchronously. Keep stopped workers
 // paused until another warmup begins or navigation replaces this document.
@@ -4539,8 +4585,99 @@ async function openVideo(cmd) {
   }, cmd.accountId);
 }
 
+/**
+ * 图文作品（/note/<id>）没有 <video>，watchVideoPlayback 会一直等「播放进度」。
+ * 但用户口径是「进入博主的（首）作品浏览」：图文作品同样要真的打开、停留够钟点，
+ * 再去做点赞/收藏。这里按作品页核对 id、停留计时（出现验证码则暂停计时等人工）。
+ */
+const NOTE_PAGE_STATE_JS = `(() => {
+  const m=/\\/note\\/(\\d{6,})/.exec(String(location.pathname||''));
+  const meta=document.querySelector('meta[property="og:title"]')?.getAttribute('content')||document.title||'';
+  const desc=document.querySelector('meta[name="description"]')?.getAttribute('content')||'';
+  const imgs=Array.from(document.querySelectorAll('img')).filter(el=>{const r=el.getBoundingClientRect();return r.width>120&&r.height>120&&r.top<innerHeight&&r.bottom>0;}).length;
+  const verify=Array.from(document.querySelectorAll('#captcha_container,[data-e2e="verify-dialog"]')).some(el=>{const r=el.getBoundingClientRect();return r.width>20&&r.height>20&&r.right>0&&r.top<innerHeight&&r.bottom>0;});
+  const loginWall=!!document.querySelector('#login-pannel,[data-e2e="login-guide"],.login-mask');
+  return {url:location.href,id:m?m[1]:'',title:String(meta).trim().slice(0,200),description:String(desc).trim().slice(0,300),images:imgs,textLen:String(document.body&&document.body.innerText||'').length,verify,loginWall};
+})()`;
+
+async function inspectLeadgenNote(cmd) {
+  return withView(1000, async (view) => {
+    const { createCommandControl } = require('./command-control');
+    const control = createCommandControl({
+      check: () => request('GET', '/desktop/command-status/' + encodeURIComponent(cmd.id || '')),
+      interrupt: async () => { liveViews.delete(view); try { view.webContents.stop(); } catch (_) {} },
+    });
+    const wait = (p) => control.wait(p);
+    const targetId = (/\/note\/(\d{6,})/.exec(String(cmd.videoUrl || '')) || [])[1] || '';
+    const sleep = (ms) => wait(new Promise((resolve) => setTimeout(resolve, ms)));
+    const readState = () => wait(evaluate(view, NOTE_PAGE_STATE_JS, 8000)).catch((error) => {
+      if (error && error.code === 'COMMAND_STOPPED') throw error;
+      return { url: '', id: '', title: '', images: 0, textLen: 0, verify: false, loginWall: false, unavailable: true };
+    });
+    try {
+      const here = await readState().catch(() => null);
+      const reused = !!(here && String(here.id || '') === targetId);
+      if (!reused) await wait(loadPage(view, cmd.videoUrl, 2500));
+      let item = null;
+      for (let i = 0; i < 16 && liveViews.has(view); i++) {
+        item = await readState();
+        if (item && item.verify) {
+          trace('图文作品页需要人工验证，等待用户完成后继续浏览');
+          for (let k = 0; k < 600 && liveViews.has(view); k++) {
+            await sleep(1000);
+            const st = await readState();
+            if (st && !st.verify) { item = st; break; }
+            item = st || item;
+          }
+          if (item && item.verify) return { ok: false, error: '作品页验证等待已结束', diag: { pageVerified: false, verify: true } };
+        }
+        if (item && item.loginWall) return { ok: false, error: '账号未登录' };
+        if (item && String(item.id || '') === targetId && (item.textLen > 0 || item.images > 0 || item.title)) break;
+        await sleep(500);
+      }
+      if (!item || String(item.id || '') !== targetId)
+        return { ok: false, error: '未能核对目标作品', diag: { pageVerified: false, url: item && item.url } };
+      let seconds = 0;
+      if (cmd.type === 'watch-video') {
+        seconds = Number(cmd.seconds);
+        if (!Number.isFinite(seconds) || seconds < 0 || seconds > 3600) return { ok: false, error: '停留时间无效' };
+      }
+      const targetMs = Math.round(seconds * 1000);
+      let watchedMs = 0;
+      let tick = 0;
+      while (watchedMs < targetMs) {
+        const step = Math.min(1000, targetMs - watchedMs);
+        await sleep(step);
+        if (control.stopped || !liveViews.has(view)) return { ok: false, stopped: true, error: '作品浏览已停止' };
+        watchedMs += step;
+        if (++tick % 4 === 0) {
+          const st = await readState();
+          if (st && st.verify) {
+            trace('图文作品页出现验证码，暂停停留计时等待人工完成');
+            for (let k = 0; k < 600; k++) {
+              if (control.stopped || !liveViews.has(view)) return { ok: false, stopped: true, error: '作品页验证等待已结束' };
+              await sleep(1000);
+              const s2 = await readState();
+              if (s2 && !s2.verify) break;
+            }
+          } else if (st && String(st.id || '') !== targetId) {
+            return { ok: false, error: '作品页已跳离目标作品', diag: { pageVerified: false, url: st.url } };
+          }
+        }
+      }
+      return { ok: true, diag: { pageVerified: true, note: true, watchedSeconds: Math.round(watchedMs / 1000), images: Number(item.images || 0), title: item.title || '' } };
+    } catch (error) {
+      if (error && error.code === 'COMMAND_STOPPED') return { ok: false, stopped: true, error: error.message };
+      throw error;
+    } finally {
+      control.close();
+    }
+  }, cmd.accountId);
+}
+
 async function inspectLeadgenVideo(cmd) {
   const {VIDEO_METADATA_JS,VIDEO_STATE_JS,verifiedPage,watchVideoPlayback}=require('./leadgen-read');
+  if(/^https:\/\/www\.douyin\.com\/note\/\d{6,}$/.test(String(cmd.videoUrl||''))) return inspectLeadgenNote(cmd);
   if(!/^https:\/\/www\.douyin\.com\/video\/\d{6,}$/.test(cmd.videoUrl||''))
     return {ok:false,error:'视频地址无效'};
   return withView(1000,async view=>{
@@ -4723,6 +4860,43 @@ async function readAuthorWorks(cmd) {
         }
       }
       return { ok: true, items: out, author, note: out.length ? "" : "主页未解析到作品" };
+    } catch (error) {
+      if (error?.code === "COMMAND_STOPPED") return { ok: false, stopped: true, error: error.message };
+      throw error;
+    } finally {
+      control.close();
+    }
+  }, cmd.accountId);
+}
+
+/** 作者主页轻量只读：批量跟进 关注/私信/分享 需要真实昵称做身份核对（线索里的昵称可能脱敏） */
+async function readAuthorProfile(cmd) {
+  const url = String(cmd.authorUrl || "").trim();
+  if (!/^https:\/\/www\.douyin\.com\/user\/[A-Za-z0-9_-]{6,160}$/.test(url)) return { ok: false, error: "指令缺少作者主页地址" };
+  return withView(3200, async (view) => {
+    const { createCommandControl } = require("./command-control");
+    const control = createCommandControl({
+      check: () => request("GET", "/desktop/command-status/" + encodeURIComponent(cmd.id || "")),
+      interrupt: async () => {
+        liveViews.delete(view);
+        try { view.webContents.stop(); } catch (_) { /* stop may race with page completion */ }
+      },
+    });
+    const wait = pending => control.wait(pending);
+    try {
+      control.check();
+      await wait(loadPage(view, url, 2400));
+      control.check();
+      let page = null;
+      for (let i = 0; i < 16; i++) {
+        page = await wait(evaluate(view, AUTHOR_PROFILE_JS, 8000)).catch(() => null);
+        control.check();
+        if (page && (page.loginWall || page.verify || page.author)) break;
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      if (page && page.loginWall) return { ok: false, loginWall: true, error: "抖音账号未登录（检测到登录墙）" };
+      if (!page || !page.author) return { ok: false, error: "主页昵称未读取到", ...(page || {}) };
+      return { ok: true, ...page, authorUrl: url };
     } catch (error) {
       if (error?.code === "COMMAND_STOPPED") return { ok: false, stopped: true, error: error.message };
       throw error;
@@ -5017,6 +5191,51 @@ async function visibleForAction(view) {
   };
   const quiet = await waitPainted(10);
   if (quiet.ok) return true;
+  // 安静显示（opacity 0）或主窗被别的程序盖住时，DWM 仍会把页面判成 occluded
+  // （真机 2026-12-23：批量跟进每条动作都回 live_preview_not_visible，
+  // 页面 hidden/complete；主窗明明开着，只是被前台窗口遮住了）。
+  // 退到既有的「可见 + 短暂置顶」核验档：核验过一帧立刻还掉置顶，
+  // 页面保持显示（再隐藏/压暗又会变回 hidden，可信点击会被丢弃）。
+  if (typeof view.showForCheck === "function") {
+    let lifted = false;
+    try { lifted = view.showForCheck(); } catch (_) { lifted = false; }
+    if (lifted) {
+      await sleep(500);
+      const real = await waitPainted(14);
+      if (real.ok) {
+        try { if (typeof view.releaseTopmost === "function") view.releaseTopmost(); } catch (_) {}
+        return true;
+      }
+      // 置顶后仍被判遮挡（主窗最小化 / 被其它置顶窗压住）：最后一档把宿主窗真正
+      // 显示出来（show() 会激活窗口），拿到可见帧后立刻还掉置顶。可信输入必须
+      // 落在 visible 的页面上，宁可闪一下主窗也不能把点击丢进 hidden 页面。
+      try { if (typeof view.show === "function") view.show(); } catch (_) {}
+      await sleep(600);
+      const shown = await waitPainted(14);
+      try { if (typeof view.releaseTopmost === "function") view.releaseTopmost(); } catch (_) {}
+      if (shown.ok) return true;
+      // 最后一档：把执行页挪到独立的可见窗口并激活（人工验证那套路径）。
+      // 真机 2026-12-23：主窗失焦后大屏会把视图摘回隐藏停靠窗，此时页面仍可能
+      // 被 DWM 判成 occluded（isVisible=1 但 visibilityState=hidden）。短暂弹窗
+      // 拿一帧可见页面后照常执行；指令结束由 withView 的 forceHideParking 收回。
+      if (typeof view.showForVerification === "function") {
+        let popped = false;
+        try { popped = view.showForVerification(); } catch (_) { popped = false; }
+        if (popped) {
+          await sleep(350);
+          const real2 = await waitPainted(16);
+          if (real2.ok) return true;
+          trace("可交互核验失败（独立窗显示后仍不可见）：", real2.seen);
+        }
+      }
+      const nativeState = () => {
+        try { return "isVisible=" + (view.isVisible && view.isVisible() ? 1 : 0) + " isShown=" + (view.isShown && view.isShown() ? 1 : 0); } catch (_) { return "nativeState=err"; }
+      };
+      trace("可交互核验失败（置顶并激活窗口后仍不可见）：", shown.seen || real.seen, nativeState());
+      if (typeof view.hideQuiet === "function") { try { view.hideQuiet(); } catch (_) {} }
+      return false;
+    }
+  }
   // 非采集互动不允许把执行窗口弹到屏幕上；后台页面不可见时就停止本次动作。
   trace("可交互核验失败（保持后台，不弹窗）：", quiet.seen);
   if (typeof view.hideQuiet === "function") { try { view.hideQuiet(); } catch (_) {} }
@@ -5557,6 +5776,7 @@ async function runCommand(cmd) {
     if (cmd.type === "inspect-video" || cmd.type === "watch-video") return await inspectLeadgenVideo(cmd);
     if (["inspect-profile","inspect-share-targets","inspect-comment-extras"].includes(cmd.type)) return await inspectLeadgenSocial(cmd);
     if (cmd.type === "read-author-works") return await readAuthorWorks(cmd);
+    if (cmd.type === "read-author-profile") return await readAuthorProfile(cmd);
     if (cmd.type === "read-interaction-notices") return await readInteractionNotices(cmd);
     if (cmd.type === "read-live-events") return await readLiveEvents(cmd);
     if (cmd.type === "read-group-members") return await readGroupMembers(cmd);

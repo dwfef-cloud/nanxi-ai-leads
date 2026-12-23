@@ -3,7 +3,11 @@ function videoIdOf(rawUrl) {
     const url = new URL(String(rawUrl || ""));
     if (url.protocol !== "https:" || url.hostname !== "www.douyin.com" ||
         url.username || url.password || url.port) return "";
-    const match = /^\/video\/([0-9]{6,})\/?$/.exec(url.pathname);
+    // 2026-12-23：作者主页的作品网格里，图文和短视频作品的链接都是 /note/<id>
+    // （实测「引力思维」主页作品为 //www.douyin.com/note/<id>），旧版只认 /video/<id>，
+    // 导致以首作为目标的点赞/收藏/评论在作用域校验就被判无效目标。
+    // /note/<短视频id> 会被平台归一化成 /video/<id>，两者是同一个作品 id。
+    const match = /^\/(?:video|note)\/([0-9]{6,})\/?$/.exec(url.pathname);
     return match ? match[1] : "";
   } catch (_) { return ""; }
 }
@@ -82,6 +86,10 @@ const COMMENT_HOOK_JS = `(() => {
   window.__commentReceipts = [];
   window.__commentReceiptSeq = 0;
   window.__commentUnmatchedRequests = [];
+  // 提交动作是否真的发出了网络请求：在 send 那一刻就记，不等响应。
+  // 真机上出现过「点了发送图标、输入框收起、一条请求都没有」，
+  // 只靠 loadend 回执分不清「没发」还是「发了没回」。
+  window.__commentAttempts = [];
   const relevant = (url) => {
     const s = String(url || '');
     return s.includes('/comment/publish') || s.includes('/comment/post');
@@ -112,7 +120,7 @@ const COMMENT_HOOK_JS = `(() => {
     } catch (_) {}
     return { videoId: '', commentId: '' };
   };
-  const add = (url, status, body, target) => {
+  const add = (url, status, body, target, meta) => {
     if (!relevant(url)) return;
     // Parse before reducing: slicing the original JSON cut real platform
     // responses in the middle and made successful submissions unparseable.
@@ -134,16 +142,48 @@ const COMMENT_HOOK_JS = `(() => {
     window.__commentReceipts.push({ seq: ++window.__commentReceiptSeq,
       targetVideoId: target.videoId, targetCommentId: target.commentId,
       url: String(url).split('?')[0].slice(0, 180), status,
-      body: confirmation });
+      body: confirmation,
+      ...(meta && typeof meta === 'object' ? meta : {}) });
     if (window.__commentReceipts.length > 10) window.__commentReceipts.shift();
+  };
+  // XHR 的响应体不一定是文本：抖音新版发布评论的 XHR 设了 responseType，
+  // 直接读 responseText 会抛错、回执变成空 body —— 真机上天平台明明回了 200，
+  // 回执却是空串，被当成「没有回执」判 uncertain（bfr_f1ea8a8e22c1）。
+  const readXhrBody = (xhr, done) => {
+    try {
+      const rt = String(xhr.responseType || '');
+      if (!rt || rt === 'text') return done(String(xhr.responseText || ''));
+      if (rt === 'json') return done(xhr.response == null ? '' : JSON.stringify(xhr.response));
+      if (rt === 'arraybuffer') {
+        const buf = xhr.response;
+        if (!buf) return done('');
+        try { return done(new TextDecoder('utf-8').decode(new Uint8Array(buf))); }
+        catch (_) { return done(''); }
+      }
+      if (rt === 'blob') {
+        const b = xhr.response;
+        if (b && typeof b.text === 'function') { b.text().then(t => done(String(t || ''))).catch(() => done('')); return; }
+        return done('');
+      }
+      return done('');
+    } catch (_) { return done(''); }
   };
   const oldFetch = window.fetch;
   window.fetch = function(...args) {
     const url = String((args[0] && args[0].url) || args[0] || '');
     const target = targetOf(url, args[1] && args[1].body);
     const method = String((args[1] && args[1].method) || (args[0] && args[0].method) || 'GET');
+    const startedAt = Date.now();
+    if (relevant(url)) {
+      window.__commentAttempts.push({ via: 'fetch', path: url.split('?')[0].slice(0, 160), at: startedAt });
+      if (window.__commentAttempts.length > 10) window.__commentAttempts.shift();
+    }
     return oldFetch.apply(this, args).then(res => {
-      if (relevant(url)) res.clone().text().then(body => add(url, res.status, body, target)).catch(() => {});
+      if (relevant(url)) {
+        const meta = { ms: Date.now() - startedAt };
+        try { const d = res.headers.get('x-tt-verify-passport-decision'); if (d) meta.verify = String(d).slice(0, 400); } catch (_) {}
+        res.clone().text().then(body => add(url, res.status, body, target, meta)).catch(() => {});
+      }
       else recordUnmatched(url, method, res.status);
       return res;
     });
@@ -158,9 +198,17 @@ const COMMENT_HOOK_JS = `(() => {
   XMLHttpRequest.prototype.send = function(...args) {
     if (relevant(this.__commentUrl)) {
       const target = targetOf(this.__commentUrl, args[0]);
+      const startedAt = Date.now();
+      window.__commentAttempts.push({ via: 'xhr', path: String(this.__commentUrl).split('?')[0].slice(0, 160), at: startedAt });
+      if (window.__commentAttempts.length > 10) window.__commentAttempts.shift();
       this.addEventListener('loadend', () => {
-        try { add(this.__commentUrl, this.status, this.responseText, target); }
-        catch (_) { add(this.__commentUrl, this.status, '', target); }
+        const meta = { ms: Date.now() - startedAt, rt: String(this.responseType || 'text') };
+        // 抖音判定这次写入要「身份验证」时，HTTP 仍是 200、响应体却是空，
+        // 只在响应头 x-tt-verify-passport-decision 里写明 account_flow=verify
+        // （2026-12-23 真机：评论提交后弹出「接收短信验证码」）。
+        try { const d = this.getResponseHeader('x-tt-verify-passport-decision'); if (d) meta.verify = String(d).slice(0, 400); } catch (_) {}
+        try { readXhrBody(this, text => add(this.__commentUrl, this.status, text || '', target, meta)); }
+        catch (_) { add(this.__commentUrl, this.status, '', target, meta); }
       }, { once: true });
     } else if (String(this.__commentMethod || '').toUpperCase() === 'POST') {
       this.addEventListener('loadend', () => recordUnmatched(this.__commentUrl, this.__commentMethod, this.status), { once: true });

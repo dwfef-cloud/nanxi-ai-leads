@@ -5124,6 +5124,7 @@ def _send_autoreply_dm(payload: Any) -> dict:
 # 只读探针：用于确认「此刻这台机器能不能真的读到平台数据」。
 # 不允许任何写动作（点赞/评论/关注），养号探针强制 likeMax=0。
 _PROBE_TYPES = {"search-videos", "read-source-videos", "read-comments", "read-author-works",
+                "read-author-profile",
                 "suggest-keywords", "open-video", "next-video", "watch-video",
                 "warmup-watch", "sample-dom", "read-live-events", "inspect-live-ui",
                 "read-group-members", "read-dm-conversations", "read-dm-threads",
@@ -5215,6 +5216,12 @@ def _browser_probe(payload: Any) -> dict:
         # 养护/主页首作要按「置顶」挑选作品：探针出口也带上过滤开关与置顶标记
         if args.get("filterPinnedAuthorWorks") is True or record.get("filterPinnedAuthorWorks") is True:
             cmd["filterPinnedAuthorWorks"] = True
+    elif kind == "read-author-profile":
+        # 只读主页昵称/作品数（批量跟进的关注/私信/分享靠真实昵称核对身份）
+        url = str(args.get("authorUrl") or record.get("authorUrl") or "").strip()
+        if not url:
+            return {"success": False, "error": "缺少 authorUrl"}
+        cmd["authorUrl"] = url
     elif kind == "read-group-list":
         try:
             cmd["scrollScreens"] = int(args.get("scrollScreens") or record.get("scrollScreens") or 6)
@@ -5456,6 +5463,11 @@ def _browser_probe(payload: Any) -> dict:
                          "pinned": i.get("pinned") is True} for i in items[:5]]
         out["pinnedSkipped"] = res.get("pinnedSkipped")
         out["author"] = res.get("author")
+    elif kind == "read-author-profile":
+        out["author"] = res.get("author")
+        out["works"] = res.get("works")
+        out["privateAccount"] = res.get("privateAccount") is True
+        out["loginWall"] = res.get("loginWall") is True
     elif kind == "read-group-list":
         out["rows"] = res.get("rows")
         out["groups"] = [{"name": g.get("name"), "groupIcon": g.get("groupIcon") is True,

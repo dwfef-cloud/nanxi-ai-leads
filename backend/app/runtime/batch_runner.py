@@ -339,27 +339,113 @@ def _first_works(db_path, account_id: str, user_url: str, cfg: Mapping[str, Any]
     from app.runtime import browser
 
     result = browser.execute(
-        {"type": "read-author-works", "authorUrl": user_url, "limit": FIRST_WORK_SCAN,
-         "filterPinnedAuthorWorks": cfg.get("profileFirstFilterPinned") is True},
+        {"type": "read-author-works", "authorUrl": user_url, "limit": FIRST_WORK_SCAN},
         db_path=db_path, account_id=account_id, engine="shell", timeout=180,
         stop_check=stopped)
     return result if isinstance(result, dict) else {}
 
 
+def _read_profile(db_path, account_id: str, user_url: str, stopped) -> dict:
+    """只取作者主页昵称 / 登录墙，不滚作品列表（关注/私信/分享类跟进用）。"""
+    from app.runtime import browser
+
+    result = browser.execute(
+        {"type": "read-author-profile", "authorUrl": user_url},
+        db_path=db_path, account_id=account_id, engine="shell", timeout=120,
+        stop_check=stopped)
+    return result if isinstance(result, dict) else {}
+
+
+def _percent(raw: Any, default: int) -> int:
+    """概率字段：缺省/空串走默认值；显式写 0 就是 0（以前 ``or 100`` 会把 0 变成 100）。"""
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return max(0, min(100, int(float(raw))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _leadgen_timing(db_path) -> dict:
+    """从「评论获客」已保存的配置里拉取操作节奏（每次执行现读，改了自动跟上）：
+    - stayMin/stayMax：单个视频停留秒数（进入作品浏览/观看）
+    - intervalMin/intervalMax：两次互动操作之间的间隔秒数（浏览耗时计入间隔）
+    没有保存过评论获客配置时不额外等待（stay/gap 都为 0），保持旧行为。"""
+    try:
+        from app import ai_personas
+        saved = ai_personas.load_task_config(db_path)
+    except Exception:  # noqa: BLE001
+        saved = None
+    if not isinstance(saved, dict):
+        return {"stay_lo": 0, "stay_hi": 0, "gap_lo": 0, "gap_hi": 0}
+
+    def _pair(lo_key: str, hi_key: str) -> tuple[int, int]:
+        def _num(raw) -> int | None:
+            if raw is None or str(raw).strip() == "":
+                return None
+            try:
+                return max(0, min(3600, int(float(raw))))
+            except (TypeError, ValueError):
+                return None
+        lo, hi = _num(saved.get(lo_key)), _num(saved.get(hi_key))
+        lo = 0 if lo is None else lo
+        hi = lo if hi is None else hi
+        if hi < lo:
+            hi = lo
+        return lo, hi
+
+    stay_lo, stay_hi = _pair("stayMin", "stayMax")
+    gap_lo, gap_hi = _pair("intervalMin", "intervalMax")
+    return {"stay_lo": stay_lo, "stay_hi": stay_hi, "gap_lo": gap_lo, "gap_hi": gap_hi}
+
+
+def _sleep_until(deadline: float, stopped) -> bool:
+    """等到 deadline（可被停止请求打断）。返回 False 表示中途被停止。"""
+    while True:
+        if stopped():
+            return False
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            return True
+        time.sleep(min(0.5, remain))
+
+
+def _masked_name(name: str) -> bool:
+    """线索昵称是否被平台脱敏（如「引***维」「过***要」）。"""
+    return "***" in str(name or "") or "*" in str(name or "")
+
+
 def _pick_first_work(result: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict:
+    """按「过滤置顶视频」开关挑首个可互动作品。
+
+    壳侧现在把置顶作品也带 ``pinned`` 标记返回（不再直接丢），过滤在这里做：
+    - 开关关闭：直接取作品列表第一个；
+    - 开关打开：取第一个非置顶作品；
+    - 开关打开 + 「只有一个作品时忽略过滤」：作者只有 1 个作品且它被置顶时，仍用这个作品。
+    """
     items = [x for x in (result.get("items") or []) if isinstance(x, dict) and x.get("url")]
     if not items:
         return {}
+    if cfg.get("profileFirstFilterPinned") is not True:
+        return items[0]
+    usable = [x for x in items if not x.get("pinned")]
+    if usable:
+        return usable[0]
     if cfg.get("profileFirstIgnorePinnedIfOnlyOne") is True and len(items) == 1:
         return items[0]
-    return items[0]
+    return {}
 
 
 def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any],
                   cfg: Mapping[str, Any], flags: tuple[str, ...],
-                  stopped) -> tuple[str, str, dict]:
+                  stopped, pacing: dict | None = None) -> tuple[str, str, dict]:
     """执行一条线索。返回 (状态, 原因, 统计)。状态取 success/failed/skipped。"""
     from app.execution import live_leadgen
+
+    # 操作节奏：视频停留 + 互动间隔，全部现读「评论获客」保存的配置
+    timing = _leadgen_timing(db_path)
+    if not isinstance(pacing, dict):
+        pacing = {"due": 0.0}
 
     user_url = str(lead.get("userUrl") or "").strip()
     recipient = profile_id(user_url)
@@ -373,10 +459,24 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
 
     def run_action(action: str, *, video_url: str, text: str = "", nickname: str,
                    extras: dict | None = None, touch: str = "") -> bool:
+        # 两次互动之间按「评论获客 → 互动间隔」等待（浏览与停留耗时计入间隔）
+        due = float(pacing.get("due") or 0.0)
+        now = time.monotonic()
+        if due > now and not stopped():
+            _log(db_path, run_id,
+                 f"{nickname}：等待互动间隔约 {int(round(due - now))} 秒"
+                 f"（评论获客设置 {timing['gap_lo']}–{timing['gap_hi']} 秒）",
+                 account=account_id)
+            if not _sleep_until(due, stopped):
+                return False
+        if stopped():
+            return False
         result = live_leadgen.perform(
             db_path, action, account_id=account_id, task_id=run_id, video_url=video_url,
             text=text, comment_author=nickname, recipient_id=recipient,
             extras=extras or {}, stopped=stopped, run_id=run_id)
+        gap = random.randint(timing["gap_lo"], timing["gap_hi"]) if timing["gap_hi"] > 0 else 0
+        pacing["due"] = time.monotonic() + gap
         status = str(result.get("status") or "")
         if result.get("ok") is True and status == "sent_ok":
             stats["success"] += 1
@@ -392,36 +492,97 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
         problems.append(f"{action}:{result.get('code') or status or 'unknown'}")
         return False
 
-    nickname = str(lead.get("nickname") or "")
+    lead_nickname = str(lead.get("nickname") or "").strip()
     first_work: dict = {}
+    work_url = ""
     works_title = ""
+    scanned: dict = {}
 
+    # 不管哪种跟进方式，都先打开作者主页：
+    #   profile 类 → 读作品列表（挑首作）；
+    #   关注/私信/分享 → 只读昵称（不滚列表）。
+    # 线索库里的昵称可能是平台脱敏名（「引***维」「全***长」），壳侧核对主页身份要求
+    # 与主页 h1 完全一致，脱敏名永远过不了 → 关注/私信全被判「身份未核对通过」。
+    # 主页 h1 才是真实昵称，读到后以它为准（也用于填 {nickname} 话术）。
     if "profile" in flags:
         scanned = _first_works(db_path, account_id, user_url, cfg, stopped)
-        if stopped():
-            return "skipped", "已停止", stats
-        if scanned.get("loginWall"):
-            return "failed", "抖音账号未登录（检测到登录墙）", stats
+    else:
+        scanned = _read_profile(db_path, account_id, user_url, stopped)
+    if stopped():
+        return "skipped", "已停止", stats
+    if scanned.get("loginWall"):
+        return "failed", "抖音账号未登录（检测到登录墙）", stats
+    page_author = str(scanned.get("author") or "").strip()
+    if page_author:
+        nickname = page_author
+    elif lead_nickname and not _masked_name(lead_nickname):
+        nickname = lead_nickname
+    else:
+        return "skipped", "未能读取作者主页昵称，无法核对主页身份", stats
+    if isinstance(lead, dict):
+        lead["nickname"] = nickname  # 结果与日志用真实昵称，便于对照
+
+    if "profile" in flags:
         first_work = _pick_first_work(scanned, cfg)
-        if not nickname:
-            nickname = str(scanned.get("author") or "").strip()
+        work_url = str(first_work.get("url") or "") if first_work else ""
         works_title = str(first_work.get("title") or "")
         if not first_work and not ("follow" in flags or "dm" in flags):
             stats["skipped"] += 1
-            return "skipped", "该用户主页没有可互动的作品（可能为空号或私密账号）", stats
+            return "skipped", "该用户主页没有可互动的作品（可能为空号、私密账号或作品全被置顶过滤）", stats
 
-    if not nickname:
-        return "skipped", "缺少用户昵称，无法核对主页身份", stats
+    # 1) 关注（页面口径：进入首个作品前执行，先按概率关注）
+    do_follow = "follow" in flags
+    if do_follow and "profile" in flags:
+        percent_key = "profileFirstNoWorksFollowPercent" if not first_work else "profileFirstFollowPercent"
+        percent = _percent(cfg.get(percent_key), 100)
+        do_follow = bool(cfg.get("enableProfileFirstFollow")) and \
+            (random.randint(1, 100) <= percent)
+    if do_follow and not stopped():
+        run_action("follow-user", video_url=user_url, nickname=nickname, touch="follow")
 
-    # 1) 首作互动：点赞 / 收藏按概率，评论按开关
+    # 进入作者的首作作品里浏览：打开视频页停留「视频停留」配置的秒数
+    # （评论获客保存的 stayMin–stayMax），让窗口真的进入作品页观看，
+    # 再按页面设置的概率执行点赞/收藏/评论。关注在进入作品前已完成。
+    if first_work and not stopped() and timing["stay_hi"] > 0:
+        from app.runtime import browser as _browser
+        dwell = random.randint(timing["stay_lo"], timing["stay_hi"])
+        _log(db_path, run_id,
+             f"{nickname}：进入首作作品浏览并停留 {dwell} 秒"
+             f"（视频停留 {timing['stay_lo']}–{timing['stay_hi']} 秒）",
+             account=account_id)
+        watched = _browser.execute(
+            {"type": "watch-video", "videoUrl": work_url, "seconds": dwell, "runId": run_id},
+            db_path=db_path, account_id=account_id, engine="shell",
+            timeout=dwell + 180, stop_check=stopped)
+        if stopped():
+            return "skipped", "已停止", stats
+        if not (isinstance(watched, dict) and watched.get("ok")):
+            err = (watched or {}).get("error") or (watched or {}).get("code") or "未知原因"
+            _log(db_path, run_id,
+                 f"{nickname}：进入首作作品浏览未成功（{err}），继续按配置执行后续互动",
+                 level="warning", account=account_id)
+
+    # 2) 首作互动：进入作者主页后，对首个非置顶作品按配置的概率分别执行
+    #    点赞 / 收藏 / 评论；关注、私信也各自按配置的概率独立执行。
+    #    页面口径：「各动作独立执行；概率填 0 即关闭」（2026-12-24 用户确认：
+    #    不是无条件点赞收藏，严格按页面填的概率走）。
     if first_work:
-        work_url = str(first_work["url"])
-        if int(cfg.get("profileFirstWorkLikePercent") or 0) and \
-                random.randint(1, 100) <= int(cfg.get("profileFirstWorkLikePercent") or 0):
+        # 概率没抽中时也要在运行日志里留一句：以前静默跳过，用户只看到日志里有私信/关注，
+        # 以为「首作点赞收藏没执行」。
+        like_pct = max(0, min(100, int(cfg.get("profileFirstWorkLikePercent") or 0)))
+        if like_pct and random.randint(1, 100) <= like_pct:
             run_action("like-video", video_url=work_url, nickname=nickname, touch="like")
-        if int(cfg.get("profileFirstWorkCollectPercent") or 0) and \
-                random.randint(1, 100) <= int(cfg.get("profileFirstWorkCollectPercent") or 0):
+        elif like_pct:
+            _log(db_path, run_id,
+                 f"{nickname}：首作点赞未抽中（概率 {like_pct}%），本条不点赞",
+                 account=account_id)
+        collect_pct = max(0, min(100, int(cfg.get("profileFirstWorkCollectPercent") or 0)))
+        if collect_pct and random.randint(1, 100) <= collect_pct:
             run_action("favorite-video", video_url=work_url, nickname=nickname)
+        elif collect_pct:
+            _log(db_path, run_id,
+                 f"{nickname}：首作收藏未抽中（概率 {collect_pct}%），本条不收藏",
+                 account=account_id)
         if cfg.get("enableProfileFirstComment") is not False and not stopped():
             text, why, code = _comment_text(db_path, cfg, account_id, nickname=nickname,
                                             works_title=works_title)
@@ -437,21 +598,11 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
                 run_action("post-comment", video_url=work_url, text=text,
                            nickname=nickname, touch="profileComment")
 
-    # 2) 关注
-    do_follow = "follow" in flags
-    if do_follow and "profile" in flags:
-        percent_key = "profileFirstNoWorksFollowPercent" if not first_work else "profileFirstFollowPercent"
-        percent = int(cfg.get(percent_key) or 0)
-        do_follow = bool(cfg.get("enableProfileFirstFollow")) and \
-            (random.randint(1, 100) <= percent)
-    if do_follow and not stopped():
-        run_action("follow-user", video_url=user_url, nickname=nickname, touch="follow")
-
-    # 3) 私信
+    # 3) 私信（页面口径：首作互动后执行，无作品也可发送）
     do_dm = "dm" in flags and not stopped()
     if do_dm and "profile" in flags:
         percent_key = "profileFirstNoWorksDmPercent" if not first_work else "profileFirstDmPercent"
-        percent = int(cfg.get(percent_key) or 100)
+        percent = _percent(cfg.get(percent_key), 100)
         do_dm = (cfg.get("enableProfileFirstDm") is not False) and \
             (random.randint(1, 100) <= percent)
     if do_dm:
@@ -504,15 +655,19 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
     from app.runtime import browser
 
     try:
+        # 按新节奏（视频停留 + 互动间隔）估算作用域有效期：每条线索最多约 5 次互动，
+        # 每次间隔最长按 300 秒计，再留余量，避免长批次跑到一半作用域过期。
+        scope_hours = max(SCOPE_HOURS, 2.0 + len(leads) * 0.6)
         scope_file = live_scope.write_batch_scope(
             run_id=run_id, account_id=account_id, actions=_action_caps(flags, len(leads)),
-            hours=SCOPE_HOURS, nickname=nickname)
+            hours=scope_hours, nickname=nickname)
         _log(db_path, run_id, f"账号 {nickname or account_id} 已获得本次执行授权"
                              f"（{len(leads)} 条线索，动作 {'/'.join(flags)}）",
              account=nickname or account_id)
         account_stop = _ACCOUNT_STOP.get((run_id, account_id)) or threading.Event()
         is_stopped = lambda: stop.is_set() or account_stop.is_set()
         ok = 0
+        pacing = {"due": 0.0}
         for lead in leads:
             if is_stopped():
                 break
@@ -525,7 +680,8 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
                      account=nickname or account_id)
                 stop.set()
                 break
-            status, reason, stats = _process_lead(db_path, run_id, account_id, lead, cfg, flags, is_stopped)
+            status, reason, stats = _process_lead(db_path, run_id, account_id, lead, cfg, flags,
+                                                   is_stopped, pacing=pacing)
             ok += 1 if status == "success" else 0
             _item(db_path, run_id, lead, account_id, str(cfg.get("type") or ""), status, reason)
             _bump(db_path, run_id, current=1,

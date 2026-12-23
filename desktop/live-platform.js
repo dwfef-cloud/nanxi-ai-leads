@@ -216,8 +216,9 @@ const STAGE_ID_JS = `
     }
   }
   if (!videoId) {
-    const p = String(location.pathname || ''), at = p.indexOf('/video/');
-    if (at >= 0) videoId = String(p.slice(at + 7).split('/')[0] || '');
+    const p = String(location.pathname || '');
+    const m = /^\\/(?:video|note)\\/([0-9]{6,})/.exec(p);
+    if (m) videoId = m[1];
   }
 `;
 
@@ -235,7 +236,7 @@ ${STAGE_ID_JS}
 
 // 同一个判断的轻量版：只回 id，用于「是不是已经停在目标视频上了」。
 const CURRENT_VIDEO_JS = `(() => {
-  const match = /\\/video\\/([0-9]{6,})(?:\\/|$)/.exec(String(location.pathname || ''));
+  const match = /\\/(?:video|note)\\/([0-9]{6,})(?:\\/|$)/.exec(String(location.pathname || ''));
   return match ? match[1] : '';
 })()`;
 const ACTIVE_VIDEO_JS = `(() => {
@@ -452,6 +453,22 @@ const SUBMIT_DIAG_JS = `(() => {
     docVisible:document.visibilityState};
 })()`;
 
+// 平台风控要求「身份验证」时的页面取证：评论提交后抖音会弹一个短信验证码弹窗，
+// 同时发布接口回 HTTP 200 + 空体，只在响应头 x-tt-verify-passport-decision 里
+// 写明 account_flow=verify。不认这一条就会被误记成 uncertain（待人工核验）。
+const VERIFY_JS = `(() => {
+  const nodes = Array.from(document.querySelectorAll('[id*="captcha" i],[class*="captcha" i],[id*="verify" i],[class*="verify" i],[class*="passport" i]'));
+  for (const el of nodes) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 20 || r.height < 20) continue;
+    const t = String(el.innerText || '').replace(/\\s+/g, ' ').trim();
+    if (t && t.length < 400 && (t.includes('验证码') || t.includes('身份验证') || t.includes('完成验证') || t.includes('安全验证'))) return t.slice(0, 140);
+  }
+  return '';
+})()`;
+const verifyFromReceipts = entries => (Array.isArray(entries) ? entries : [])
+  .map(e => String(e && e.verify || '')).find(v => v.includes('verify') || v.includes('account_flow')) || '';
+
 function stateProbe(action, {feedVideoId} = {}) {
   const e2e = action === "like-video" ? "video-player-digg" : "video-player-collect";
   const negative = action === "like-video" ? "video-player-no-digged" : "video-player-no-collect";
@@ -520,9 +537,11 @@ async function executeLive(command, io) {
     // 画面里正在播的那条优先：点「下一个」进来时地址没变，只认地址会永远对不上。
     const urlVideo = videoIdOf(identity?.url);
     const here = String(identity?.videoId || '') || urlVideo;
+    // 地址栏已经是目标作品（/video/<id> 或 /note/<id>）时直接算命中：
+    // 详情页右侧/下方可能有其它自动播放的视频，STAGE_ID_JS 偶尔会拿到邻条的 id。
     // 关注/私信/分享的目标是「人」，videoUrl 是主页地址：维持原来的口径（地址里没有视频就算对）。
     const videoOk = !requireTargetVideo || (target
-      ? (requireDetailRoute ? urlVideo === target : here === target)
+      ? ((!!urlVideo && urlVideo === target) || (!requireDetailRoute && here === target))
       : urlVideo === "");
     return !!identity && videoOk &&
       !identity.loginWall && !identity.verify && identity.self.startsWith(scope.nickname + "关注");
@@ -561,7 +580,12 @@ async function executeLive(command, io) {
       if(identity)break;
       await io.sleep(1000);
     }
-    if(!identity || !active())return skipped("page_or_account_not_verified");
+    if(!identity || !active()){
+      // 身份核对失败时把现场落日志：以前只回一个 code，分不清是登录墙、账号昵称变了还是脚本异常。
+      try{const id=await io.evaluate(IDENTITY_JS).catch(e=>({evalError:String((e&&e.message)||e).slice(0,200)}));
+        diagTrace('identity-diag',JSON.stringify({type:command.type,expectNickname:scope.nickname,wantVideo:videoIdOf(command.videoUrl),id,active:!!active()}));}catch(_){}
+      return skipped("page_or_account_not_verified");
+    }
     if(['post-comment','reply-comment','send-dm','like-video','follow-user','share-profile','share-comment'].includes(command.type)) {
       if(io.phase)io.phase('waiting_preview');
       if(!await ensureActable(io,scope))return skipped('live_preview_not_visible');
@@ -722,14 +746,42 @@ async function executeLive(command, io) {
     const freshSubmit=await io.evaluate(SUBMIT_JS).catch(()=>null);
     if(freshSubmit)submit=freshSubmit;
     try{diagTrace('comment-submit-ready',JSON.stringify({...submit,cmd:command.type,video:videoIdOf(command.videoUrl),
-      docVisible:await io.evaluate('document.visibilityState').catch(()=>''),before:ownBefore}));}catch(_){}
+      docVisible:await io.evaluate('document.visibilityState').catch(()=>''),before:ownBefore,
+      dpr:await io.evaluate('devicePixelRatio').catch(()=>0),iw:await io.evaluate('innerWidth').catch(()=>0),ih:await io.evaluate('innerHeight').catch(()=>0)}));}catch(_){}
     submitted=true;
+    // 提交点击的落点取证：页面到底收到了哪些指针事件、落在哪个元素上。
+    // 真机出现过「点了发送、输入框收起、平台一条请求都没收到」，没有这份记录
+    // 分不清是事件没进页面、落点偏了、还是被别的层吃掉。
+    try{await io.evaluate(`(() => {
+      window.__submitEvents=[];
+      if(window.__submitEvtHook)return 1;
+      window.__submitEvtHook=true;
+      const rec=e=>{try{
+        const t=e.target;
+        window.__submitEvents.push({t:e.type,tag:t&&t.tagName||'',cls:String((t&&(t.className&&t.className.baseVal!==undefined?t.className.baseVal:t.className))||'').slice(0,40),
+          x:Math.round(Number(e.clientX)||0),y:Math.round(Number(e.clientY)||0),trusted:!!e.isTrusted});
+        if(window.__submitEvents.length>30)window.__submitEvents.shift();
+      }catch(_){}};
+      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(n=>document.addEventListener(n,rec,true));
+      return 1;
+    })()`);}catch(_){}
+    try{diagTrace('comment-submit-geom',JSON.stringify({submit:{x:Math.round(submit.x),y:Math.round(submit.y)},
+      iw:await io.evaluate('innerWidth').catch(()=>0),ih:await io.evaluate('innerHeight').catch(()=>0),
+      vw:await io.evaluate('visualViewport?visualViewport.width:0').catch(()=>0),
+      sy:await io.evaluate('scrollY').catch(()=>0)}));}catch(_){}
+    const attemptsBefore = await io.evaluate('(window.__commentAttempts||[]).length').catch(()=>0);
     await io.click(submit.x,submit.y);
-    let ownAfter=ownBefore, clickRetried=false;
+    let ownAfter=ownBefore, clickRetried=false, attemptSeen=false;
     const expected={videoId:videoIdOf(command.videoUrl),text:command.text.trim(),commentId:command.commentId||"",imageUri,
       stickerId:command.stickerId||'',mentions:extras.targets(command)};
-    for(let i=0;i<16;i++) {
+    // 平台已收到发布请求时多等一会儿：真机实测抖音的发布 XHR 可能十来秒才返回
+    // （bfr_f1ea8a8e22c1 点击后 11s 轮询窗口内没有回执，窗口一结束回执才落地）。
+    for(let i=0;(i<16 || (attemptSeen && i<30));i++) {
       await io.sleep(700);
+      if(!attemptSeen) {
+        const sent=await io.evaluate('(window.__commentAttempts||[]).length').catch(()=>0);
+        if(Number(sent)>Number(attemptsBefore)) attemptSeen=true;
+      }
       const receipts=await io.evaluate(`(window.__commentReceipts||[]).filter(e=>e.seq>${Number(seq)})`).catch(()=>[]);
       const result=classifyCommentReceipts(receipts,expected);
       // 回执带 cid 且视频/文案全对上，就是平台自己认了这次提交，不需要 DOM 再凑一份证据。
@@ -749,6 +801,18 @@ async function executeLive(command, io) {
           error:`平台拒绝本次评论（HTTP ${failure.platformHttp}，平台错误码 ${failure.platformCode}）；该条不再重试，冷却 5 分钟后自动恢复写入`,
           text:command.text.trim(),videoUrl:command.videoUrl,...(imageUri?{imageUri}:{})};
       }
+      // 平台风控要求身份验证：回执是 HTTP 200 + 空体，只在响应头或弹窗里能看出来。
+      // 这不是「待核验」而是「平台明确没让发、要人过验证」，记为 failed 并给出可执行的提示，
+      // 让用户手动验证后还能重试（uncertain 会把这条永久锁死）。
+      const verifyHeader=verifyFromReceipts(receipts);
+      const verifyText=verifyHeader||(i>=3&&i%2===1?String(await io.evaluate(VERIFY_JS).catch(()=>'')||''):'');
+      if(verifyText){
+        try{diagTrace('comment-verify-required',JSON.stringify({video:videoIdOf(command.videoUrl),
+          header:verifyHeader.slice(0,200),text:verifyText.slice(0,140)}));}catch(_){}
+        return {ok:false,status:"sent_fail",code:"platform_verify_required",
+          error:"抖音要求先完成身份验证（短信验证码）才允许评论；请在账号窗口手动完成验证后再重试",
+          text:command.text.trim(),videoUrl:command.videoUrl,...(imageUri?{imageUri}:{})};
+      }
       // 没回执时轮询页面上的「自己署名 + 同文案」评论：评论区是懒加载的，
       // 提交后列表可能在几秒后才出现新评论，只在最后看一次会漏判成功。
       if(i>=1 && i%2===1) {
@@ -763,7 +827,7 @@ async function executeLive(command, io) {
       // 点完约 1.5s 仍停在同一个已聚焦、文案未变且发送按钮仍可点的编辑器上：
       // 多半是点击没落到按钮上（点空会失焦，失焦后不会命中这里）。平台自己有
       // 提交中锁，同一次提交重复触发不会重复发两条，所以只补点一次。
-      if(i===2 && !clickRetried) {
+      if(i===2 && !clickRetried && !attemptSeen) {
         const still=await io.evaluate(`(() => {
           const ed=document.activeElement;
           if(!ed || !ed.matches('[contenteditable="true"]'))return null;
@@ -800,9 +864,21 @@ async function executeLive(command, io) {
     const grew = !!ownBefore && !!ownAfter && ownAfter.total > ownBefore.total;
     const mineGrew = !!ownBefore && !!ownAfter && ownAfter.mine > ownBefore.mine;
     const unmatchedCommentRequests = await io.evaluate('window.__commentUnmatchedRequests || []').catch(()=>[]);
+    const submitEvents = await io.evaluate('window.__submitEvents || []').catch(()=>[]);
+    const commentAttempts = await io.evaluate('window.__commentAttempts || []').catch(()=>[]);
+    const finalReceipts = await io.evaluate(`(window.__commentReceipts||[]).filter(e=>e.seq>${Number(seq)})`).catch(()=>[]);
     try{require('./diag-log').trace('reply-diag',
-      JSON.stringify({receipts:0,before:ownBefore,after:ownAfter,editor:editorState,submit,retried:clickRetried,
+      JSON.stringify({receipts:Array.isArray(finalReceipts)?finalReceipts.slice(-2):[],before:ownBefore,after:ownAfter,editor:editorState,submit,retried:clickRetried,attemptSeen,
+        submitEvents:Array.isArray(submitEvents)?submitEvents.slice(-12):[],
+        attempts:Array.isArray(commentAttempts)?commentAttempts.slice(-3):[],
         unmatchedCommentRequests:Array.isArray(unmatchedCommentRequests)?unmatchedCommentRequests.slice(-8):[]}));}catch(_){}
+    const lateVerify = verifyFromReceipts(finalReceipts) || String(await io.evaluate(VERIFY_JS).catch(()=>'')||'');
+    if(lateVerify){
+      try{diagTrace('comment-verify-required',JSON.stringify({video:videoIdOf(command.videoUrl),late:true,text:lateVerify.slice(0,200)}));}catch(_){}
+      return {ok:false,status:"sent_fail",code:"platform_verify_required",
+        error:"抖音要求先完成身份验证（短信验证码）才允许评论；请在账号窗口手动完成验证后再重试",
+        text:command.text.trim(),videoUrl:command.videoUrl,...(imageUri?{imageUri}:{})};
+    }
     if(grew && ownAfter.mine > 0) return {ok:true,status:"sent_ok",code:"visible_own_comment_verified",
       text:command.text.trim(),videoUrl:command.videoUrl,visible:true,...(imageUri?{imageUri}:{})};
     if(grew) return {ok:false,status:"uncertain",code:"comment_visible_but_not_own",

@@ -141,8 +141,11 @@ function shareEntry(command,nickname) {
       container=row;
     }
     if(!container)return null;
+    // 2026-12-23 真机：主页上的分享按钮文案是「分享主页」（button，无 aria-label/data-e2e），
+    // 旧过滤只认「分享」/aria-label=分享，主页分享永远定位不到入口；评论分享仍是「分享」。
     const candidates=Array.from(container.querySelectorAll('[data-e2e="user-share"],[data-e2e="profile-share"],[data-e2e="comment-share"],button,[role="button"],[aria-label="分享"]'))
-      .filter(e=>e.getAttribute('aria-label')==='分享'||(e.innerText||'').trim()==='分享');
+      .filter(e=>{const aria=e.getAttribute('aria-label')||'';const text=(e.innerText||'').trim();
+        return aria==='分享'||aria==='分享主页'||text==='分享'||text==='分享主页';});
     const unique=candidates.filter(e=>!candidates.some(other=>other!==e&&e.contains(other)));
     return unique.length===1?point(unique[0]):null;
   })()`;
@@ -263,6 +266,17 @@ async function executeSocial(command,io,guard) {
       if(!page.ok||!profileAllowed(guard.scope.effectiveConfig||{},page.item))return skip('profile_filter_or_identity_changed');
       if(command.type==='follow-user') {
         const probe=profileProbe(command,guard.scope.nickname);
+        // 重新加载主页后页面要重新渲染出昵称与按钮才算数：刚 did-finish-load 就读，
+        // probe 只会拿到空对象（无 control），会把「关注已生效」误判成不确定。
+        const readSettled=async tries=>{
+          for(let i=0;i<tries;i++){
+            if(!guard.active())return null;
+            const r=await io.evaluate(probe);
+            if(r&&r.control&&r.control.state)return r;
+            await io.sleep(500);
+          }
+          return null;
+        };
         let before=page.item.control;
         const FOLLOWABLE=['关注','回关'];
         if(['已关注','互相关注','已请求'].includes(before?.state))return skip('already_followed');
@@ -308,7 +322,7 @@ async function executeSocial(command,io,guard) {
           }
           if(['已关注','互相关注'].includes(after?.control?.state)) {
             await io.navigate(profileUrl(command.recipientId));
-            const refreshed=await io.evaluate(probe);
+            const refreshed=await readSettled(12);
             if(['已关注','互相关注'].includes(refreshed?.control?.state))return {ok:true,status:'sent_ok',code:'follow_persisted_after_reload'};
           }
           if(!guard.active())break;
@@ -319,7 +333,7 @@ async function executeSocial(command,io,guard) {
         // 所以最后重载主页读一次真实状态 —— 已关注就记成功，仍可关注才记不确定。
         if(guard.active()) {
           await io.navigate(profileUrl(command.recipientId));
-          const final=await io.evaluate(probe);
+          const final=await readSettled(12);
           const state=final?.control?.state||'';
           diag('follow-reload',{state,probed:!!final});
           if(['已关注','互相关注'].includes(state))
