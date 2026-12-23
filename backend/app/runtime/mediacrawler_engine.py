@@ -732,6 +732,9 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
                 _request("POST", "/api/crawler/stop", {"task_id": mc_task_id}, timeout=5)
             except Exception:
                 pass
+            # 停止前已经采到并落盘的评论再补一轮入库，别让「点了暂停」丢掉已采好的数据
+            time.sleep(1.5)
+            progress.poll(mc_task_id)
             return {"ok": False, "error": "已手动停止"}
         time.sleep(2)
         progress.poll(mc_task_id)

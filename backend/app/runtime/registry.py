@@ -186,7 +186,8 @@ def start(db_path, kind: str, task_id: str, trigger: str = "manual") -> dict:
                 trigger=trigger, engine=engine)
             ctx = runners.Ctx(kind=kind, db_path=Path(db_path), task_id=task_id,
                               name=str(rec.get("name") or task_id), account_id=acc,
-                              run_id=run_id, trigger=trigger, engine=engine)
+                              run_id=run_id, trigger=trigger, engine=engine,
+                              account_name=runners.account_display_name(db_path, acc))
 
             def _worker(ctx=ctx, run_id=run_id, key=key) -> None:
                 try:

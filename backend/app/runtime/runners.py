@@ -56,6 +56,8 @@ class Ctx:
     account_id: str
     run_id: str
     trigger: str = "manual"
+    # 账号显示名（账号池昵称）：线索库「获取账号」列/按账号筛选都按昵称，不能写账号 id。
+    account_name: str = ""
     # 本次运行钉住的执行引擎（shell / playwright）：中途不换引擎，否则同一轮
     # 任务会一半跑在用户已登录的壳里、一半跑在独立浏览器里（见 browser.execute）。
     engine: str = ""
@@ -307,6 +309,26 @@ def existing_account_ids(db_path, ids, platform: str = "douyin"):
     return [value for value in wanted if value in existing]
 
 
+def account_display_name(db_path, account_id: str) -> str:
+    """账号 id -> 账号池显示昵称。线索库按昵称展示与筛选「获取账号」，写 id 会查不到。"""
+    aid = str(account_id or "").strip()
+    if not aid:
+        return ""
+    try:
+        con = sqlite3.connect(str(db_path), timeout=5)
+        try:
+            row = con.execute("SELECT nickname, name FROM accounts WHERE id=?", (aid,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return aid
+    if row:
+        label = str(row[0] or row[1] or "").strip()
+        if label:
+            return label
+    return aid
+
+
 def selected_accounts(db_path, rec: dict, cfg: dict) -> list[str]:
     """实体线索采集的执行账号清单：任务里多选的账号（还在账号池里的）全部返回，供并行采集。
 
@@ -473,6 +495,8 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     base_videos = int(ctx.stats.get("videos") or 0)
     base_comments = int(ctx.stats.get("comments") or 0)
     live_ingested = 0
+    # 线索库「获取账号」列/按账号筛选都用账号昵称；写账号 id 会让这批线索按账号查不到
+    acct_label = ctx.account_name or account_display_name(ctx.db_path, ctx.account_id)
     # 关键词线索采集统一走 MediaCrawler 源码引擎：搜索 + 评论一次完成，
     # 不再向桌面壳下发 search-videos / read-comments 浏览器指令。
     mc_comments: list[dict] | None = None
@@ -492,7 +516,7 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
             if not rows:
                 return
             ing = collector.ingest_comments(ctx.db_path, rows, keyword or "线索采集",
-                                            task_id=ctx.task_id, account=ctx.account_id)
+                                            task_id=ctx.task_id, account=acct_label)
             if ing.get("inserted"):
                 live_ingested += int(ing["inserted"])
                 stats["leads"] += int(ing["inserted"])
@@ -559,7 +583,7 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
                 video_url=str(item.get("url") or ""), video=str(item.get("title") or ""),
                 video_id=str(item.get("videoId") or ""),
                 comment_user_id=str(item.get("authorId") or ""),
-                account=ctx.account_id, status="collected")
+                account=acct_label, status="collected")
             if created:
                 stats["leads"] += 1
     elif target["type"] == "author":
@@ -662,7 +686,7 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     ctx.bump(filtered=len(comments)-len(eligible))
     comments = eligible[:remaining] if remaining else eligible
     ingest = collector.ingest_comments(ctx.db_path, comments, keyword or "线索采集",
-                                       task_id=ctx.task_id, account=ctx.account_id)
+                                       task_id=ctx.task_id, account=acct_label)
     live_n = int(live_ingested)
     dupe_final = max(0, int(ingest["duplicated"]) - live_n)
     stats["leads"] += int(ingest["inserted"]) + live_n
@@ -1415,7 +1439,8 @@ def _match_comments(ctx: Ctx, comments: list[dict], keywords: list[str],
             comment_id=str(c.get("commentId") or ""),
             comment_user_id=str(c.get("userId") or ""),
             comment_time=str(c.get("createTime") or c.get("publishedAt") or ""),
-            account=account_id, score=score, level=_level(score, threshold),
+            account=account_display_name(ctx.db_path, account_id), score=score,
+            level=_level(score, threshold),
             status="collected")
         if created:
             log(ctx, f"命中「{hit_kw}」@{nick}：{text[:40]}"
