@@ -77,14 +77,14 @@ def ensure_service(log: Callable[[str, str], None] | None = None) -> bool:
     venv_py = src / ".venv" / "Scripts" / "python.exe"
     if not (src / "api" / "main.py").is_file():
         if log:
-            log(f"MediaCrawler 源码不存在：{src}", "error")
+            log(f"采集源码不存在：{src}", "error")
         return False
     if not venv_py.is_file():
         if log:
-            log(f"MediaCrawler 虚拟环境未就绪：{venv_py}", "error")
+            log(f"采集运行环境未就绪：{venv_py}", "error")
         return False
     if log:
-        log(f"启动 MediaCrawler 源码服务：{src.name}（127.0.0.1:8080）")
+        log(f"启动采集服务：{src.name}（127.0.0.1:8080）")
     try:
         _PROC = subprocess.Popen(
             [str(venv_py), "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", "8080"],
@@ -95,7 +95,7 @@ def ensure_service(log: Callable[[str, str], None] | None = None) -> bool:
         )
     except Exception as exc:
         if log:
-            log(f"MediaCrawler 服务启动失败：{exc}", "error")
+            log(f"采集服务启动失败：{exc}", "error")
         return False
     deadline = time.time() + 20
     while time.time() < deadline:
@@ -103,7 +103,7 @@ def ensure_service(log: Callable[[str, str], None] | None = None) -> bool:
             return True
         time.sleep(0.5)
     if log:
-        log("MediaCrawler 服务 20 秒内未就绪", "error")
+        log("采集服务 20 秒内未就绪", "error")
     return False
 
 
@@ -442,17 +442,113 @@ def filter_comments(comments: list[dict], cfg: dict,
     return out
 
 
+def _short_text(text: str, limit: int = 44) -> str:
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+class _LiveProgress:
+    """采集过程实时日志：正在采哪条视频、累计采了多少评论、每条评论的意向度。
+
+    采集子进程把视频/评论逐条写进任务自己的输出目录（json 数组，每次刷新整个文件），
+    这里每个轮询周期读一次，按 id 去重后把新增的评论逐条推成任务日志，让用户在实况
+    大屏的日志里实时看到采集进度，而不是等整轮结束才出汇总。
+    """
+
+    def __init__(self, log: Callable[[str, str], None]):
+        self.log = log
+        self.videos: dict[str, dict] = {}
+        self.video_order: list[str] = []
+        self.comment_ids: set[str] = set()
+        self.announced: set[str] = set()
+        self.videos_with_comments: set[str] = set()
+        self.total = 0
+        self.high = 0
+        self.milestone = 0
+
+    def poll(self, task_id: str) -> None:
+        try:
+            d = _outputs_dir(task_id)
+            if not d.is_dir():
+                return
+            video_rows: list[dict] = []
+            comment_rows: list[dict] = []
+            for path in sorted(d.glob("*.json*")):
+                name = path.name.lower()
+                if "comments" in name:
+                    comment_rows.extend(_read_json_file(path))
+                elif "contents" in name or "videos" in name or "awemes" in name:
+                    video_rows.extend(_read_json_file(path))
+            for v in video_rows:
+                vid = str(v.get("aweme_id") or "")
+                if vid and vid not in self.videos:
+                    self.videos[vid] = {
+                        "title": _short_text(v.get("title") or v.get("desc") or "", 34),
+                        "author": str(v.get("nickname") or ""),
+                    }
+                    self.video_order.append(vid)
+            for c in comment_rows:
+                cid = str(c.get("comment_id") or "")
+                if not cid:
+                    cid = f"{c.get('aweme_id')}|{c.get('nickname')}|{c.get('content')}"
+                if cid in self.comment_ids:
+                    continue
+                self.comment_ids.add(cid)
+                text = _short_text(c.get("content") or c.get("text") or "", 44)
+                if not text:
+                    continue
+                aid = str(c.get("aweme_id") or "")
+                self._announce_video(aid)
+                self.videos_with_comments.add(aid)
+                self.total += 1
+                score, level, category = 0, "C", ""
+                try:
+                    from app import collector
+
+                    fields = collector.intent_fields(str(c.get("content") or c.get("text") or ""))
+                    score = int(fields.get("score") or 0)
+                    level = str(fields.get("intent_level") or "C")
+                    category = str(fields.get("intent_category") or "")
+                except Exception:  # noqa: BLE001 意向度算不出来不影响日志
+                    pass
+                if score >= 75:
+                    self.high += 1
+                nick = str(c.get("nickname") or "未知用户")
+                detail = f"{score} 分 · {level} 级" + (f" · {category}" if category else "")
+                self.log(f"评论 @{nick}（意向度 {detail}）：{text}", "success" if score >= 75 else "normal")
+            if self.total >= self.milestone + 10:
+                self.milestone = (self.total // 10) * 10
+                self.log(f"采集进度：已采评论 {self.total} 条（高意向 {self.high} 条，"
+                         f"覆盖视频 {len(self.videos_with_comments)} 条）")
+        except Exception:  # noqa: BLE001 进度日志失败绝不影响采集主流程
+            pass
+
+    def _announce_video(self, aid: str) -> None:
+        if not aid or aid in self.announced:
+            return
+        self.announced.add(aid)
+        meta = self.videos.get(aid) or {}
+        total = len(self.video_order) or len(self.announced)
+        idx = self.video_order.index(aid) + 1 if aid in self.video_order else len(self.announced)
+        line = f"采集视频 {idx}/{total}：《{meta.get('title') or '（标题未回传）'}》"
+        if meta.get("author"):
+            line += f" @{meta['author']}"
+        if self.total:
+            line += f"（累计已采评论 {self.total} 条，高意向 {self.high} 条）"
+        self.log(line)
+
+
 def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict,
                 log: Callable[[str, str], None],
                 stop_check: Callable[[], bool] | None = None) -> dict:
     """通过 MediaCrawler 源码跑一次关键词搜索 + 评论采集，返回已过滤的视频与评论。"""
     if not ensure_service(log):
-        return {"ok": False, "error": "MediaCrawler 源码服务未就绪"}
+        return {"ok": False, "error": "采集服务未就绪"}
 
     cookie_str = live_cookie_string(ctx.db_path, ctx.account_id)
     login_type = "cookie" if cookie_str else "qrcode"
     if not cookie_str:
-        log("当前账号未导出 CK，MediaCrawler 将使用扫码登录", "warning")
+        log("当前账号未导出 CK，将使用扫码登录", "warning")
 
     # 多账号并行：每次运行用独立 task_id（run_id）→ MediaCrawler 起独立子进程 + 独立输出目录，
     # 互不争抢单进程、互不串数据；account_id + attach_cdp_url 让它直接驱动实况大屏里
@@ -483,15 +579,15 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         payload["cookies"] = cookie_str
 
     limit_text = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
-    log(f"MediaCrawler 下发搜索：关键词「{keyword}」，最多 {payload['max_notes_count']} 条视频，"
+    log(f"下发搜索：关键词「{keyword}」，最多 {payload['max_notes_count']} 条视频，"
         f"每条视频评论最多 {limit_text}{'（含二级评论）' if payload['enable_sub_comments'] else ''}")
     try:
         _request("POST", "/api/crawler/start", payload, timeout=10)
     except Exception as exc:
-        return {"ok": False, "error": f"MediaCrawler 启动任务失败：{exc}"}
+        return {"ok": False, "error": f"采集启动失败：{exc}"}
 
     deadline = time.time() + 25 * 60
-    last_note = 0.0
+    progress = _LiveProgress(log)
     while True:
         if time.time() >= deadline:
             # 别浪费已经采到的数据：先停子进程，再按已落盘的部分结果继续过滤入库
@@ -500,7 +596,7 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
             except Exception:
                 pass
             time.sleep(3)
-            log("MediaCrawler 达到单次等待上限（25 分钟），先按已采集到的部分数据入库", "warning")
+            log("达到单次等待上限（25 分钟），先按已采集到的部分数据入库", "warning")
             break
         if stop_check and stop_check():
             try:
@@ -509,6 +605,7 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
                 pass
             return {"ok": False, "error": "已手动停止"}
         time.sleep(2)
+        progress.poll(mc_task_id)
         try:
             st = _request("GET", "/api/crawler/status?task_id=" + quote(mc_task_id, safe=""), timeout=5)
         except Exception:
@@ -517,10 +614,8 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
             if st.get("error_message"):
                 return {"ok": False, "error": str(st["error_message"])}
             break
-        if time.time() - last_note > 30:
-            last_note = time.time()
-            log(f"MediaCrawler 采集中：关键词「{keyword}」（{st.get('status')}）")
 
+    progress.poll(mc_task_id)
     raw_videos, raw_comments = _read_outputs(before, mc_task_id)
     videos = filter_videos(raw_videos, cfg, log)
     # 评论只对通过视频筛选的作品生效，避免「一周内」筛掉的视频评论仍入库
@@ -542,7 +637,7 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
             log(f"评论按 ID 去重：{len(raw_comments)} → {len(dedup)} 条")
         raw_comments = list(dedup.values())
     comments = filter_comments(raw_comments, cfg, log)
-    log(f"MediaCrawler 回传：视频 {len(raw_videos)} 条（过滤后 {len(videos)} 条），"
+    log(f"采集回传：视频 {len(raw_videos)} 条（过滤后 {len(videos)} 条），"
         f"评论 {len(raw_comments)} 条（过滤后 {len(comments)} 条）")
 
     # 映射成 runners 的既有字段契约（url/author/title/videoId、text/nickname/videoUrl/...）

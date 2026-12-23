@@ -478,13 +478,13 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
         from app.runtime import mediacrawler_engine as mc
 
         limit_label = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
-        log(ctx, f"搜索关键词「{keyword}」（MediaCrawler 源码引擎，最多采 {video_max} 条视频，"
+        log(ctx, f"搜索关键词「{keyword}」（采集引擎，最多采 {video_max} 条视频，"
                  f"每条视频评论最多{limit_label}）")
         mc_res = mc.run_keyword(ctx, keyword, video_max, comment_limit, filters or {},
                                 log=lambda m, l="normal": log(ctx, m, l),
                                 stop_check=ctx.stop.is_set)
         if not mc_res.get("ok"):
-            _fail(ctx, f"关键词「{keyword}」MediaCrawler 采集失败：{mc_res.get('error') or '未知原因'}")
+            _fail(ctx, f"关键词「{keyword}」采集失败：{mc_res.get('error') or '未知原因'}")
             return stats
         items = mc_res.get("items") or []
         mc_comments = mc_res.get("comments")
