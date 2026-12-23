@@ -645,13 +645,15 @@ def claim(
         if lead_id in recent_failed:
             skipped["recent_failed"] += 1
             continue
-        if not str(row["comment_user_id"] or "").strip():
+        from app.runtime.batch_runner import _lead_user_url
+
+        user_url = _lead_user_url(dict(row))
+        if not user_url:
             skipped["missing_identity"] += 1
             continue
-        user_id = str(row["comment_user_id"] or "").strip()
         picked.append({
             "leadId": lead_id, "nickname": row["nickname"] or "",
-            "userUrl": f"https://www.douyin.com/user/{user_id}" if user_id else "",
+            "userUrl": user_url,
             "sourceUrl": row["source_url"] or "", "comment": row["comment"] or "",
             "intentLevel": row["intent_level"] or "",
         })

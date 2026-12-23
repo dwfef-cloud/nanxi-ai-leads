@@ -266,3 +266,6 @@ select.input option { background: #0a2542; color: #fff; }
 /* ---------- 激活页：本机机器码 ---------- */
 .auth-mc { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px dashed rgba(120, 180, 255, .16); font-size: 12px; color: var(--ink-3); }
 .auth-mc code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; letter-spacing: .4px; color: #b7d1ed; user-select: all; word-break: break-all; }
+
+/* 客户端不展示价格与余额数字 */
+.bal-chip, [data-mq], .quote-bar .price, .quote-bar .tiny.muted, .quote-bar .err, .vd-sd-cost { display: none !important; }

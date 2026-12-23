@@ -438,7 +438,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;margin-top:-5px;b
       <label class="f"><span>默认引擎（生成口播时用哪个）</span>
         <select id="cfgEngine">
           <option value="local">本机 MuseTalk（免费）</option>
-          <option value="quantv">聚合 AI 平台（按积分扣费）</option>
+          <option value="quantv">聚合 AI 平台</option>
         </select>
       </label>
       <label class="f"><span>平台接口地址（ggai.quantv.com）</span>
@@ -450,7 +450,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;margin-top:-5px;b
       <label class="f"><span>平台模型 ID（可选，留空用默认数字人模型）</span>
         <input id="cfgQuantvModel" type="text" placeholder="cmqj69rtt0002pd8wkyvdzhm1">
       </label>
-      <div class="hint">平台已对接：上传素材 → 提交口播 → 轮询 → 下载成片。每次提交按平台积分扣费（实测约 1.8 积分/条），余额不足会直接回显原因。</div>
+      <div class="hint">平台已对接：上传素材 → 提交口播 → 轮询 → 下载成片。余额不足会直接回显原因。</div>
       <button class="btn primary wide" id="btnSaveSettings">保存设置</button>
     </div>
   </div>
@@ -609,7 +609,7 @@ async function loadEngines() {
 
 function updateEngineLabels() {
   const cost = $('#talkCost');
-  if (cost) cost.textContent = S.engine === 'quantv' ? '按平台积分扣费' : '本机免费';
+  if (cost) cost.textContent = '';
 }
 
 function renderVoices() {

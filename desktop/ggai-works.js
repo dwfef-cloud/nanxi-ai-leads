@@ -1,15 +1,15 @@
 /**
  * desktop/ggai-works.js —— 「视频创作 · 我的作品」读取与下载入库
  *
- * 背景：作品发布编辑页的「作品素材」要自动收录用户在熊猫AI「视频创作」里已经生成的视频，
+ * 背景：作品发布编辑页的「作品素材」要自动收录用户在AI平台「视频创作」里已经生成的视频，
  * 勾选后自动下载到本机作品库目录，再交给发布页原生素材列表（mediaList）使用。
  *
- * 数据来源（熊猫AI 前端同款接口，见 ggai.quantv.com 前端包）：
+ * 数据来源（AI平台 前端同款接口，见 ggai.quantv.com 前端包）：
  *  - 列表：GET  https://ggai.quantv.com/models-api/gen/tasks?mediaType=video&status=completed&cursor=…
  *          响应 { items, hasMore, dayTotals }；item.results 是 JSON 字符串，里面递归藏着成片 URL。
  *  - 下载：POST https://ggai.quantv.com/models-api/downloads/tickets { url, filename } → { url, filename }
  *          拿不到凭据时退回 GET /models-api/gen/download-asset?taskId=…&index=0 或直连成片 URL。
- *  - 鉴权：Authorization: Bearer <token>；token 在熊猫AI 内嵌帧的 localStorage.token / refreshToken，
+ *  - 鉴权：Authorization: Bearer <token>；token 在AI平台 内嵌帧的 localStorage.token / refreshToken，
  *          401 时用 POST /models-api/auth/refresh { refreshToken } 换新并写回帧里。
  *
  * 纪律：只读作品列表、只下载用户自己勾选的作品到本机；不删除云端作品、不代替登录。
@@ -96,7 +96,7 @@ async function readFromFrames(win) {
   return best;
 }
 
-/** 没有熊猫AI 内嵌帧时，用同 session 的隐藏窗口打开本机宿主页（同站点下嵌 ggai iframe）。
+/** 没有AI平台 内嵌帧时，用同 session 的隐藏窗口打开本机宿主页（同站点下嵌 ggai iframe）。
  *  为什么不是直接开 ggai.quantv.com：Chromium 的第三方存储分区按「顶层站点 + 来源」分桶，
  *  用户在「视频创作」iframe 里登录拿到的 token 存在 http://127.0.0.1 这个顶层站点下的分区里，
  *  直接开 ggai 顶层页读到的是另一份（空的）localStorage，会误判成未登录。 */
@@ -148,7 +148,7 @@ async function getAuth(win) {
   if (memAuth && memAuth.token && Date.now() - memAuth.at < 30 * 60 * 1000) {
     return { token: memAuth.token, refreshToken: memAuth.refreshToken || "" };
   }
-  /* 已经有熊猫AI 内嵌帧但帧里没有 token = 还没登录，不再白开隐藏窗口 */
+  /* 已经有AI平台 内嵌帧但帧里没有 token = 还没登录，不再白开隐藏窗口 */
   if (frames.length) return null;
   const hidden = await readFromHiddenWindow();
   if (hidden && hidden.token) {
@@ -201,13 +201,13 @@ async function refreshAuth(win, auth) {
 async function authedFetch(win, url, opts, timeoutMs) {
   let auth = await getAuth(win);
   if (!auth || !auth.token) {
-    return { needLogin: true, error: "还没有登录熊猫AI，请先打开「视频创作」登录后再试" };
+    return { needLogin: true, error: "还没有登录AI平台，请先打开「视频创作」登录后再试" };
   }
   let res;
   try {
     res = await rawFetch(url, withAuth(opts, auth.token), timeoutMs);
   } catch (e) {
-    return { error: "连接熊猫AI 失败：" + String((e && e.message) || e).slice(0, 80) };
+    return { error: "连接AI平台 失败：" + String((e && e.message) || e).slice(0, 80) };
   }
   if (res.status === 401) {
     const next = await refreshAuth(win, auth);
@@ -215,17 +215,17 @@ async function authedFetch(win, url, opts, timeoutMs) {
       try {
         res = await rawFetch(url, withAuth(opts, next.token), timeoutMs);
       } catch (e) {
-        return { error: "连接熊猫AI 失败：" + String((e && e.message) || e).slice(0, 80) };
+        return { error: "连接AI平台 失败：" + String((e && e.message) || e).slice(0, 80) };
       }
     }
   }
   if (res.status === 401 || res.status === 403) {
-    return { needLogin: true, status: res.status, error: "熊猫AI 登录已过期，请到「视频创作」重新登录后再试" };
+    return { needLogin: true, status: res.status, error: "AI平台 登录已过期，请到「视频创作」重新登录后再试" };
   }
   if (!res.ok) {
     let detail = "";
     try { const j = await res.json(); detail = (j && (j.message || j.error)) || ""; } catch (e) {}
-    return { error: "熊猫AI 接口返回 " + res.status + (detail ? "：" + String(detail).slice(0, 80) : "") };
+    return { error: "AI平台 接口返回 " + res.status + (detail ? "：" + String(detail).slice(0, 80) : "") };
   }
   return { res };
 }
@@ -454,7 +454,7 @@ async function listWorks(win, payload) {
     }
     let data = null;
     try { data = await r.res.json(); } catch (e) {
-      if (page === 0) return { success: false, error: "熊猫AI 作品接口返回了无法解析的内容" };
+      if (page === 0) return { success: false, error: "AI平台 作品接口返回了无法解析的内容" };
       break;
     }
     const rawItems = Array.isArray(data && data.items) ? data.items : (Array.isArray(data) ? data : []);
@@ -566,7 +566,7 @@ async function downloadWork(win, payload) {
 
   const auth = await getAuth(win);
   if (!auth || !auth.token) {
-    return { success: false, needLogin: true, error: "还没有登录熊猫AI，请先打开「视频创作」登录后再试" };
+    return { success: false, needLogin: true, error: "还没有登录AI平台，请先打开「视频创作」登录后再试" };
   }
 
   const attempts = [];

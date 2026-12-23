@@ -398,10 +398,14 @@ def run_entity(db_path, rec: dict, ctx: Ctx) -> None:
     # 2026-11-19 之前这里硬写 20：页面能填 200、壳侧按 200 抓，到了执行器被静默砍成 20，
     # 用户看到的就是「填了 60 只跑 20，日志也不说为什么」。
     video_max = _pos_int(_pick(cfg, "videoMax", "videosPerKeyword"), 20, 1, leadgen_config.MAX_VIDEOS)
-    # maxCommentsPerVideo 是「每条视频最多读多少条评论」；页面没填时存 0，
-    # 必须回落到 40，不能被 _int 钳成下限 4（那样每次只采回 4 条就结束）。
-    comment_limit = _pos_int(
-        _pick(cfg, "maxCommentsPerVideo", "commentLimit", "commentsPerVideo"), 40, 4, 60)
+    # maxCommentsPerVideo 是「每个视频只采集前 N 条评论」：0=该视频评论滚到底（交给
+    # MediaCrawler 的接口上限 10000），正整数=前 N 条；字段缺失（老配置）回落 40。
+    raw_comment_limit = _pick(cfg, "maxCommentsPerVideo", "commentLimit", "commentsPerVideo")
+    if raw_comment_limit in (None, ""):
+        raw_comment_limit = 40
+    raw_comment_limit = _int(raw_comment_limit, 40, 0, 100000)
+    comment_limit = 10000 if raw_comment_limit <= 0 else min(raw_comment_limit, 10000)
+    comment_limit_label = "滚到底" if raw_comment_limit <= 0 else f"{comment_limit} 条"
     threshold = _threshold()
 
     if not (keywords or video_urls or author_urls):
@@ -412,7 +416,7 @@ def run_entity(db_path, rec: dict, ctx: Ctx) -> None:
 
     log(ctx, f"开始线索采集：关键词 {('、'.join(keywords) or '无')}，"
              f"指定视频 {len(video_urls)} 条，博主 {len(author_urls)} 个，"
-             f"每个关键词最多 {video_max} 条视频、每条视频最多 {comment_limit} 条评论", "normal")
+             f"每个关键词最多 {video_max} 条视频、每条视频最多 {comment_limit_label}评论", "normal")
 
     targets: list[dict] = [{"type": "keyword", "value": kw} for kw in keywords]
     targets += [{"type": "video", "value": u} for u in video_urls]
@@ -443,29 +447,24 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     stats = {"videos": 0, "comments": 0, "leads": 0}
     urls: list[str] = []
     keyword = ""
+    # 关键词线索采集统一走 MediaCrawler 源码引擎：搜索 + 评论一次完成，
+    # 不再向桌面壳下发 search-videos / read-comments 浏览器指令。
+    mc_comments: list[dict] | None = None
     if target["type"] == "keyword":
         keyword = target["value"]
-        # 多搜一些候选：排在搜索头部的视频可能已经采过，只按 video_max 搜的话
-        # 每次拿到的都是同一小批视频。
-        pool = min(max(video_max * 3, 15), 60)
-        log(ctx, f"搜索关键词「{keyword}」（最多采 {video_max} 条视频，每条最多 {comment_limit} 条评论）")
-        search_cmd = {"type": "search-videos", "keyword": keyword, "limit": pool}
-        # 官方搜索筛选（排序/发布时间/时长/范围/内容形式）以前只给「顺序浏览」传了，
-        # 线索采集从来没传过 —— 页面设了「一周内 / 还未看过」，实际搜的却是不限。
-        for field in ("searchSort", "searchPublishTime", "searchDuration",
-                      "searchScope", "searchFormat"):
-            value = str((filters or {}).get(field) or "0").strip()
-            if value and value != "0":
-                search_cmd[field] = value
-        res = browser.execute(search_cmd,
-                              db_path=ctx.db_path,
-                              log=lambda m, l="normal": log(ctx, m, l),
-                              stop_check=ctx.stop.is_set,
-                              account_id=ctx.account_id, engine=ctx.engine)
-        if not res.get("ok"):
-            _fail(ctx, f"关键词「{keyword}」搜索失败：{res.get('error') or '未知原因'}")
+        from app.runtime import mediacrawler_engine as mc
+
+        limit_label = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
+        log(ctx, f"搜索关键词「{keyword}」（MediaCrawler 源码引擎，最多采 {video_max} 条视频，"
+                 f"每条视频评论最多{limit_label}）")
+        mc_res = mc.run_keyword(ctx, keyword, video_max, comment_limit, filters or {},
+                                log=lambda m, l="normal": log(ctx, m, l),
+                                stop_check=ctx.stop.is_set)
+        if not mc_res.get("ok"):
+            _fail(ctx, f"关键词「{keyword}」MediaCrawler 采集失败：{mc_res.get('error') or '未知原因'}")
             return stats
-        items = res.get("items") or []
+        items = mc_res.get("items") or []
+        mc_comments = mc_res.get("comments")
         stats["videos"] = len(items)
         ctx.bump(videos=len(items))
         log(ctx, f"关键词「{keyword}」找到 {len(items)} 条视频"
@@ -550,11 +549,16 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     # 现在按视频逐条下发：perVideoLimit 控制每条视频的评论上限，总量按视频数放大；
     # 壳端按 12 条一批处理，这里每批 6 条分批下发，单批失败不影响其余视频。
     expand_sub = (filters or {}).get("expandSubComments") is True
-    comments: list[dict] = []
-    read_urls: list[str] = []
+    comments: list[dict] = list(mc_comments or [])
+    read_urls: list[str] = list(urls) if mc_comments is not None else []
+    if mc_comments is not None and read_urls:
+        # MediaCrawler 分支不走 chunk 循环，这里补记已读去重表：
+        # 下次同任务搜索时「还未看过」才能跳过这些已采过评论的视频。
+        seen_now = [_video_id_of(None, u) for u in read_urls]
+        store.entity_seen_mark(ctx.db_path, ctx.task_id, [v for v in seen_now if v])
     failed_batches = 0
     first_error = ""
-    chunks = [urls[i:i + 4] for i in range(0, len(urls), 4)]
+    chunks = [] if mc_comments is not None else [urls[i:i + 4] for i in range(0, len(urls), 4)]
     for chunk in chunks:
         if ctx.stop.is_set():
             break

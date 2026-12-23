@@ -35,7 +35,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
 .enter:hover{background:var(--primary);border-color:var(--primary);color:#fff;box-shadow:0 4px 16px rgba(46,125,255,.34)}
 .enter:disabled{opacity:.55;cursor:default}
 .enter[hidden]{display:none}
-/* 熊猫AI 的三个内嵌页在主题注入完成前先不显示（.pending 透明），否则会先闪一下它的原始页面
+/* AI平台 的三个内嵌页在主题注入完成前先不显示（.pending 透明），否则会先闪一下它的原始页面
    （炭黑配色 + 左侧图标栏 + 顶部返回条 + 小猫图标那版）再变成深海军蓝。等待期间露出与主系统同款的深海军蓝渐变。 */
 .frame-wrap{flex:1 1 auto;position:relative;min-height:0;
   background:linear-gradient(180deg,#0d2f56 0%,#0a2542 42%,#04101f 100%)}
@@ -62,8 +62,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
 <script>
 /* 四个标签各嵌一个独立页面：
    · 爆款复刻 = 内置的爆款复刻工作台（本地页面）
-   · 视频创作 / 探店视频 / 数字人 = 熊猫AI 官方对应功能页的直达路由（不是首页）
-   熊猫AI 未登录时会把功能路由重定向到它官网首页；跨源 iframe 读不到当前地址，
+   · 视频创作 / 探店视频 / 数字人 = AI平台 官方对应功能页的直达路由（不是首页）
+   AI平台 未登录时会把功能路由重定向到它官网首页；跨源 iframe 读不到当前地址，
    所以给一个「重新进入本页」按钮：在里面登录完（或误点去了首页）点一下即回到本页路由。
    三个远程页共用同一套 SPA 资源（约 1.5MB），首次点开才拉会白等好几秒：
    本页一打开就在后台把三个远程 iframe 都建好预热（透明叠在下面），点标签只是把对应那页切到眼前，
@@ -99,7 +99,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
   var current = null;
   var warmStarted = false;
 
-  /* 远程页（熊猫AI）主题就绪后才显示：先加 .pending 透明，主进程注入完主题会推 ggai-themed。
+  /* 远程页（AI平台）主题就绪后才显示：先加 .pending 透明，主进程注入完主题会推 ggai-themed。
      浏览器里直接打开本页（没有桌面壳桥）时，兜底 6 秒后照常显示，不至于一直空白。 */
   function revealFrame(key){
     var f = frames[key];
@@ -130,7 +130,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
       if (path && want && (path === want || path.indexOf(want) === 0)) mapped = k;
     });
     if (mapped) { revealFrame(mapped); return; }
-    /* 被重定向到熊猫AI 其它页面（如未登录跳首页 / login）时，至少把当前标签的帧露出来 */
+    /* 被重定向到AI平台 其它页面（如未登录跳首页 / login）时，至少把当前标签的帧露出来 */
     if (current && frames[current] && TABS[current] && TABS[current].remote) revealFrame(current);
   }
   try {
@@ -148,7 +148,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
     if (frames[key]) return frames[key];
     var cfg = TABS[key];
     var f = document.createElement('iframe');
-    f.setAttribute('title', cfg.title + (cfg.remote ? '（熊猫AI）' : ''));
+    f.setAttribute('title', cfg.title + (cfg.remote ? '（AI平台）' : ''));
     f.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen; autoplay; microphone; camera; downloads');
     f.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
     f.src = cfg.src;
@@ -199,7 +199,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Micr
     b.addEventListener('click', function(){ show(b.getAttribute('data-tab')); });
   });
 
-  /* 重新按直达路由打开当前页（登录完 / 停在熊猫AI首页时用） */
+  /* 重新按直达路由打开当前页（登录完 / 停在AI平台首页时用） */
   reenter.addEventListener('click', function(){
     var cfg = TABS[current];
     if (!cfg || !cfg.remote) return;

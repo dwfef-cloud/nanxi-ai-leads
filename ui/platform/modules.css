@@ -506,7 +506,7 @@ html, body { height: 100%; }
 .st-page .mx-gen { width: 100%; }
 .st-page .st-card .st-drop { padding: 12px 10px; }
 
-/* ---------- 熊猫原生工作台嵌入（视频创作 / 探店视频 / 数字人） ---------- */
+/* ---------- 原生工作台嵌入（视频创作 / 探店视频 / 数字人） ---------- */
 .mx-native { position: relative; height: calc(100vh - 56px); min-height: 560px; overflow: hidden;
   background: linear-gradient(180deg, #0d2f56 0%, #0a2542 42%, #04101f 100%); }
 .mx-native-frames { position: absolute; inset: 0; }
@@ -520,7 +520,7 @@ html, body { height: 100%; }
   cursor: pointer; backdrop-filter: blur(8px); }
 .mx-native-reenter:hover { background: rgba(46, 125, 255, .3); color: #fff; }
 
-/* ---------- 真素材示例卡 / 场景缩略图（对齐熊猫原生视觉） ---------- */
+/* ---------- 真素材示例卡 / 场景缩略图（对齐原生视觉） ---------- */
 .vd-thumb.img { padding: 0; overflow: hidden; background: #0a2038; }
 .vd-thumb.img img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .vd-topic-head .vd-thumb.lg.img { width: 40px; height: 40px; border-radius: 8px; }
@@ -663,7 +663,7 @@ html, body { height: 100%; }
 
 
 /* ==========================================================================
-   对齐熊猫原生版式 v2（探店视频 5 卡：探店素材/门店信息/模特选择/补充说明/生成脚本；
+   对齐原生版式 v2（探店视频 5 卡：探店素材/门店信息/模特选择/补充说明/生成脚本；
    数字人：顶栏三页签 + 四栏六卡，去掉状态胶囊与引擎设置）
    ========================================================================== */
 /* ---- 探店视频 ---- */

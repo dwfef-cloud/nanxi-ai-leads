@@ -186,7 +186,7 @@
     bar.hidden = false;
     $("#brandName").textContent = S.config.platformName || "AI 创作平台";
     $("#userName").textContent = S.me.name || S.me.code;
-    $("#balChip").textContent = money(S.me.balanceCents);
+    $("#balChip").textContent = "";
     var lo = $("#logoutBtn");
     if (lo) lo.style.display = EMBEDDED ? "none" : "";
     $$("#tabs [data-nav]").forEach(function (b) {
@@ -412,7 +412,7 @@
         '<div class="row" style="margin-bottom:14px">' +
           '<div><div class="h1">' + meta.label + '</div><div class="sub">' + meta.desc + '</div></div>' +
           '<span class="sp"></span>' +
-          '<button class="btn ghost sm" data-act="go-account">余额 ' + (S.me ? money(S.me.balanceCents) : "¥0.00") + ' · 去充值</button>' +
+          '<button class="btn ghost sm" data-act="go-account">去充值</button>' +
         '</div>' +
         '<div class="studio-grid">' +
           '<div><div class="muted tiny" style="margin:0 0 7px 2px">选择模型</div><div class="model-list" id="modelList"><div class="muted tiny" style="padding:10px">加载模型中…</div></div></div>' +
@@ -459,7 +459,7 @@
       return '<button type="button" class="model-item' + (on ? " on" : "") + '" data-model="' + esc(m.id) + '" data-module="' + module + '">' +
         '<b>' + esc(m.title) + '</b><span>' + esc(m.description || "") + '</span>' +
         '<div class="mt"><span class="badge">' + (m.type === "image" ? "图片" : "视频") + '</span>' +
-        (m.priceUnit ? '<span class="badge">按' + esc(m.priceUnit) + '计价</span>' : "") + '</div></button>';
+         + '</div></button>';
     }).join("");
     box.innerHTML = html;
   }
@@ -527,7 +527,7 @@
     if (!model) { panel.innerHTML = '<div class="empty"><b>请选择左侧模型</b></div>'; return; }
     var storeInputs = (S.params[module] || {});
     var html = '<div class="panel-head"><div><h3>' + esc(model.title) + '</h3><p>' + esc(model.description || "") + '</p></div>' +
-      '<div class="row"><span class="badge">' + (model.type === "image" ? "图片" : "视频") + '</span>' + (model.priceUnit ? '<span class="badge">按' + esc(model.priceUnit) + '计价</span>' : "") + '</div></div>';
+      '<div class="row"><span class="badge">' + (model.type === "image" ? "图片" : "视频") + '</span>' + '</div></div>';
 
     if (S.modelErr[module]) html += '<div class="work-err" style="margin-bottom:10px">' + esc(S.modelErr[module]) + '</div>';
 
@@ -584,24 +584,12 @@
     var err = S.quoteErr[module];
     var busy = !!S.busy[module];
     var bal = S.me ? S.me.balanceCents : 0;
-    var priceHtml;
-    if (err) {
-      priceHtml = '<span class="err">' + esc(err) + '</span>';
-    } else if (!q) {
-      priceHtml = '<span class="muted"><span class="spinner"></span> 正在计算价格…</span>';
-    } else {
-      var detail = q.label + " · " + q.units + q.unit + " × " + money(q.unitPriceCents) + (q.segments > 1 ? " × " + q.segments + " 段" : "");
-      priceHtml = '<div><div class="tiny muted">' + esc(detail) + '</div><div class="price">' + money(q.amountCents) + '</div></div>';
-    }
     bar.innerHTML =
       '<div class="quote-bar" style="margin-top:13px">' +
-        priceHtml +
         '<span class="sp"></span>' +
-        '<div class="tiny muted" style="text-align:right">当前余额<br><b style="color:#d6e7fa;font-size:13px">' + money(bal) + '</b></div>' +
         '<button type="button" class="btn" data-gen="' + module + '"' + (busy || err || !q ? " disabled" : "") + '>' +
           (busy ? '<span class="spinner"></span> 提交中…' : "开始生成") + '</button>' +
-      '</div>' +
-      (bal < (q ? q.amountCents : 0) ? '<div class="tiny" style="color:#fca5a5;margin-top:6px">余额不足，<a href="#account" data-act="go-account">去充值</a></div>' : "");
+      '</div>';
   }
 
   async function doGenerate(module) {
@@ -617,7 +605,7 @@
       var works = res.works || [];
       S.results[module] = works.concat(S.results[module] || []).slice(0, 15);
       works.forEach(function (w) { watchWork(w.id, module); });
-      toast("已提交生成，扣费 " + money(res.quote.amountCents));
+      toast("已提交生成");
       refreshMe();
     } catch (e) {
       toast(e.message || "提交失败", true);
@@ -709,7 +697,7 @@
     }
     return '<div class="work-card" data-work="' + esc(w.id) + '">' +
       '<div class="wc-head"><div class="wc-title">' + esc(w.title || "未命名作品") + '</div>' + statusBadge(w.status) + '</div>' +
-      '<div class="wc-meta"><span>' + esc(fmtTime(w.createdAt)) + '</span><span>消耗 ' + money(w.amountCents) + '</span>' + (w.modelTitle ? '<span>' + esc(w.modelTitle) + '</span>' : "") + '</div>' +
+      '<div class="wc-meta"><span>' + esc(fmtTime(w.createdAt)) + '</span>' + (w.modelTitle ? '<span>' + esc(w.modelTitle) + '</span>' : "") + '</div>' +
       (w.status === "failed" && w.error ? '<div class="work-err">' + esc(w.error) + '（已自动退回费用）</div>' : "") +
       media +
       (acts ? '<div class="work-actions">' + acts + '</div>' : "") +
@@ -865,9 +853,7 @@
 
     var pkgHtml = pkgs.length ? pkgs.map(function (p, i) {
       return '<div class="pkg' + (p.bonusCents > 0 ? " hot" : "") + '">' +
-        '<div class="amt">' + money(p.amountCents) + '</div>' +
-        '<div class="bonus">' + (p.bonusCents > 0 ? "赠送 " + money(p.bonusCents) : "无赠送") + '</div>' +
-        '<div class="get">到账 ' + money(p.amountCents + p.bonusCents) + '</div>' +
+        '<div class="amt">' + esc(p.title || p.name || "充值套餐") + '</div>' +
         '<button type="button" class="btn sm" data-buy="' + esc(p.id) + '">立即充值</button></div>';
     }).join("") : '<div class="empty" style="grid-column:1/-1">运营尚未配置充值套餐</div>';
 
@@ -888,8 +874,8 @@
       }
       var cancel = (o.status === "pending" || o.status === "submitted") ? '<button type="button" class="btn ghost sm" data-cancel-order="' + esc(o.id) + '">取消订单</button>' : "";
       return '<div class="order-item">' +
-        '<div class="row"><b>' + esc(o.title) + ' · 应付 ' + money(o.amountCents) + '</b>' +
-          (o.bonusCents ? '<span class="badge warn">含赠送 ' + money(o.bonusCents) + '</span>' : "") +
+        '<div class="row"><b>' + esc(o.title) + '</b>' +
+          
           '<span class="sp"></span><span class="badge ' + st[1] + '">' + esc(st[0]) + '</span></div>' +
         '<div class="wc-meta"><span>订单号 ' + esc(o.id) + '</span><span>' + esc(fmtTime(o.createdAt)) + '</span></div>' +
         actions + (cancel ? '<div class="row">' + cancel + '</div>' : "") +
@@ -901,8 +887,8 @@
       return '<tr>' +
         '<td>' + esc(fmtTime(x.createdAt)) + '</td>' +
         '<td>' + esc(KIND_LABEL[x.kind] || x.kind) + '</td>' +
-        '<td class="num ' + (inflow ? "amt-in" : "amt-out") + '">' + (inflow ? "+" : "-") + money(Math.abs(x.amountCents)) + '</td>' +
-        '<td class="num">' + money(x.balanceAfterCents) + '</td>' +
+        '<td></td>' +
+        '<td></td>' +
         '<td class="muted">' + esc(x.memo || "") + '</td></tr>';
     }).join("") : '<tr><td colspan="5" class="muted" style="text-align:center;padding:18px">暂无流水</td></tr>';
 
@@ -911,10 +897,10 @@
         '<div style="display:flex;flex-direction:column;gap:14px">' +
           '<div class="balance-hero">' +
             '<div class="tiny muted">当前可用余额</div>' +
-            '<div class="num">' + money(me.balanceCents) + '</div>' +
+            
             '<div class="balance-stats">' +
-              '<div>累计充值<b>' + money(me.totalRechargeCents) + '</b></div>' +
-              '<div>累计消费<b>' + money(me.totalConsumedCents) + '</b></div>' +
+              
+              
               '<div>作品数量<b>' + (me.worksCount || 0) + ' 个</b></div>' +
             '</div>' +
           '</div>' +
@@ -953,9 +939,9 @@
       '<div class="mask" data-mask><div class="modal">' +
         '<div class="row"><h3>订单支付</h3><span class="sp"></span><button type="button" class="x" data-close>×</button></div>' +
         '<div class="card-pad" style="background:rgba(4,16,31,.45);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;gap:5px">' +
-          '<div class="row"><span class="muted tiny">应付金额</span><span class="sp"></span><b style="font-size:20px">' + money(order.amountCents) + '</b></div>' +
-          (order.bonusCents ? '<div class="row"><span class="muted tiny">赠送金额</span><span class="sp"></span><span style="color:#fbbf24">+' + money(order.bonusCents) + '</span></div>' : "") +
-          '<div class="row"><span class="muted tiny">到账合计</span><span class="sp"></span><b style="color:#6ee7b7">' + money(order.totalCents) + '</b></div>' +
+          
+          
+          
           '<div class="row"><span class="muted tiny">订单号</span><span class="sp"></span><code style="font-size:11.5px">' + esc(order.id) + '</code></div>' +
         '</div>' +
         '<div class="tiny muted" style="white-space:pre-wrap">' + esc(info.rechargeInfo || "") + '</div>' +
@@ -1006,7 +992,7 @@
     if (!code) { toast("请输入充值卡密", true); return; }
     try {
       var res = await api("/recharge/redeem", { method: "POST", body: { code: code } });
-      toast("兑换成功，到账 " + money(res.amountCents));
+      toast("兑换成功");
       await loadAccount();
     } catch (e) { toast(e.message || "兑换失败", true); }
   }

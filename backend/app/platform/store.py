@@ -159,7 +159,7 @@ CREATE TABLE IF NOT EXISTS works (
     result_json      TEXT NOT NULL DEFAULT '{}',
     files_json       TEXT NOT NULL DEFAULT '[]',
     amount_cents     INTEGER NOT NULL DEFAULT 0,
-    cost_points      REAL NOT NULL DEFAULT 0,      -- 上游（熊猫）实际扣的积分 chargePoints
+    cost_points      REAL NOT NULL DEFAULT 0,      -- 上游（上游平台）实际扣的积分 chargePoints
     cost_cents       INTEGER NOT NULL DEFAULT 0,   -- 上游成本（分），按积分成本单价折算
     usage_id         TEXT NOT NULL DEFAULT '',
     error            TEXT NOT NULL DEFAULT '',
@@ -260,7 +260,7 @@ DEFAULT_PRICE_RULES: list[dict[str, Any]] = [
     {"key": "avatar:video", "label": "数字人 · 口播成片", "module": "avatar", "unit": "分钟", "unit_field": "duration", "price_cents": 400, "sort": 40},
     {"key": "bokuan:video", "label": "爆款复刻 · 复刻分段", "module": "bokuan", "unit": "段", "unit_field": "", "price_cents": 1800, "sort": 50},
     {"key": "bokuan:stitch", "label": "爆款复刻 · 拼接成片", "module": "bokuan", "unit": "次", "unit_field": "", "price_cents": 100, "sort": 60},
-    # AI 辅助能力（走熊猫平台 Key，按次计费；可在后台价目表调整）
+    # AI 辅助能力（走上游平台 Key，按次计费；可在后台价目表调整）
     {"key": "ai:video_script", "label": "视频创作 · 超级编导", "module": "ai", "unit": "次", "unit_field": "", "price_cents": 30, "sort": 70},
     {"key": "ai:store_analyze", "label": "探店视频 · AI分析", "module": "ai", "unit": "次", "unit_field": "", "price_cents": 20, "sort": 71},
     {"key": "ai:store_script", "label": "探店视频 · 生成脚本", "module": "ai", "unit": "次", "unit_field": "", "price_cents": 20, "sort": 72},
@@ -282,10 +282,10 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "payment_qr": "",
     "payment_qrs": "",               # 多张收款码：[{id,file}] JSON（兼容旧版单张 payment_qr）
     "payment_accounts": "",
-    # 上游（熊猫）成本与余额监控
+    # 上游（上游平台）成本与余额监控
     "upstream_point_price": "",      # 积分成本单价：元 / 100 积分（按 VIP 实付价折算）
     "upstream_low_balance": "1000",  # 低余额预警阈值（积分）
-    "panda_session_token": "",       # 熊猫网页端登录令牌（仅用于查余额，只存服务端）
+    "panda_session_token": "",       # 上游平台网页端登录令牌（仅用于查余额，只存服务端）
     "upstream_balance_cache": "",    # 最近一次余额查询结果缓存（JSON）
 }
 

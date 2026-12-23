@@ -433,7 +433,6 @@ html::after{content:"";position:fixed;inset:0;z-index:2147483000;pointer-events:
         <select data-res><option>480P</option><option>720P</option><option>1080P</option></select>
       </label>
       <span class="res-note" hidden></span>
-      <span class="badge-cost">算力价格在熊猫AI平台点右上角【设置-模型价格】进行查看</span>
     </div>
     <div class="row2">
       <button class="btn primary" data-gen="fn1">开始复刻</button>
@@ -466,7 +465,6 @@ html::after{content:"";position:fixed;inset:0;z-index:2147483000;pointer-events:
         <select data-res><option>480P</option><option>720P</option><option>1080P</option></select>
       </label>
       <span class="res-note" hidden></span>
-      <span class="badge-cost">算力价格在熊猫AI平台点右上角【设置-模型价格】进行查看</span>
     </div>
     <div class="row2">
       <button class="btn primary" data-gen="fn2">开始复刻</button>
@@ -511,7 +509,6 @@ html::after{content:"";position:fixed;inset:0;z-index:2147483000;pointer-events:
         <select data-res><option>480P</option><option>720P</option></select>
       </label>
       <span class="res-note" hidden></span>
-      <span class="badge-cost">算力价格在熊猫AI平台点右上角【设置-模型价格】进行查看</span>
     </div>
     <div class="row2" style="margin-top:6px">
       <span class="mini bridgeState" id="bridgeState" data-cc888="1" hidden>参考视频识别：豆包 + Gemini 双模型…</span>
@@ -575,7 +572,6 @@ html::after{content:"";position:fixed;inset:0;z-index:2147483000;pointer-events:
         <select data-res><option>480P</option><option>720P</option></select>
       </label>
       <span class="res-note" hidden></span>
-      <span class="badge-cost">算力价格在熊猫AI平台点右上角【设置-模型价格】进行查看</span>
     </div>
     <div class="row2" style="margin-top:6px">
       <span class="mini bridgeState" data-maxsec="60" data-cc888="1" hidden>参考视频识别：豆包 + Gemini 双模型…</span>
@@ -646,7 +642,6 @@ html::after{content:"";position:fixed;inset:0;z-index:2147483000;pointer-events:
         <select data-res><option>480P</option><option>720P</option></select>
       </label>
       <span class="res-note" hidden></span>
-      <span class="badge-cost">算力价格在熊猫AI平台点右上角【设置-模型价格】进行查看</span>
     </div>
     <div class="row2" style="margin-top:6px">
       <span class="mini bridgeState" data-cc888="1" hidden>参考视频识别：豆包 + Gemini 双模型…</span>
@@ -797,7 +792,6 @@ html::after{content:"";position:fixed;inset:0;z-index:2147483000;pointer-events:
         <select data-res><option>480P</option><option>720P</option></select>
       </label>
       <span class="res-note" hidden></span>
-      <span class="badge-cost">算力价格在熊猫AI平台点右上角【设置-模型价格】进行查看</span>
     </div>
     <div class="row2" style="margin-top:6px">
       <span class="mini bridgeState" data-cc888="1" hidden>参考视频识别：豆包 + Gemini 双模型…</span>
@@ -1783,7 +1777,7 @@ function savePlans6(){
   try{ sessionStorage.setItem(PLAN_KEY6, JSON.stringify({ plans:P6.plans, refs:P6.refmap, mapping:P6.mapping, taskId:P6.lastTask, fn:"fn6", voiceOrder:P6.voiceOrder, at:Date.now() })); }catch(e){}
 }
 
-/* ===================== 熊猫平台 Key（四个面板共享一份；反推另需各面板的 Linke平台key） ===================== */
+/* ===================== 上游平台 Key（四个面板共享一份；反推另需各面板的 Linke平台key） ===================== */
 const API_KEY_STORE = "wb_api_key";
 const keyInputs = $$(".apiKeyIn");
 function builtinKey(name){
@@ -1904,7 +1898,7 @@ async function probeTier(key){
       setTierHint("bad", builtinKey("panda") ? "内置 Key 无效或已过期，请联系技术客服" : "Key 无效或已过期：请到 ggai.quantv.com 右上角【设置】重新复制（整串、别带空格）");
     }else if(e.httpStatus === 502 || e.httpStatus === 503){
       // 平台整站改版/维护时接口返回网页，不能说成 Key 无效，否则学员白折腾去换 Key
-      setTierHint("bad", msg && msg.length > 6 ? msg : "熊猫AI 平台接口暂时不可用，稍后重试");
+      setTierHint("bad", msg && msg.length > 6 ? msg : "AI创作平台接口暂时不可用，稍后重试");
     }else{
       setTierHint("bad", builtinKey("panda") ? "暂时连不上服务端，稍后会自动重试" : "暂时连不上服务端，稍后会自动重试（Key 已保存在本机）");
     }
@@ -1914,7 +1908,7 @@ async function probeTier(key){
 /* ===================== 算力价格说明（不做实时估价） =====================
    平台各模型的实际扣费与「按秒报价」并不线性对应（同一模型不同分辨率/档位各有系数，
    实测 2.5 实扣约为报价的 2 倍、fast 约为 0.54 倍），任何前端估算都会误导学员，
-   因此只给唯一的权威入口：熊猫AI 平台右上角【设置-模型价格】。 */
+   因此只给唯一的权威入口：AI创作平台右上角【设置-模型价格】。 */
 keyInputs.forEach(inp=>{
   inp.value = getKey();
   let tSave = null, tProbe = null;
@@ -2529,7 +2523,7 @@ let LISTEN_ISSUE5 = false;  // 功能5 同款，恒为 false
 
 /* 平台音视频识别不可用（2026-11-22 用户定）：只给这一句黄字，整轮反推已中断，绝不给学员任何分镜提示词。
    文案与服务端 lib/listen.js 的 PLATFORM_DOWN_TEXT 保持一致。 */
-const PLATFORM_DOWN_TEXT = "熊猫AI平台升级维护中，音视频识别暂不可用，请稍后重试或联系右侧技术客服";
+const PLATFORM_DOWN_TEXT = "AI创作平台升级维护中，音视频识别暂不可用，请稍后重试或联系右侧技术客服";
 /* 功能3 的容器叫 #platformDown3（sfx 传空串时按 3 处理），功能4 传 "4" */
 function platformDownEl(sfx){ return document.getElementById("platformDown" + (sfx || "3")); }
 function showPlatformDown(sfx = ""){
@@ -2943,7 +2937,7 @@ function gateThrown(d){
   e.gateStop = true;
   return e;
 }
-/** 提交前探测熊猫AI 平台是否可用：平台整站改版/维护时 /api/* 会返回前端网页（HTML），
+/** 提交前探测AI创作平台是否可用：平台整站改版/维护时 /api/* 会返回前端网页（HTML），
     识别与生成全挂。提前探一下，学员点按钮就看到人话，不用白等本地抽帧几十秒再失败。
     （2026-11-16 14:10 平台改版就是这么整站挂的） */
 async function platformReady(key){
@@ -2952,7 +2946,7 @@ async function platformReady(key){
       headers:{ Authorization:"Bearer " + key, "X-Key": key, ...authHeaders() },
     });
     const d = await r.json().catch(()=>({}));
-    if(!r.ok) return { ok:false, error: d.error || "熊猫AI 平台暂时不可用，请稍后重试。" };
+    if(!r.ok) return { ok:false, error: d.error || "AI创作平台暂时不可用，请稍后重试。" };
     return { ok:true };
   }catch(e){
     return { ok:false, error:"本次请求失败，请刷新网页后重试，还未解决联系技术客服处理。" };
@@ -3094,7 +3088,7 @@ $("#btnRemix").onclick = async ()=>{
         r2 = await fetch(`${serverBase()}/api/task/${taskId}`);
       }catch(e){
         /* 弱网抖一下不该让整轮反推白跑：连吃 6 次（约 2 分钟）才判定真的断了（轮询 20s/次） */
-        if(++netFails <= 6){ setProg(lastPct, "网络抖动，正在重连…", `第 ${netFails} 次重试（已用掉的积分不受影响）`); continue; }
+        if(++netFails <= 6){ setProg(lastPct, "网络抖动，正在重连…", `第 ${netFails} 次重试`); continue; }
         throw new Error(netHint());
       }
       netFails = 0;
@@ -3142,7 +3136,7 @@ $("#btnRemix").onclick = async ()=>{
       ? `${fail} 段没拿到改写结果（第 ${failNo} 段）：${failMsg}`
       : `已生成 ${PLANS.length} 段新提示词，请逐段核对后点「脚本已确认，生成视频」`;
     const cost = data.cost ?? data.stats?.cost ?? 0;
-    setProg(100, "完成", `共 ${PLANS.length} 段 · ${fail ? `⚠ ${fail} 段改写失败：${failMsg}` : "全部由模型改写"}${cost ? " · 本次反推消耗 " + (cost < 0.1 ? cost.toFixed(3) : cost.toFixed(2)) + " 积分" : ""}${data.voice?.trimmed ? " · 音色已裁切至 15s" : ""} · 豆包 + Gemini 双模型`);
+    setProg(100, "完成", `共 ${PLANS.length} 段 · ${fail ? `⚠ ${fail} 段改写失败：${failMsg}` : "全部由模型改写"}${data.voice?.trimmed ? " · 音色已裁切至 15s" : ""} · 豆包 + Gemini 双模型`);
     if(document.getElementById("sbNotice")) $("#sbNotice").hidden = true;
     // 2026-11-29 用户定：黄条已去掉，完成提示里「没识别到人声」句子一并去掉（引用会落空）
     alert(fail
@@ -3378,7 +3372,7 @@ $("#btnRemix5").onclick = async ()=>{
       try{
         r2 = await fetch(`${serverBase()}/api/task/${taskId}`);
       }catch(e){
-        if(++netFails <= 6){ setProg5(lastPct, "网络抖动，正在重连…", `第 ${netFails} 次重试（已用掉的积分不受影响）`); continue; }
+        if(++netFails <= 6){ setProg5(lastPct, "网络抖动，正在重连…", `第 ${netFails} 次重试`); continue; }
         throw new Error(netHint());
       }
       netFails = 0;
@@ -3440,7 +3434,7 @@ $("#btnRemix5").onclick = async ()=>{
     const proTxt = (data.result.protagonists || []).length
       ? ` · 主角认定：${data.result.protagonists.map(p=>`主角${p.label}（${p.hasLines ? "有台词" : "全片无台词"}）`).join("、")}` : "";
     const trimTxt = (data.result.voices || []).some(v=>v && v.trimmed) ? " · 音色已裁切至 5s" : "";
-    setProg5(100, "完成", `共 ${P5.plans.length} 段 · ${fail ? `⚠ ${fail} 段改写失败：${failMsg}` : "全部由模型改写"}${proTxt}${cost ? " · 本次反推消耗 " + (cost < 0.1 ? cost.toFixed(3) : cost.toFixed(2)) + " 积分" : ""}${trimTxt} · 豆包 + Gemini 双模型`);
+    setProg5(100, "完成", `共 ${P5.plans.length} 段 · ${fail ? `⚠ ${fail} 段改写失败：${failMsg}` : "全部由模型改写"}${proTxt}${trimTxt} · 豆包 + Gemini 双模型`);
     if(document.getElementById("sbNotice")) $("#sbNotice").hidden = true;
     // 2026-11-29 用户定：功能5 同功能3，完成提示里「没识别到人声」句子一并去掉
     alert(fail
@@ -3556,7 +3550,7 @@ $("#btnRemix6").onclick = async ()=>{
       try{
         r2 = await fetch(`${serverBase()}/api/task/${taskId}`);
       }catch(e){
-        if(++netFails <= 6){ setProg6(lastPct, "网络抖动，正在重连…", `第 ${netFails} 次重试（已用掉的积分不受影响）`); continue; }
+        if(++netFails <= 6){ setProg6(lastPct, "网络抖动，正在重连…", `第 ${netFails} 次重试`); continue; }
         throw new Error(netHint());
       }
       netFails = 0;
@@ -3615,7 +3609,7 @@ $("#btnRemix6").onclick = async ()=>{
     const cost = data.cost ?? data.stats?.cost ?? 0;
     const trimTxt = (data.result.voices || []).some(v=>v && v.trimmed) ? " · 音色已裁切至 7s" : "";
     const modeTxt = data.result.personMode === 2 ? " · 双人对话（按补充需求对应）" : data.result.personMode === 1 ? " · 单人替换" : " · 人物全部保留原样";
-    setProg6(100, "完成", `共 ${P6.plans.length} 段 · ${fail ? `⚠ ${fail} 段改写失败：${failMsg}` : "全部由模型改写"}${modeTxt}${cost ? " · 本次反推消耗 " + (cost < 0.1 ? cost.toFixed(3) : cost.toFixed(2)) + " 积分" : ""}${trimTxt} · 豆包 + Gemini 双模型`);
+    setProg6(100, "完成", `共 ${P6.plans.length} 段 · ${fail ? `⚠ ${fail} 段改写失败：${failMsg}` : "全部由模型改写"}${modeTxt}${trimTxt} · 豆包 + Gemini 双模型`);
     if(document.getElementById("sbNotice")) $("#sbNotice").hidden = true;
     alert(fail
       ? `反推完成：${P6.plans.length} 段提示词。\n\n其中第 ${failNo} 段没拿到改写结果——${failMsg}。\n请点页面上的「重试失败段」只重跑这几段（不会重新识图、不重复上传视频）；全部成功后才能生成视频。`
@@ -3768,7 +3762,7 @@ function renderFnResult(fn, taskId, res, markSeg){
         const tag = bad ? "" : (just ? "✅ 刚重生成，整片已更新" : (s.note ? "已按你的意见改过" : ""));
         // 失败原因一律中文：老任务里存的英文/JSON 报错也要在展示时翻一遍（2026-11-20 用户定）
         // 功能1/2 没有「去修改提示词」入口，画面版权只能引导回去查素材（2026-11-23 用户定）
-        // Linke/cc888 的报错服务端已是人话，原样透出（防被熊猫话术二次改写）
+        // Linke/cc888 的报错服务端已是人话，原样透出（防被平台话术二次改写）
         const failMsg = /Linke\s*平台|cc888/i.test(String(s.err || "")) ? s.err
           : isBalanceMsg(s.err) ? BALANCE_HINT : isKeyMsg(s.err) ? KEY_HINT : prettyFnErr(s.err || "平台未返回原因");
         return `<div class="fnseg${bad ? " fnsegfail" : ""}" data-seg="${i}">
@@ -3860,7 +3854,7 @@ async function fnRegenSeg(fn, idx, row){
         tr = await fetch(`${serverBase()}/api/task/${d.taskId}`);
       }catch(e){
         if(++regenFails <= 6){ say(`<span class="mini">网络抖动，正在重连…（第 ${regenFails} 次）</span>`); continue; }
-        throw new Error("查询生成结果连续失败（网络无响应）。平台可能已出片，请到熊猫AI左侧【我的作品】确认后再试");
+        throw new Error("查询生成结果连续失败（网络无响应）。平台可能已出片，请到AI平台左侧【我的作品】确认后再试");
       }
       const td = await tr.json().catch(() => ({}));
       if(!tr.ok){
@@ -3875,7 +3869,7 @@ async function fnRegenSeg(fn, idx, row){
         fnSet(fn, 100, stillBad ? "部分完成" : "完成",
           stillBad
             ? `第 ${idx + 1} 段已重新生成，但还有 ${td.result.missing || 1} 段没成功，全部成功后才会合成整片`
-            : `第 ${idx + 1} 段已重新生成，整片已重新合并${td.result && td.result.charge ? ` · 本段扣分 ${td.result.charge} 积分` : ""}`);
+            : `第 ${idx + 1} 段已重新生成，整片已重新合并`);
         return;
       }
       if(td.status === "error") throw new Error(prettyFnErr(td.error) || "重新生成失败");
@@ -3924,7 +3918,7 @@ async function startFnGen(fn){
     personFs.forEach((f, i)=> imgs.push({ kind:"person", note: personFs.length > 1 ? `模特${i + 1}` : "主角人物", file: f }));
     if(sceneF) imgs.push({ kind:"scene", note:"场景环境", file: sceneF });
     prods.forEach((f, i)=> imgs.push({ kind:"product", note: prods.length > 1 ? `产品${i + 1}` : "产品", file: f }));
-    if(!imgs.length) return fnFail(fn, "请至少选择一张新模特 / 新背景" + (fn === "fn2" ? " / 新产品" : "") + "图（没有要替换的内容就不用花这份积分）");
+    if(!imgs.length) return fnFail(fn, "请至少选择一张新模特 / 新背景" + (fn === "fn2" ? " / 新产品" : "") + "图");
     const extraReq = fn === "fn2" ? String(($("#extraReqFn2")?.value) || "").trim() : "";
 
     fnProgBox(fn);
@@ -4244,12 +4238,12 @@ function syncGenUI6(){
 
 /* Key 余额不足（2026-11-14 用户定）：平台返回 E_GGAI_402 / {"message":"积分不足"}，
    学员看不懂，统一换成一句可执行提示——去充值，并说明已生成的片段会保留、可单独续生成。 */
-const BALANCE_HINT = "key积分不足，请去熊猫AI充值（打开ggai.quantv.com，点右上角【积分商城】查看余额与充值）。已生成好的片段都已保留，充值后单独重新生成失败的段即可，不用重做整个视频。";
+const BALANCE_HINT = "算力额度不足，请联系平台运营处理。已生成好的片段都已保留，处理后单独重新生成失败的段即可，不用重做整个视频。";
 function isBalanceMsg(m){ return /(余额|积分).{0,8}(不足|不够|用完|为\s*0)|insufficient|balance|quota|_402|\b402\b/i.test(String(m || "")); }
 
 /* Key 无效/过期（2026-11-14 补）：401/403 基本都是 Key 复制不全、带空格或平台重置过 */
 const KEY_HINT = "API Key 无效或已过期：请到 ggai.quantv.com 点右上角【设置】重新复制 Key（注意整串复制完整，前后不要带空格或换行）；保存后重新点生成即可，已经生成好的片段都会保留。";
-const NO_KEY_HINT = "还没填 熊猫平台key，请先填写。";
+const NO_KEY_HINT = "还没填平台 Key，请先填写。";
 function isKeyMsg(m){ return /_401\b|\b401\b|invalid.{0,14}key|key.{0,14}(invalid|expired|not.?found|disabled)|(api\s*)?key.{0,10}(无效|不存在|有误|不正确|错误)|未授权|鉴权|登录凭证|凭证.{0,4}(无效|过期)|token.{0,10}(无效|过期|失效)|unauthori[sz]ed|authentication failed|forbidden|permission denied|access.?denied/i.test(String(m || "")); }
 
 /* 平台错误体（E_GGAI_401：{"message":"登录凭证无效",…}）只留人话 */
@@ -4308,7 +4302,7 @@ function prettyErr(m0, kind){
   // 网络类错误（TypeError: Failed to fetch 等）统一翻成人话——以前会原样把英文抛给学员
   if(isNetErr(m) && !hasZh(m)) return IS_LOCAL_PAGE ? "连不上本地服务端（node server.js 是否在运行？）" : "本次请求失败，请刷新网页后重试，还未解决联系技术客服处理";
   /* Linke/cc888 的报错服务端已经翻成中文人话（key 无效/算力不足/线路繁忙），必须原样透出：
-     否则 isBalanceMsg 会命中「算力/余额不足」把学员误导到熊猫充值（2026-11-24 用户定） */
+     否则 isBalanceMsg 会命中「算力/余额不足」把学员误导到上游平台充值（2026-11-24 用户定） */
   if(/Linke\s*平台|cc888/i.test(m)) return m;
   if(isBalanceMsg(m)) return BALANCE_HINT;
   if(isKeyMsg(m)) return KEY_HINT;
@@ -4568,7 +4562,7 @@ async function waitGenTask(genId, key, ctx){
     if(!q.ok){
       if(q.lost) throw new Error(q.err || "生成任务记录不存在");   // 404 任务记录丢失是确定性错误，不重试
       miss++;
-      if(miss >= 4) throw new Error(`第 ${ctx.no} 段：查询生成结果连续失败 ${miss} 次（${q.err}）。平台可能已出片，可到熊猫AI左侧【我的作品】查看该任务`);
+      if(miss >= 4) throw new Error(`第 ${ctx.no} 段：查询生成结果连续失败 ${miss} 次（${q.err}）。平台可能已出片，可到AI平台左侧【我的作品】查看该任务`);
       ctx.onTick(Date.now() - t0);   // 进度条继续走，学员看到的仍是「生成中」
       continue;
     }
@@ -4650,7 +4644,7 @@ async function retryFailedRewrite(){
       $("#remixHint").textContent = `第 ${still.map(p=>p.segIdx ?? (PLANS.indexOf(p)+1)).join("、")} 段仍失败：${stillMsg}`;
       alert(`仍有 ${still.length} 段没拿到改写结果——${stillMsg}。\n可以等几分钟再点一次「重试失败段」。`);
     }else{
-      setProg(100, "完成", `共 ${PLANS.length} 段 · 全部由模型改写${d.cost ? " · 累计消耗 " + (d.cost < 0.1 ? d.cost.toFixed(3) : d.cost.toFixed(2)) + " 积分" : ""}`);
+      setProg(100, "完成", `共 ${PLANS.length} 段 · 全部由模型改写`);
       $("#remixHint").textContent = "已生成全部新提示词，请逐段核对后点「脚本已确认，生成视频」";
       alert(`第 ${segs.join("、")} 段已改写成功。现在可以逐段核对，确认无误后点「脚本已确认，生成视频」。`);
     }
@@ -4701,7 +4695,7 @@ async function retryFailedRewrite5(){
       $("#remixHint5").textContent = `第 ${still.map(p=>p.segIdx ?? (P5.plans.indexOf(p)+1)).join("、")} 段仍失败：${stillMsg}`;
       alert(`仍有 ${still.length} 段没拿到改写结果——${stillMsg}。\n可以等几分钟再点一次「重试失败段」。`);
     }else{
-      setProg5(100, "完成", `共 ${P5.plans.length} 段 · 全部由模型改写${d.cost ? " · 累计消耗 " + (d.cost < 0.1 ? d.cost.toFixed(3) : d.cost.toFixed(2)) + " 积分" : ""}`);
+      setProg5(100, "完成", `共 ${P5.plans.length} 段 · 全部由模型改写`);
       $("#remixHint5").textContent = "已生成全部新提示词，请逐段核对后点「脚本已确认，生成视频」";
       alert(`第 ${segs.join("、")} 段已改写成功。现在可以逐段核对，确认无误后点「脚本已确认，生成视频」。`);
     }
@@ -4752,7 +4746,7 @@ async function retryFailedRewrite6(){
       $("#remixHint6").textContent = `第 ${still.map(p=>p.segIdx ?? (P6.plans.indexOf(p)+1)).join("、")} 段仍失败：${stillMsg}`;
       alert(`仍有 ${still.length} 段没拿到改写结果——${stillMsg}。\n可以等几分钟再点一次「重试失败段」。`);
     }else{
-      setProg6(100, "完成", `共 ${P6.plans.length} 段 · 全部由模型改写${d.cost ? " · 累计消耗 " + (d.cost < 0.1 ? d.cost.toFixed(3) : d.cost.toFixed(2)) + " 积分" : ""}`);
+      setProg6(100, "完成", `共 ${P6.plans.length} 段 · 全部由模型改写`);
       $("#remixHint6").textContent = "已生成全部新提示词，请逐段核对后点「脚本已确认，生成视频」";
       alert(`第 ${segs.join("、")} 段已改写成功。现在可以逐段核对，确认无误后点「脚本已确认，生成视频」。`);
     }
@@ -4883,13 +4877,13 @@ async function startGen3(){
         if(Date.now() - j.t0 > LIMIT){ j.err = `第 ${j.no} 段生成超时（20 分钟）`; return; }
         const q = await genTaskOnce(j.genId, key);
         if(q.lost){
-          j.err = `第 ${j.no} 段：生成任务记录丢了（服务刚更新过）。平台可能已经出片，请到熊猫AI左侧【我的作品】确认；本批请刷新页面后重新生成`;
+          j.err = `第 ${j.no} 段：生成任务记录丢了（服务刚更新过）。平台可能已经出片，请到AI平台左侧【我的作品】确认；本批请刷新页面后重新生成`;
           return;
         }
         if(!q.ok){
           // 单次查询失败不该判死：连续 4 次（约 80 秒）都查不到才算这段失败，并写清原因
           j.miss = (j.miss || 0) + 1;
-          if(j.miss >= 4) j.err = `第 ${j.no} 段：查询生成结果连续失败 ${j.miss} 次（${q.err}）。平台可能仍在生成，可到熊猫AI左侧【我的作品】查看`;
+          if(j.miss >= 4) j.err = `第 ${j.no} 段：查询生成结果连续失败 ${j.miss} 次（${q.err}）。平台可能仍在生成，可到AI平台左侧【我的作品】查看`;
           return;
         }
         j.miss = 0;
@@ -4947,7 +4941,7 @@ async function startGen3(){
     if(results.some(r=>r.urls && r.urls.length)) stitched = await mergeAll3();
     else setGenProg(100, "生成完成", "平台未返回成片地址，请到平台后台核对任务");
 
-    const sub = `模型 ${model} · ${resSel} · ${ratio}${costSum ? ` · 平台扣分 ${costSum.toFixed(2)} 积分` : ""}`;
+    const sub = `模型 ${model} · ${resSel} · ${ratio}`;
     if(stitched){ setStep(5); genAskRework3(sub); }
     else setStep(4);   // 拼接失败时保留 mergeAll3 里的「重试合并」提示，不覆盖
   }catch(e){
@@ -5074,12 +5068,12 @@ async function startGen5(){
         if(Date.now() - j.t0 > LIMIT){ j.err = `第 ${j.no} 段生成超时（20 分钟）`; return; }
         const q = await genTaskOnce(j.genId, key);
         if(q.lost){
-          j.err = `第 ${j.no} 段：生成任务记录丢了（服务刚更新过）。平台可能已经出片，请到熊猫AI左侧【我的作品】确认；本批请刷新页面后重新生成`;
+          j.err = `第 ${j.no} 段：生成任务记录丢了（服务刚更新过）。平台可能已经出片，请到AI平台左侧【我的作品】确认；本批请刷新页面后重新生成`;
           return;
         }
         if(!q.ok){
           j.miss = (j.miss || 0) + 1;
-          if(j.miss >= 4) j.err = `第 ${j.no} 段：查询生成结果连续失败 ${j.miss} 次（${q.err}）。平台可能仍在生成，可到熊猫AI左侧【我的作品】查看`;
+          if(j.miss >= 4) j.err = `第 ${j.no} 段：查询生成结果连续失败 ${j.miss} 次（${q.err}）。平台可能仍在生成，可到AI平台左侧【我的作品】查看`;
           return;
         }
         j.miss = 0;
@@ -5130,7 +5124,7 @@ async function startGen5(){
     if(results.some(r=>r.urls && r.urls.length)) stitched = await mergeAll5();
     else setGenProg5(100, "生成完成", "平台未返回成片地址，请到平台后台核对任务");
 
-    const sub = `模型 ${model} · ${resSel} · ${ratio}${costSum ? ` · 平台扣分 ${costSum.toFixed(2)} 积分` : ""}`;
+    const sub = `模型 ${model} · ${resSel} · ${ratio}`;
     if(stitched){ setStep5(5); genAskRework5(sub); }
     else setStep5(4);
   }catch(e){
@@ -5258,12 +5252,12 @@ async function startGen6(){
         if(Date.now() - j.t0 > LIMIT){ j.err = `第 ${j.no} 段生成超时（20 分钟）`; return; }
         const q = await genTaskOnce(j.genId, key);
         if(q.lost){
-          j.err = `第 ${j.no} 段：生成任务记录丢了（服务刚更新过）。平台可能已经出片，请到熊猫AI左侧【我的作品】确认；本批请刷新页面后重新生成`;
+          j.err = `第 ${j.no} 段：生成任务记录丢了（服务刚更新过）。平台可能已经出片，请到AI平台左侧【我的作品】确认；本批请刷新页面后重新生成`;
           return;
         }
         if(!q.ok){
           j.miss = (j.miss || 0) + 1;
-          if(j.miss >= 4) j.err = `第 ${j.no} 段：查询生成结果连续失败 ${j.miss} 次（${q.err}）。平台可能仍在生成，可到熊猫AI左侧【我的作品】查看`;
+          if(j.miss >= 4) j.err = `第 ${j.no} 段：查询生成结果连续失败 ${j.miss} 次（${q.err}）。平台可能仍在生成，可到AI平台左侧【我的作品】查看`;
           return;
         }
         j.miss = 0;
@@ -5314,7 +5308,7 @@ async function startGen6(){
     if(results.some(r=>r.urls && r.urls.length)) stitched = await mergeAll6();
     else setGenProg6(100, "生成完成", "平台未返回成片地址，请到平台后台核对任务");
 
-    const sub = `模型 ${model} · ${resSel} · ${ratio}${costSum ? ` · 平台扣分 ${costSum.toFixed(2)} 积分` : ""}`;
+    const sub = `模型 ${model} · ${resSel} · ${ratio}`;
     if(stitched){ setStep6(5); genAskRework6(sub); }
     else setStep6(4);
   }catch(e){
@@ -5610,7 +5604,7 @@ async function regenSegment(pi){
     { const ow = $("#genWhole"); if(ow) ow.remove(); }
 
     renderResults3();   // 全量重绘：该段换成新成片、去掉生成中状态行，其它段原样保留
-    const cost = g.chargePoints != null ? ` · 平台扣分 ${Number(g.chargePoints).toFixed(2)} 积分` : "";
+    const cost = "";
     setGenProg(100, `第 ${no} 段重生成完成`, `请点开预览确认是否满意${cost}`);
     const info = $("#genInfo");
     if(info) info.innerHTML = `<span class="gok">第 ${no} 段已重生成。</span>${urls.length ? "请预览确认：" : `<span class="gerr">平台未返回成片地址</span>`}
@@ -5711,7 +5705,7 @@ async function regenSegment5(pi){
     { const ow = $("#genWhole5"); if(ow) ow.remove(); }
 
     renderResults5();   // 全量重绘：该段换成新成片、去掉生成中状态行，其它段原样保留
-    const cost = g.chargePoints != null ? ` · 平台扣分 ${Number(g.chargePoints).toFixed(2)} 积分` : "";
+    const cost = "";
     setGenProg5(100, `第 ${no} 段重生成完成`, `请点开预览确认是否满意${cost}`);
     const info = $("#genInfo5");
     if(info) info.innerHTML = `<span class="gok">第 ${no} 段已重生成。</span>${urls.length ? "请预览确认：" : `<span class="gerr">平台未返回成片地址</span>`}
@@ -5829,7 +5823,7 @@ async function regenSegment6(pi){
     { const ow = $("#genWhole6"); if(ow) ow.remove(); }
 
     renderResults6();   // 全量重绘：该段换成新成片、去掉生成中状态行，其它段原样保留
-    const cost = g.chargePoints != null ? ` · 平台扣分 ${Number(g.chargePoints).toFixed(2)} 积分` : "";
+    const cost = "";
     setGenProg6(100, `第 ${no} 段重生成完成`, `请点开预览确认是否满意${cost}`);
     const info = $("#genInfo6");
     if(info) info.innerHTML = `<span class="gok">第 ${no} 段已重生成。</span>${urls.length ? "请预览确认：" : `<span class="gerr">平台未返回成片地址</span>`}
@@ -6137,7 +6131,7 @@ $("#btnRemix4").onclick = async ()=>{
       try{
         r2 = await fetch(`${serverBase()}/api/task/${taskId}`);
       }catch(e){
-        if(++netFails <= 6){ setF4Remix(lastPct, "网络抖动，正在重连…", `第 ${netFails} 次重试（已用掉的积分不受影响）`); continue; }
+        if(++netFails <= 6){ setF4Remix(lastPct, "网络抖动，正在重连…", `第 ${netFails} 次重试`); continue; }
         throw new Error(netHint());
       }
       netFails = 0;
@@ -6173,7 +6167,7 @@ $("#btnRemix4").onclick = async ()=>{
       ? `已生成 ${F4.videos.length} 条视频的提示词，其中 ${failN} 段没拿到改写结果（识别大模型线路繁忙），这些段不会提交生成`
       : `已生成 ${F4.videos.length} 条视频的新提示词，请在下方逐条核对后点「脚本已确认，生成视频」`;
     const cost = data.cost ?? data.stats?.cost ?? 0;
-    setF4Remix(100, "完成", `共 ${F4.videos.length} 条视频 · ${segN} 段${failN ? ` · ⚠ ${failN} 段改写失败` : ""}${cost ? ` · 本次反推消耗 ${cost < 0.1 ? cost.toFixed(3) : cost.toFixed(2)} 积分` : ""} · 豆包 + Gemini 双模型`);
+    setF4Remix(100, "完成", `共 ${F4.videos.length} 条视频 · ${segN} 段${failN ? ` · ⚠ ${failN} 段改写失败` : ""} · 豆包 + Gemini 双模型`);
     alert(failN
       ? `反推完成：${F4.videos.length} 条视频 / 共 ${segN} 段提示词。\n\n其中 ${failN} 段没拿到改写结果（识别大模型线路繁忙）——这些段不会提交生成，对应视频会缺这一段。\n如需完整结果，请重新点「开始复刻」再跑一轮。`
       : `反推完成：${F4.videos.length} 条视频 / 共 ${segN} 段提示词已生成。\n\n请在下方按「视频 1、视频 2…」逐条核对，需要调整可直接点击单元格微调；确认无误后点「脚本已确认，生成视频」。`);
@@ -6266,7 +6260,7 @@ $("#btnGen4").onclick = async ()=>{
 
   // 弹窗确认任务总数（用户定：批量生成前必须让学员知道要跑多少个任务）
   const okVids = F4.videos.filter(v=>(v.prompts||[]).some(p=>!isPlanFailed(p))).length;
-  if(!confirm(`本次将一次生成 ${okVids} 条视频，共 ${jobs.length} 个分段任务。\n\n每条视频的段落并行生成，全部段落跑完后自动拼接成整条视频；本功能不提供改词再生成。\n\n模型价格请到熊猫AI【设置-模型价格】查看。\n\n确定开始？`)) return;
+  if(!confirm(`本次将一次生成 ${okVids} 条视频，共 ${jobs.length} 个分段任务。\n\n每条视频的段落并行生成，全部段落跑完后自动拼接成整条视频；本功能不提供改词再生成。\n\n确定开始？`)) return;
 
   const box = $("#genResult4"); if(box) box.innerHTML = "";
   f4GenShow(true);
@@ -6324,12 +6318,12 @@ $("#btnGen4").onclick = async ()=>{
         if(Date.now() - j.t0 > LIMIT){ j.err = `视频 ${F4.videos[j.vi].no} 第 ${j.no} 段生成超时（20 分钟）`; return; }
         const q = await genTaskOnce(j.genId, key);
         if(q.lost){
-          j.err = `视频 ${F4.videos[j.vi].no} 第 ${j.no} 段：生成任务记录丢了（服务刚更新过）。平台可能已经出片，请到熊猫AI左侧【我的作品】确认；本批请刷新页面后重新生成`;
+          j.err = `视频 ${F4.videos[j.vi].no} 第 ${j.no} 段：生成任务记录丢了（服务刚更新过）。平台可能已经出片，请到AI平台左侧【我的作品】确认；本批请刷新页面后重新生成`;
           return;
         }
         if(!q.ok){
           j.miss = (j.miss || 0) + 1;
-          if(j.miss >= 4) j.err = `视频 ${F4.videos[j.vi].no} 第 ${j.no} 段：查询生成结果连续失败 ${j.miss} 次（${q.err}）。平台可能仍在生成，可到熊猫AI左侧【我的作品】查看`;
+          if(j.miss >= 4) j.err = `视频 ${F4.videos[j.vi].no} 第 ${j.no} 段：查询生成结果连续失败 ${j.miss} 次（${q.err}）。平台可能仍在生成，可到AI平台左侧【我的作品】查看`;
           return;
         }
         j.miss = 0;

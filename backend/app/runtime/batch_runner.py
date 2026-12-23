@@ -64,13 +64,47 @@ _TYPE_FLAGS: dict[str, tuple[str, ...]] = {
     "profile_share": ("share",),
 }
 
-_PROFILE_RE = re.compile(r"^https?://www\.douyin\.com/user/([A-Za-z0-9_-]{6,160})/?$")
+_PROFILE_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?douyin\.com/user/([A-Za-z0-9_-]{6,160})/?$",
+    re.IGNORECASE,
+)
 
 
 def profile_id(url: Any) -> str:
     """用户主页地址 → sec_uid。线索库里的 ``userUrl`` 就是这个格式。"""
     match = _PROFILE_RE.match(str(url or "").strip().split("?")[0])
     return match.group(1) if match else ""
+
+
+def _lead_user_url(lead: Mapping[str, Any]) -> str:
+    """从批量线索中取用户主页地址，并兼容内部 UID 字段。"""
+    for key in ("userUrl", "user_url", "authorProfileUrl", "author_profile_url"):
+        value = str(lead.get(key) or "").strip()
+        if profile_id(value):
+            return value
+    for key in ("secUid", "sec_uid", "commentUserId", "comment_user_id", "userId", "user_id"):
+        value = str(lead.get(key) or "").strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{6,160}", value):
+            return f"https://www.douyin.com/user/{value}"
+    for key in ("externalId", "external_id"):
+        value = str(lead.get(key) or "").strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,160}", value):
+            return f"https://www.douyin.com/user/{value}"
+    return ""
+
+
+def _flags_for_config(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """把页面配置里的动作开关合并进跟进类型。"""
+    kind = str(config.get("type") or "profile_first_comment")
+    flags = list(_TYPE_FLAGS.get(kind) or ())
+    if not flags:
+        return ()
+    if "profile" in flags:
+        if config.get("enableProfileFirstFollow") is True and "follow" not in flags:
+            flags.append("follow")
+        if config.get("enableProfileFirstDm") is True and "dm" not in flags:
+            flags.append("dm")
+    return tuple(flags)
 
 
 def _now_ms() -> int:
@@ -372,7 +406,7 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
         if not nickname:
             nickname = str(scanned.get("author") or "").strip()
         works_title = str(first_work.get("title") or "")
-        if not first_work:
+        if not first_work and not ("follow" in flags or "dm" in flags):
             stats["skipped"] += 1
             return "skipped", "该用户主页没有可互动的作品（可能为空号或私密账号）", stats
 
@@ -406,7 +440,8 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
     # 2) 关注
     do_follow = "follow" in flags
     if do_follow and "profile" in flags:
-        percent = int(cfg.get("profileFirstFollowPercent") or 0)
+        percent_key = "profileFirstNoWorksFollowPercent" if not first_work else "profileFirstFollowPercent"
+        percent = int(cfg.get(percent_key) or 0)
         do_follow = bool(cfg.get("enableProfileFirstFollow")) and \
             (random.randint(1, 100) <= percent)
     if do_follow and not stopped():
@@ -415,7 +450,8 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
     # 3) 私信
     do_dm = "dm" in flags and not stopped()
     if do_dm and "profile" in flags:
-        percent = int(cfg.get("profileFirstDmPercent") or 100)
+        percent_key = "profileFirstNoWorksDmPercent" if not first_work else "profileFirstDmPercent"
+        percent = int(cfg.get(percent_key) or 100)
         do_dm = (cfg.get("enableProfileFirstDm") is not False) and \
             (random.randint(1, 100) <= percent)
     if do_dm:
@@ -550,13 +586,25 @@ def start(db_path, payload: Any) -> dict:
     if not account_ids:
         return {"ok": False, "reason": "请至少选择一个执行账号"}
 
+    normalized_leads: list[dict] = []
+    for lead in leads:
+        user_url = _lead_user_url(lead)
+        if not user_url:
+            continue
+        item = dict(lead)
+        item["userUrl"] = user_url
+        normalized_leads.append(item)
+    if not normalized_leads:
+        return {"ok": False, "reason": "所选线索没有可识别的抖音主页链接（需 UID）"}
+    leads = normalized_leads
+
     from app.runtime import browser
     if not browser.shell_available():
         return {"ok": False,
                 "reason": "桌面壳未运行：批量跟进的动作需要在本机账号窗口里执行"}
 
     kind = str(cfg.get("type") or "profile_first_comment")
-    flags = _TYPE_FLAGS.get(kind)
+    flags = _flags_for_config(cfg)
     if not flags:
         return {"ok": False, "reason": f"不支持的跟进方式：{kind}"}
     if "share" in flags and not str(cfg.get("profileShareFriends") or "").strip():

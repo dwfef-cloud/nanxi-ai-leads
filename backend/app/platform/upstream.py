@@ -1,7 +1,7 @@
-"""上游熊猫 AI（ggai.quantv.com /models-api）客户端。
+"""上游上游平台 AI（ggai.quantv.com /models-api）客户端。
 
 平台方统一持有上游 Key（存 upstream_keys 表，仅服务端可见，绝不下发前端）。
-客户不接触熊猫账号：素材上传、提交生成、查询结果、转存成片都由平台后端代做。
+客户不接触上游平台账号：素材上传、提交生成、查询结果、转存成片都由平台后端代做。
 
 环境变量：
   PLATFORM_UPSTREAM=mock   走内置 MockPanda（本地开发 / 自动化测试，不连外网）
@@ -193,7 +193,7 @@ def _with_key(method: str, path: str, *, json_body: Any = None, timeout: float =
 
 # ---------------- 账户余额（仅网页登录令牌可查） ----------------
 def fetch_balance(session_token: str) -> float:
-    """查询熊猫账户积分余额。
+    """查询上游平台账户积分余额。
 
     注意：API Key（X-Key / 平台 Key 池）没有余额查询权限（401），
     这里用的是 ggai.quantv.com 网页端登录后的会话令牌（Bearer JWT）。
@@ -201,19 +201,19 @@ def fetch_balance(session_token: str) -> float:
     """
     tok = str(session_token or "").strip()
     if not tok:
-        raise UpstreamError("未配置熊猫网页登录令牌", 401)
+        raise UpstreamError("未配置上游网页登录令牌", 401)
     if tok.lower().startswith("bearer "):
         tok = tok[7:].strip()
     if tok.lower().startswith(("sk_", "sk-")):
-        raise UpstreamError("这是熊猫 API Key（sk_ 开头），只能用于生成、不能查余额；请填网页登录后的 token（eyJ 开头）", 400)
+        raise UpstreamError("这是上游 API Key（sk_ 开头），只能用于生成、不能查余额；请填网页登录后的 token（eyJ 开头）", 400)
     path = os.getenv("PANDA_BALANCE_PATH", "/users/me/balance")
     url = _base() + path
     try:
         r = httpx.get(url, headers={"Authorization": "Bearer " + tok, "Accept": "application/json"}, timeout=12.0)
     except Exception as exc:  # noqa: BLE001
-        raise UpstreamError("连接熊猫平台失败：%s" % exc) from exc
+        raise UpstreamError("连接上游平台失败：%s" % exc) from exc
     if r.status_code in (401, 403):
-        raise UpstreamError("熊猫登录令牌已失效，请重新登录 ggai.quantv.com 后粘贴新的令牌", 401)
+        raise UpstreamError("上游登录令牌已失效，请重新登录 ggai.quantv.com 后粘贴新的令牌", 401)
     if r.status_code >= 400:
         raise UpstreamError("查询余额失败：" + _error_text(r), r.status_code)
     try:
@@ -310,16 +310,16 @@ def get_task(task_id: str) -> dict[str, Any]:
     return data
 
 
-# ---------------- 熊猫平台 AI 能力（超级编导 / AI分析 / 文案 / 标题关键词 / 云端配音） ----------------
+# ---------------- 上游平台 AI 能力（超级编导 / AI分析 / 文案 / 标题关键词 / 云端配音） ----------------
 def ai_post(path: str, body: Any, timeout: float = 180.0) -> Any:
-    """带 Key 池调用熊猫 /models-api 的 AI 接口（POST）。"""
+    """带 Key 池调用上游平台 /models-api 的 AI 接口（POST）。"""
     if mode() == "mock":
         return _mock_ai_post(path, body)
     return _with_key("POST", path, json_body=body, timeout=timeout)
 
 
 def ai_get(path: str, timeout: float = 60.0) -> Any:
-    """带 Key 池调用熊猫 /models-api 的 AI 接口（GET）。"""
+    """带 Key 池调用上游平台 /models-api 的 AI 接口（GET）。"""
     if mode() == "mock":
         return _mock_ai_get(path)
     return _with_key("GET", path, timeout=timeout)

@@ -148,7 +148,7 @@ def money(cents: int) -> str:
 
 
 def _point_price_per_100() -> float:
-    """熊猫积分成本单价：元 / 100 积分（按运营方 VIP 实付价折算）。未配置返回 0。"""
+    """平台积分成本单价：元 / 100 积分（按运营方 VIP 实付价折算）。未配置返回 0。"""
     try:
         v = float(str(store.get_setting("upstream_point_price", "") or "").strip())
     except (ValueError, TypeError):
@@ -836,7 +836,7 @@ def _refund_usage(conn: Any, usage_id: str, memo: str) -> bool:
 
 # ======================================================================
 # AI 辅助能力（超级编导 / 探店AI分析 / 生成脚本 / 爆款文案 / 标题标签关键词 / 云端配音）
-# 全部经平台上游 Key 池调用熊猫 /models-api，按平台价目表（ai:*）预扣，失败自动退回。
+# 全部经平台上游 Key 池调用上游平台 /models-api，按平台价目表（ai:*）预扣，失败自动退回。
 # ======================================================================
 PANDA_TTS_MODEL_ID = "cmp6k3hqn0000f215msp92ry5"
 _AI_TASK_LOCK = threading.RLock()
@@ -943,7 +943,7 @@ def ai_prices() -> dict[str, Any]:
 
 
 def ai_video_script(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """视频创作 · 超级编导：调熊猫 /ai-video/script-generate（按创作方向预设 + 参考图 + 语言/时长生成完整脚本）。"""
+    """视频创作 · 超级编导：调上游平台 /ai-video/script-generate（按创作方向预设 + 参考图 + 语言/时长生成完整脚本）。"""
     payload = payload if isinstance(payload, dict) else {}
     prompt = _ai_text(payload, "prompt", 4000)
     ids = _ai_asset_ids(payload.get("assetIds"))
@@ -986,7 +986,7 @@ def ai_video_script(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def ai_store_analyze(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """探店视频 · AI分析：调熊猫 /store-visit-video/analyze-product（需先上传门店参考图）。"""
+    """探店视频 · AI分析：调上游平台 /store-visit-video/analyze-product（需先上传门店参考图）。"""
     payload = payload if isinstance(payload, dict) else {}
     ids = _ai_asset_ids(payload.get("assetIds"))
     if not ids:
@@ -1013,7 +1013,7 @@ def ai_store_analyze(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def ai_store_script(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """探店视频 · 生成脚本：调熊猫 /store-visit-video/script-generate。"""
+    """探店视频 · 生成脚本：调上游平台 /store-visit-video/script-generate。"""
     payload = payload if isinstance(payload, dict) else {}
     prompt = _ai_text(payload, "prompt", 6000)
     if not prompt:
@@ -1058,7 +1058,7 @@ def _ai_avatar_profile(payload: dict[str, Any]) -> dict[str, str]:
 
 
 def ai_avatar_copy(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """数字人 · 生成爆款文案：调熊猫 /digital-human/ai-generate（异步任务）。"""
+    """数字人 · 生成爆款文案：调上游平台 /digital-human/ai-generate（异步任务）。"""
     payload = payload if isinstance(payload, dict) else {}
     prof = _ai_avatar_profile(payload)
     try:
@@ -1088,7 +1088,7 @@ def ai_avatar_copy(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def ai_avatar_meta(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """数字人 · 标题标签关键词：调熊猫 /digital-human/ai-title-tags-keywords（异步任务）。"""
+    """数字人 · 标题标签关键词：调上游平台 /digital-human/ai-title-tags-keywords（异步任务）。"""
     payload = payload if isinstance(payload, dict) else {}
     source = _ai_text(payload, "sourceText", 6000)
     if not source:
@@ -1157,7 +1157,7 @@ def ai_task(user_id: str, task_id: str) -> dict[str, Any]:
 
 
 def ai_tts_voices() -> dict[str, Any]:
-    """熊猫官方音色列表（KFish 语音模型，只读）。"""
+    """官方音色列表（KFish 语音模型，只读）。"""
     now = time.time()
     cached = _AI_VOICES_CACHE.get("data")
     if cached is not None and now - float(_AI_VOICES_CACHE.get("ts") or 0) < _AI_VOICES_TTL:
@@ -1189,7 +1189,7 @@ def ai_tts_voices() -> dict[str, Any]:
 
 
 def ai_avatar_tts(user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """数字人 · 云端配音：调熊猫 /digital-human/generate-tts（KFish 语音），完成后转存为平台音频素材。"""
+    """数字人 · 云端配音：调上游平台 /digital-human/generate-tts（KFish 语音），完成后转存为平台音频素材。"""
     payload = payload if isinstance(payload, dict) else {}
     text = str(payload.get("text") or "").strip()
     if not text:
@@ -1814,7 +1814,7 @@ def admin_overview() -> dict[str, Any]:
 
 
 # ======================================================================
-# 上游账户（熊猫积分余额 / 成本单价 / 低余额预警）
+# 上游账户（平台积分余额 / 成本单价 / 低余额预警）
 # ======================================================================
 _BALANCE_TTL = 120.0
 
@@ -1837,7 +1837,7 @@ def _mask_token(tok: str) -> str:
 
 
 def _balance_now(force: bool = False) -> dict[str, Any]:
-    """查熊猫积分余额（带 120s 缓存；失败结果也缓存，避免后台页每次都等待超时）。"""
+    """查平台积分余额（带 120s 缓存；失败结果也缓存，避免后台页每次都等待超时）。"""
     now = time.time()
     if not force:
         raw = store.get_setting("upstream_balance_cache", "")
@@ -1855,11 +1855,11 @@ def _balance_now(force: bool = False) -> dict[str, Any]:
     else:
         tok = store.get_setting("panda_session_token", "").strip()
         if not tok:
-            res = {"ok": False, "points": None, "fetchedAt": "", "error": "未配置熊猫网页登录令牌", "code": "no_token"}
+            res = {"ok": False, "points": None, "fetchedAt": "", "error": "未配置上游网页登录令牌", "code": "no_token"}
         elif tok.lower().startswith(("sk_", "sk-", "bearer sk_", "bearer sk-")):
             res = {
                 "ok": False, "points": None, "fetchedAt": store.now_iso(),
-                "error": "当前保存的是熊猫 API Key（sk_ 开头），只能用于生成、不能查余额；请在 ggai.quantv.com 登录后复制 localStorage 里的 token（eyJ 开头）粘贴到「余额查询令牌」",
+                "error": "当前保存的是上游 API Key（sk_ 开头），只能用于生成、不能查余额；请在 ggai.quantv.com 登录后复制 localStorage 里的 token（eyJ 开头）粘贴到「余额查询令牌」",
                 "code": "wrong_token",
             }
         else:
@@ -1940,7 +1940,7 @@ def admin_save_upstream_account(data: dict[str, Any]) -> dict[str, Any]:
         if tok.lower().startswith("bearer "):
             tok = tok[7:].strip()
         if tok.lower().startswith(("sk_", "sk-")):
-            raise PlatformError(400, "这是熊猫 API Key（sk_ 开头），只能用于生成、不能查余额；请填网页登录后的 token（eyJ 开头，在 ggai.quantv.com 登录后从 localStorage 的 token 复制）")
+            raise PlatformError(400, "这是上游 API Key（sk_ 开头），只能用于生成、不能查余额；请填网页登录后的 token（eyJ 开头，在 ggai.quantv.com 登录后从 localStorage 的 token 复制）")
         if len(tok) < 20:
             raise PlatformError(400, "登录令牌看起来不完整，请粘贴完整令牌")
         store.set_setting("panda_session_token", tok)
@@ -2397,7 +2397,7 @@ def admin_add_upstream_key(api_key: str, label: str = "", priority: int = 100) -
     store.ensure_db()
     key = str(api_key or "").strip()
     if len(key) < 12:
-        raise PlatformError(400, "请填写有效的熊猫平台 Key")
+        raise PlatformError(400, "请填写有效的上游平台 Key")
     with store.tx() as conn:
         cur = conn.execute(
             "INSERT INTO upstream_keys(provider,label,api_key,status,priority,created_at) VALUES('panda',?,?,'active',?,?)",

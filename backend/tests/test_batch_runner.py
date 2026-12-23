@@ -156,6 +156,27 @@ def test_first_comment_requires_reviewed_list(env, monkeypatch):
     assert len(posts) == 1 and posts[0][1].startswith("https://www.douyin.com/video/")
 
 
+def test_first_comment_follow_toggle_dispatches_follow(env, monkeypatch):
+    calls = []
+    _patch_shell(monkeypatch, calls)
+    cfg = _cfg(type="profile_first_comment", profileCommentUseAi=False,
+               commentTemplate="很棒，支持一下！", enableProfileFirstFollow=True,
+               profileFirstFollowPercent=100)
+    out = batch_follow.start_batch(env["db"], {"leads": _leads(1), "config": cfg})
+    _wait(env["db"], out["runId"])
+    assert [c[0] for c in calls].count("follow-user") == 1
+
+
+def test_first_comment_can_follow_user_without_works(env, monkeypatch):
+    calls = []
+    _patch_shell(monkeypatch, calls, works=0)
+    cfg = _cfg(type="profile_first_comment", enableProfileFirstComment=False,
+               enableProfileFirstFollow=True, profileFirstNoWorksFollowPercent=100)
+    out = batch_follow.start_batch(env["db"], {"leads": _leads(1), "config": cfg})
+    _wait(env["db"], out["runId"])
+    assert [c[0] for c in calls] == ["follow-user"]
+
+
 def test_launch_blocked_when_shell_offline(env, monkeypatch):
     monkeypatch.setattr(browser, "shell_available", lambda: False)
     out = batch_follow.start_batch(env["db"], {"leads": _leads(1), "config": _cfg()})

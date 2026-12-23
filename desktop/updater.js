@@ -259,7 +259,25 @@ function createUpdater(ctx) {
     if (checkingPromise) return checkingPromise;
     const p = (async () => {
       const manifest = await fetchManifest();
-      const update = normalizeManifest(manifest);
+      let effective = manifest;
+      // 发布端 build_patch.py 默认把 latest.json 写成 {kind:"patch", url:".../patch.json"}，
+      // 真正的 files 清单在 url 指向的 patch.json 里；需二次拉取，否则会回退全量并
+      // 把 patch.json 误当成 .exe 下载（表现为点「立即更新」后软件退出且无安装界面）。
+      if (patchUpdater && String(manifest.kind || "").trim().toLowerCase() === "patch"
+          && !Array.isArray(manifest.files) && manifest.url) {
+        const detailUrl = String(manifest.url).trim();
+        const text = String(await getText(detailUrl, CHECK_TIMEOUT_MS))
+          .replace(/^\uFEFF/, "").trim();
+        const detail = JSON.parse(text);
+        if (!detail || typeof detail !== "object") throw new Error("invalid patch manifest json");
+        effective = Object.assign({}, detail, {
+          version: manifest.version,
+          notes: manifest.notes || detail.notes,
+          force: Boolean(manifest.force || detail.force),
+          kind: "patch",
+        });
+      }
+      const update = normalizeManifest(effective);
       if (!isNewer(update.version, appVersion())) return { hasUpdate: false };
       pending = update;
       return update;
@@ -408,6 +426,9 @@ function createUpdater(ctx) {
     if (total > 0 && downloaded !== total) {
       throw new Error("安装包下载不完整，请重新下载");
     }
+    if (/\.exe$/i.test(tmpPath) && !isValidInstaller(tmpPath)) {
+      throw new Error("下载内容不是有效的 Windows 安装程序，已取消安装");
+    }
     return { downloaded: downloaded, total: total, sha256: digest };
   }
 
@@ -501,6 +522,8 @@ function createUpdater(ctx) {
 
   function existingLastPath() {
     const p = String(state.lastDownloadPath || "");
+    // 忽略旧版留在 userData/updates 的历史安装包，避免跨目录安装被 isInsideUpdates 拒绝。
+    if (!isInsideUpdates(p)) return "";
     try { return p && fs.existsSync(p) ? p : ""; } catch (_) { return ""; }
   }
 
@@ -511,12 +534,38 @@ function createUpdater(ctx) {
     } catch (_) { return false; }
   }
 
+  // 必须是真正的 Windows PE 安装程序（MZ 头 + 合理体积），防止把错误页面/JSON 当 exe 执行。
+  function isValidInstaller(file) {
+    try {
+      const st = fs.statSync(file);
+      if (!st.isFile() || st.size < 1024 * 1024) return false;
+      const fd = fs.openSync(file, "r");
+      try {
+        const head = Buffer.alloc(2);
+        fs.readSync(fd, head, 0, 2, 0);
+        return head[0] === 0x4D && head[1] === 0x5A;
+      } finally { fs.closeSync(fd); }
+    } catch (_) { return false; }
+  }
+
   function launchInstaller(exe) {
     try {
+      if (!isValidInstaller(exe)) {
+        log("launch installer aborted: not a valid PE installer", exe);
+        return;
+      }
+      const startedAt = Date.now();
       const child = spawn(exe, ["/S", "--force-run"], {
         detached: true, stdio: "ignore", windowsHide: true,
       });
       child.on("error", (e) => log("launch installer failed", (e && e.message) || e));
+      // 安装器秒退说明升级没有真正开始，重新拉起壳，避免用户桌面只剩空白。
+      child.on("exit", (code) => {
+        if (Date.now() - startedAt < 3000 && code !== 0) {
+          log("installer exited too early, relaunch shell", code);
+          try { app.relaunch(); } catch (_) {}
+        }
+      });
       child.unref();
       log("installer launched", exe);
     } catch (e) {
@@ -556,6 +605,9 @@ function createUpdater(ctx) {
     if (!exe) return { success: false, msg: "未找到已下载的安装包，请重新下载更新" };
     if (!isInsideUpdates(exe) || !/\.exe$/i.test(exe)) {
       return { success: false, msg: "安装包路径异常，已取消安装" };
+    }
+    if (!isValidInstaller(exe)) {
+      return { success: false, msg: "安装包文件异常，请重新下载更新" };
     }
     pendingInstaller = exe;
     log("exit to install update", exe);

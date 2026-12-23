@@ -92,7 +92,9 @@ function probeServer(timeout = 2500) {
     };
     try {
       const mod = IS_HTTPS ? https : http;
-      const req = mod.get(BASE + "/api/platform/config", { timeout }, (res) => {
+      // 网关可能要求 Basic Auth，/api/platform/config 在未授权时有时会一直等待。
+      // 后台页面入口会立即返回 200/401，都能准确表示服务器已可连接。
+      const req = mod.get(ADMIN_URL, { timeout }, (res) => {
         res.resume();
         // 401（需要网关 Basic Auth）也说明域名/网关是通的
         finish(!!res.statusCode && res.statusCode < 500);

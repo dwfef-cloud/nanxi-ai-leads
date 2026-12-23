@@ -19,6 +19,68 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from app.execution.rules import classify
+
+# 意向相关字段的本地规则补充（不调用模型，零成本；与 rules.classify 同一口径）
+_POSITIVE_WORDS = ("有用", "干货", "收藏", "学到了", "谢谢", "感谢", "不错", "厉害",
+                   "支持", "点赞", "分享", "讲得", "明白了", "受教")
+_NEGATIVE_WORDS = ("骗", "割韭菜", "垃圾", "坑", "差评", "失望", "举报", "投诉",
+                   "退钱", "智商税", "没用", "忽悠")
+_CONTACT_WORDS = ("加微", "加v", "微信", "vx", "v信", "私聊", "私信", "联系我",
+                  "二维码", "主页")
+_HIGH_RISK_WORDS = ("外挂", "脚本", "破解", "刷单", "博彩", "色情", "代刷")
+_NEED_BY_CATEGORY = {
+    "咨询": "咨询合作/价格，需优先跟进",
+    "求带": "想学习/求带，可引导了解服务",
+    "副业": "关注副业/变现机会",
+    "兴趣": "表达兴趣/认可内容，可进一步了解需求",
+    "闲聊": "泛泛互动，暂无明确需求",
+    "其他": "泛泛互动，暂无明确需求",
+}
+
+
+def intent_fields(text: str) -> dict[str, Any]:
+    """按规则给一条评论补齐意向字段：评分/等级/标签/匹配词/分类/情感/风险/需求。
+
+    线索库「意向筛选」按 intent_level（A/B/C/S）过滤，这里保证每条采集回来的
+    评论都带齐这些字段，而不是留空等人工或 AI 分析。
+    """
+    verdict = classify(text)
+    if verdict.is_noise:
+        return {
+            "score": 0, "intent_level": "C", "intent": "low",
+            "tags": ["其他"], "matched_keywords": [],
+            "intent_category": "其他", "sentiment": "neutral", "risk_level": "low",
+            "customer_need": "无明确需求（短评/无有效内容）",
+        }
+    score = int(verdict.base_score)
+    level = "A" if score >= 75 else "B" if score >= 55 else "C"
+    intent = "high" if score >= 75 else "mid" if score >= 55 else "low"
+    tags = list(verdict.tags) or ["其他"]
+    category = tags[0]
+    if category == "其他":
+        # 规则词典没归类的：按分数归档，避免有分却显示「其他」
+        category = "咨询" if score >= 75 else "兴趣" if score >= 55 else "闲聊"
+    low = text.lower()
+    if any(w in low for w in _NEGATIVE_WORDS):
+        sentiment = "negative"
+    elif any(w in low for w in _POSITIVE_WORDS) or category in ("咨询", "求带"):
+        sentiment = "positive"
+    else:
+        sentiment = "neutral"
+    if any(w in low for w in _HIGH_RISK_WORDS):
+        risk = "high"
+    elif any(w in low for w in _CONTACT_WORDS):
+        risk = "medium"
+    else:
+        risk = "low"
+    return {
+        "score": score, "intent_level": level, "intent": intent,
+        "tags": tags, "matched_keywords": list(verdict.matched_terms),
+        "intent_category": category, "sentiment": sentiment, "risk_level": risk,
+        "customer_need": _NEED_BY_CATEGORY.get(category, "泛泛互动，暂无明确需求"),
+    }
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -62,20 +124,50 @@ def ingest_comments(db_path, comments: list[dict], keyword: str,
         return {"inserted": 0, "duplicated": 0, "skipped": 0}
     con = sqlite3.connect(str(db_path), timeout=15)
     try:
+        # 旧库可能没有 insight_json 列（运行库已有，这里兜底懒迁移）：作品数等展示态字段统一放这里
+        lead_cols = {r[1] for r in con.execute("PRAGMA table_info(leads)")}
+        if lead_cols and "insight_json" not in lead_cols:
+            con.execute("ALTER TABLE leads ADD COLUMN insight_json TEXT NOT NULL DEFAULT '{}'")
         for c in items:
             text = str(c.get("text") or "").strip()
             if not text:
                 skipped += 1
                 continue
             lid = _lead_id(c)
-            if con.execute("SELECT 1 FROM leads WHERE id=?", (lid,)).fetchone():
+            works = c.get("worksCount")
+            try:
+                works_num = int(works) if works is not None and str(works).strip() != "" else None
+            except (TypeError, ValueError):
+                works_num = None
+            if works_num is not None and works_num < 0:
+                works_num = None
+            insight_json = json.dumps({"worksCount": works_num}, ensure_ascii=False) if works_num is not None else "{}"
+            existing = con.execute("SELECT insight_json FROM leads WHERE id=?", (lid,)).fetchone()
+            if existing:
                 dupe += 1
+                # 已存在的线索没作品数：本次采到就补写进 insight_json，不动其它字段
+                if works_num is not None:
+                    try:
+                        cur_insight = json.loads(existing[0] or "{}")
+                    except (TypeError, ValueError):
+                        cur_insight = {}
+                    if not isinstance(cur_insight, dict):
+                        cur_insight = {}
+                    if cur_insight.get("worksCount") is None and cur_insight.get("works_count") is None:
+                        cur_insight["worksCount"] = works_num
+                        con.execute("UPDATE leads SET insight_json=?, updated_at=? WHERE id=?",
+                                    (json.dumps(cur_insight, ensure_ascii=False), _now(), lid))
                 continue
+            published = str(c.get("publishedText") or "").strip()
+            comment_time = published.split("·", 1)[0].strip()[:30] if published else ""
+            intent = intent_fields(text)
             con.execute(
                 "INSERT INTO leads(id, nickname, comment, source_keyword, source, "
                 "source_task_id, source_url, video, video_id, comment_id, comment_user_id, "
-                "account, note, region, status, created_at, updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'collected',?,?)",
+                "comment_time, account, note, region, score, intent_level, intent, tags, "
+                "matched_keywords, intent_category, sentiment, risk_level, customer_need, "
+                "insight_json, status, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'collected',?,?)",
                 (lid,
                  str(c.get("nickname") or "未知用户")[:60],
                  text[:500],
@@ -87,9 +179,20 @@ def ingest_comments(db_path, comments: list[dict], keyword: str,
                  str(c.get("videoId") or "")[:80],
                  str(c.get("commentId") or "")[:80],
                  str(c.get("userId") or "")[:80],
+                 comment_time,
                  str(account or ""),
-                 ("平台显示时间：" + str(c["publishedText"])[:60]) if c.get("publishedText") else "",
-                 str(c.get("publishedText") or "").split("·", 1)[1][:30] if "·" in str(c.get("publishedText") or "") else "",
+                 ("平台显示时间：" + published[:60]) if published else "",
+                 published.split("·", 1)[1].strip()[:30] if "·" in published else "",
+                 int(intent["score"]),
+                 intent["intent_level"],
+                 intent["intent"],
+                 json.dumps(intent["tags"], ensure_ascii=False),
+                 json.dumps(intent["matched_keywords"], ensure_ascii=False),
+                 intent["intent_category"],
+                 intent["sentiment"],
+                 intent["risk_level"],
+                 intent["customer_need"],
+                 insight_json,
                  _now(), _now()),
             )
             inserted += 1

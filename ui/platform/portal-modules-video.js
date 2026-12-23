@@ -133,7 +133,7 @@
         '</div>' +
         '<button type="button" class="mx-gen" data-mgen="video">' +
           '<span class="mx-gen-lbl">✨ 立即生成视频</span><span class="q" data-mq="video">计算价格中…</span>' +
-          '<span class="help" title="按平台计费规则扣费，生成失败自动退回">?</span>' +
+          '<span class="help" title="生成失败自动退回">?</span>' +
         '</button>' +
       '</div>') +
     '</div>';
@@ -163,7 +163,7 @@
         '<p>先在脚本框上方点击「＋ 选择图片」上传参考图，再在脚本里用 @图片1 引用，模型会把对应素材带入画面。</p>' +
         '<p style="margin-top:6px">参考图最多 6 张，超出后需先移除再上传。</p></div>' +
       '<div class="ex-tip"><div class="ti">💡</div><h4>选模型与视频设置</h4>' +
-        '<p>底部左侧切换模型；右侧「视频设置」可改画面比例、视频时长、分辨率等参数，价格会随参数自动重算。</p>' +
+        '<p>底部左侧切换模型；右侧「视频设置」可改画面比例、视频时长、分辨率等参数。</p>' +
         '<p style="margin-top:6px">折扣与余额变动可在右上角「账户与充值」查看。</p></div>' +
     '</div>';
   }
@@ -315,7 +315,7 @@
           '<div class="presets">' + presets + '</div>' +
         '</div>'
       : "";
-    var costTxt = e.sdBusy ? "生成中..." : (e.sdCost !== null && e.sdCost !== undefined ? "已消耗 " + P.money(e.sdCost) : "按平台价目扣费");
+    var costTxt = "";
     return '<div class="vd-sd" data-vd-sd>' +
       '<div class="vd-sd-scroll">' + body + '</div>' +
       '<button type="button" class="vd-sd-exit" data-vd-sd-exit>退出编导</button>' +

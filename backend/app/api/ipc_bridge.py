@@ -229,7 +229,48 @@ _INTENT_LABEL = {
 }
 
 
-def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None) -> dict:
+def _batch_follow_last(keys: list[Any]) -> dict[str, dict]:
+    """批量跟进结果表 → {lead_id: 最新一条结果}。
+
+    batch_follow_items.lead_id 历史上有两种口径：老数据写的是用户 sec_uid
+    （= leads.comment_user_id），新数据写的是 leads.id；调用方把两个键都传进来。
+    """
+    wanted = sorted({str(k).strip() for k in keys if str(k or "").strip()})
+    if not wanted or not _table_exists("batch_follow_items"):
+        return {}
+    out: dict[str, dict] = {}
+    for i in range(0, len(wanted), 400):
+        chunk = wanted[i:i + 400]
+        ph = ",".join("?" * len(chunk))
+        rows = _rows(
+            "SELECT lead_id, status, action, reason, created_ms FROM batch_follow_items "
+            f"WHERE lead_id IN ({ph}) ORDER BY created_ms DESC, id DESC",
+            tuple(chunk),
+        )
+        for r in rows:
+            key = str(r.get("lead_id") or "")
+            if not key or key in out:
+                continue
+            st = str(r.get("status") or "")
+            out[key] = {
+                "status": "success" if st == "success" else "failed",
+                "rawStatus": st,
+                "action": str(r.get("action") or ""),
+                "message": str(r.get("reason") or "")[:200],
+                "at": int(r.get("created_ms") or 0),
+            }
+    return out
+
+
+def _batch_result_for(row: Mapping, cache: Mapping[str, dict] | None = None) -> dict | None:
+    keys = [str(row.get("id") or ""), str(row.get("comment_user_id") or "")]
+    found = cache if cache is not None else _batch_follow_last(keys)
+    cands = [found[k] for k in keys if k and k in found]
+    return max(cands, key=lambda x: x.get("at") or 0) if cands else None
+
+
+def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None,
+                 batch: Mapping[str, Any] | None = None) -> dict:
     """leads 表 -> 线索库页最小展示集。禁止带回任何平台 uid。
 
     counts 为该线索的真实触达次数（app.execution.touch_stats）；未传时全 0，
@@ -263,11 +304,31 @@ def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None) -> dict:
         "note": row.get("note") or "",
         "timeText": str(row.get("note") or "").removeprefix("平台显示时间："),
     }
+    if batch is None:
+        batch = _batch_result_for(row)
+    if batch:
+        item["lastBatchFollowResult"] = {
+            "status": batch.get("status") or "failed",
+            "rawStatus": batch.get("rawStatus") or "",
+            "action": batch.get("action") or "",
+            "message": batch.get("message") or "",
+            "at": int(batch.get("at") or 0),
+        }
+        if batch.get("rawStatus") == "success" and batch.get("at"):
+            item["lastTouchAt"] = int(batch["at"])
     try:
         insight = json.loads(row.get("insight_json") or "{}")
         analysis = insight.get("aiIntentAnalysis") if isinstance(insight, dict) else None
         if isinstance(analysis, dict):
             item["aiIntentAnalysis"] = analysis
+        # 作品数：详情/页内批量跟进回写后存在 insight_json.worksCount，之前不回读列表永远是空
+        if isinstance(insight, dict):
+            raw_works = insight.get("worksCount", insight.get("works_count"))
+            if raw_works is not None and str(raw_works).strip() != "":
+                try:
+                    item["worksCount"] = max(0, int(raw_works))
+                except (TypeError, ValueError):
+                    pass
     except (TypeError, ValueError):
         pass
     # 吞评检测结论列：只有行里真的带这些列（已懒迁移）才透出，避免旧库炸键。
@@ -496,6 +557,18 @@ def _id_clause(ids: set[str], *, negate: bool = False) -> tuple[str, list] | Non
     return clause, ordered
 
 
+def _touch_id_clause(ids: set[str], *, negate: bool = False) -> tuple[str, list] | None:
+    """触达账本里的 lead 键同时兼容 leads.id 与用户 sec_uid（comment_user_id）。"""
+    if not ids:
+        return None
+    if len(ids) > _TOUCH_ID_CAP:
+        return None
+    ordered = sorted(ids)
+    ph = ",".join("?" * len(ordered))
+    op = "NOT IN" if negate else "IN"
+    return f"(id {op} ({ph}) OR comment_user_id {op} ({ph}))", ordered + ordered
+
+
 def _leads_where(filters: Mapping) -> tuple[list[str], list, list[str]]:
     """把前端 filters 结构翻成 SQL 条件。返回 (条件, 参数, 被忽略的维度说明)。"""
     where: list[str] = []
@@ -560,7 +633,7 @@ def _leads_where(filters: Mapping) -> tuple[list[str], list, list[str]]:
     touch_types = _as_list(filters.get("touchTypes"))
     if touch_types:
         hit = _touch_ledger().ids_with(touch_types)
-        clause = _id_clause(hit)
+        clause = _touch_id_clause(hit)
         if clause:
             where.append(clause[0])
             params += clause[1]
@@ -577,7 +650,7 @@ def _leads_where(filters: Mapping) -> tuple[list[str], list, list[str]]:
     if follow_status:
         followed = _touch_ledger().ids_with(["follow"])
         wants_followed = follow_status == "已关注" or follow_status.lower() in {"followed", "true"}
-        clause = _id_clause(followed, negate=not wants_followed)
+        clause = _touch_id_clause(followed, negate=not wants_followed)
         if wants_followed:
             if clause:
                 where.append(clause[0])
@@ -603,9 +676,21 @@ def _leads_where(filters: Mapping) -> tuple[list[str], list, list[str]]:
 
 
 def _public_rows(rows: list[Mapping]) -> list[dict]:
-    """行 -> 展示集，并一次性批量取触达次数（避免逐条查库的 N+1）。"""
-    touches = _touch_ledger().per_lead([r.get("id") for r in rows])
-    return [_lead_public(r, touches.get(str(r.get("id")))) for r in rows]
+    """行 -> 展示集，并一次性批量取触达次数/批量跟进结果（避免逐条查库的 N+1）。"""
+    keys: set[str] = set()
+    for r in rows:
+        for k in (r.get("id"), r.get("comment_user_id")):
+            if str(k or "").strip():
+                keys.add(str(k).strip())
+    touches = _touch_ledger().per_lead(keys)
+    batch = _batch_follow_last(list(keys))
+    out: list[dict] = []
+    for r in rows:
+        own = touches.get(str(r.get("id") or "")) or {}
+        alt = touches.get(str(r.get("comment_user_id") or "")) or {}
+        counts = own if sum(own.values()) else alt or own
+        out.append(_lead_public(r, counts, _batch_result_for(r, batch)))
+    return out
 
 
 def _leads_page(args: dict) -> dict:
@@ -668,6 +753,14 @@ def _leads_for_batch(args: dict) -> dict:
     limit = min(50000, max(1, int(args.get("limit") or 50000)))
     filters = args.get("filters") if isinstance(args.get("filters"), Mapping) else {}
     where, params, _ = _leads_where(filters)
+    # 批量跟进必须有可核对的抖音用户 UID。视频作者、只有作品链接的线索
+    # 不能直接执行关注/私信/首作互动，提前排除，避免启动后整批变成跳过。
+    # 兼容尚未完成迁移的旧库，旧表没有该列时交给后续入口返回明确原因。
+    if "comment_user_id" in _table_columns("leads"):
+        identity_parts = ["TRIM(COALESCE(comment_user_id,'')) <> ''"]
+        if "external_id" in _table_columns("leads"):
+            identity_parts.append("TRIM(COALESCE(external_id,'')) <> ''")
+        where.append("(" + " OR ".join(identity_parts) + ")")
     if _scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='batch_follow_items'"
     ):
@@ -3709,10 +3802,14 @@ def _set_ui_zoom(payload: Any) -> int:
     return int(app_settings.update(uiZoomFactor=value)["uiZoomFactor"])
 
 
-def _set_all_views_muted(payload: Any) -> dict:
+def _get_all_views_muted(_: dict) -> bool:
+    return bool(app_settings.get("allViewsMuted"))
+
+
+def _set_all_views_muted(payload: Any) -> bool:
     value = _as_bool(_setting_raw(payload), bool(app_settings.get("allViewsMuted")))
     app_settings.update(allViewsMuted=value)
-    return {"success": True, "muted": value}
+    return value
 
 
 def _shell_task(action: str, timeout: float = 8.0, **extra) -> dict | None:
@@ -5893,6 +5990,7 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "get-hardware-acceleration": _get_hardware_accel,
     "set-hardware-acceleration": _set_hardware_accel,
     "get-auto-cache-cleanup": _get_auto_cache_cleanup,
+    "get-all-views-muted": _get_all_views_muted,
     "set-auto-cache-cleanup": _set_auto_cache_cleanup,
     "set-all-views-muted": _set_all_views_muted,
     "clear-cache": _clear_cache,

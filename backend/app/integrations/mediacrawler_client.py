@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-DEFAULT_ROOT = Path(r"D:\24\MediaCrawler-main (1)\MediaCrawler-main")
+DEFAULT_ROOT = Path(r"D:\workbuddy\3、获客系统\获客系统开发\_vendor\MediaCrawler-20261222\MediaCrawler")
 
 
 class MediaCrawlerUnavailable(RuntimeError):

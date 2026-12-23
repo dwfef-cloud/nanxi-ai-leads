@@ -1,0 +1,561 @@
+"""线索采集 · MediaCrawler 源码引擎。
+
+界面「线索采集」统一链接到本仓库自带的 MediaCrawler 源码
+（_vendor/MediaCrawler-20261222/MediaCrawler），通过它自己的
+WebUI API（127.0.0.1:8080）启动抖音搜索/评论采集，再把产出
+按任务里的「官方搜索筛选 / 视频本地过滤 / 评论区筛选」逐条过滤后
+交给 runners 入库。
+
+为什么不走桌面壳浏览器指令：
+  - 抖音搜索页的 DOM 与筛选项随时改版，「还未看过」等筛选项找不到就整轮失败；
+  - MediaCrawler 自带请求签名与评论翻页，登录态由壳当前账号分区实时导出；
+  - 所有筛选条件在产出数据上做确定性过滤，结果与页面配置严格一致。
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+# 与 app/services/crawl_service.py 同源的源码定位顺序
+_CANDIDATES = (
+    Path(r"D:\workbuddy\3、获客系统\获客系统开发\_vendor\MediaCrawler-20261222\MediaCrawler"),
+    Path(__file__).resolve().parents[4] / "_vendor" / "MediaCrawler-20261222" / "MediaCrawler",
+    Path.cwd() / "_vendor" / "MediaCrawler-20261222" / "MediaCrawler",
+)
+_PROC: subprocess.Popen | None = None
+_OPENER = build_opener(ProxyHandler({}))  # 本机 8080 必须直连，禁止走系统代理
+
+
+def root() -> Path:
+    configured = os.getenv("MEDIA_CRAWLER_ROOT", "").strip()
+    if configured:
+        return Path(configured)
+    for candidate in _CANDIDATES:
+        if (candidate / "api" / "main.py").is_file():
+            return candidate
+    return _CANDIDATES[0]
+
+
+def api_url() -> str:
+    return os.getenv("MEDIA_CRAWLER_API_URL", "http://127.0.0.1:8080").rstrip("/")
+
+
+def _request(method: str, path: str, payload: dict | None = None, timeout: float = 10.0) -> dict:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    req = Request(
+        api_url() + path, data=data, method=method,
+        headers={"Content-Type": "application/json"} if data else {},
+    )
+    with _OPENER.open(req, timeout=timeout) as resp:
+        body = resp.read().decode("utf-8", errors="replace")
+    return json.loads(body) if body else {}
+
+
+def healthy() -> bool:
+    try:
+        return _request("GET", "/api/health", timeout=1.5).get("status") == "ok"
+    except Exception:
+        return False
+
+
+def ensure_service(log: Callable[[str, str], None] | None = None) -> bool:
+    """确保 MediaCrawler WebUI API 在跑；没跑就用它自带的 venv 拉起。"""
+    global _PROC
+    if healthy():
+        return True
+    src = root()
+    venv_py = src / ".venv" / "Scripts" / "python.exe"
+    if not (src / "api" / "main.py").is_file():
+        if log:
+            log(f"MediaCrawler 源码不存在：{src}", "error")
+        return False
+    if not venv_py.is_file():
+        if log:
+            log(f"MediaCrawler 虚拟环境未就绪：{venv_py}", "error")
+        return False
+    if log:
+        log(f"启动 MediaCrawler 源码服务：{src.name}（127.0.0.1:8080）")
+    try:
+        _PROC = subprocess.Popen(
+            [str(venv_py), "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", "8080"],
+            cwd=str(src),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
+        )
+    except Exception as exc:
+        if log:
+            log(f"MediaCrawler 服务启动失败：{exc}", "error")
+        return False
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if healthy():
+            return True
+        time.sleep(0.5)
+    if log:
+        log("MediaCrawler 服务 20 秒内未就绪", "error")
+    return False
+
+
+def stop_service() -> None:
+    global _PROC
+    if _PROC and _PROC.poll() is None:
+        _PROC.terminate()
+    _PROC = None
+
+
+def live_cookie_string(db_path, account_id: str) -> str:
+    """从当前账号的桌面壳分区实时导出 CK，供 MediaCrawler Cookie 登录复用。"""
+    from app.api import cookie_session
+
+    live = cookie_session._shell("read-cookies", timeout=25.0, accountId=str(account_id))
+    cookies, _err = cookie_session.parse_cookie_text((live or {}).get("cookieText") or "")
+    if not cookies:
+        cookies = cookie_session.load_snapshot(db_path, str(account_id))
+    return cookie_session.build_cookie_string(cookies)
+
+
+def _str_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        parts = [str(x) for x in raw]
+    else:
+        parts = str(raw).replace("\n", ",").replace("，", ",").replace(";", ",").replace("；", ",").split(",")
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _int(raw: Any, default: int = 0) -> int:
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _outputs_dir() -> Path:
+    return root() / "data" / "douyin" / "json"
+
+
+def _snapshot_outputs() -> dict[str, float]:
+    d = _outputs_dir()
+    if not d.is_dir():
+        return {}
+    return {str(p): p.stat().st_mtime for p in d.glob("*.json*")}
+
+
+def _read_json_file(path: Path) -> list[dict]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return []
+    if path.suffix == ".jsonl":
+        rows = []
+        for line in text.splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        rows.append(obj)
+                except json.JSONDecodeError:
+                    continue
+        return rows
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(data, list):
+        return [r for r in data if isinstance(r, dict)]
+    return [data] if isinstance(data, dict) else []
+
+
+def _read_outputs(before: dict[str, float]) -> tuple[list[dict], list[dict]]:
+    """读取本次新产出的 (视频, 评论)。"""
+    videos: list[dict] = []
+    comments: list[dict] = []
+    d = _outputs_dir()
+    if not d.is_dir():
+        return videos, comments
+    for path in sorted(d.glob("*.json*")):
+        if path.stat().st_mtime <= before.get(str(path), 0):
+            continue
+        name = path.name.lower()
+        rows = _read_json_file(path)
+        if "comments" in name:
+            comments.extend(rows)
+        elif "contents" in name or "videos" in name or "awemes" in name:
+            videos.extend(rows)
+    return videos, comments
+
+
+def _duration_sec(v: dict) -> float | None:
+    """视频时长（秒）。读取 MediaCrawler 存储的 video_duration（毫秒）/duration。"""
+    for key in ("duration", "video_duration", "duration_ms"):
+        if key in v and v.get(key) not in (None, ""):
+            num = _int(v.get(key), -1)
+            if num < 0:
+                return None
+            # 抖音接口给的是毫秒（常见 > 1000）；小于 1000 视为秒
+            return num / 1000.0 if (key == "duration_ms" or num >= 1000) else float(num)
+    return None
+
+
+def _duration_hit(sec: float | None, option: str) -> bool:
+    """界面「视频时长」选项：0 不限，1 <1分钟，2 1-5分钟，3 >5分钟。"""
+    if option not in ("1", "2", "3"):
+        return True
+    if sec is None:
+        return True
+    if option == "1":
+        return sec < 60
+    if option == "2":
+        return 60 <= sec <= 300
+    return sec > 300
+
+
+def filter_videos(videos: list[dict], cfg: dict,
+                  log: Callable[[str, str], None] | None = None) -> list[dict]:
+    """落实「官方搜索筛选」与「视频本地过滤」中可由产出数据判定的条件。"""
+    include_title = _str_list(cfg.get("includeTitleKeywords"))
+    exclude_title = _str_list(cfg.get("excludeTitleKeywords"))
+    exclude_authors = _str_list(cfg.get("excludeAuthorAccounts"))
+    min_like = _int(cfg.get("minVideoLike"))
+    min_comment = _int(cfg.get("minVideoComment"))
+    min_collect = _int(cfg.get("minVideoCollect"))
+    min_share = _int(cfg.get("minVideoShare"))
+    local_duration = str(cfg.get("localVideoDuration") or "0").strip()
+    search_duration = str(cfg.get("searchDuration") or "0").strip()
+    search_format = str(cfg.get("searchFormat") or "0").strip()
+    publish_days = _int(cfg.get("videoPublishWithinDays"))
+    search_publish = str(cfg.get("searchPublishTime") or "0").strip()
+    publish_days = max(publish_days, {"1": 1, "2": 7, "3": 180}.get(search_publish, 0))
+    now = time.time()
+    out: list[dict] = []
+    reasons: dict[str, int] = {}
+    for v in videos:
+        title = str(v.get("title") or v.get("desc") or "")
+        author = str(v.get("nickname") or "")
+        if include_title and not any(x in title for x in include_title):
+            reasons["标题未命中"] = reasons.get("标题未命中", 0) + 1
+            continue
+        if exclude_title and any(x in title for x in exclude_title):
+            reasons["标题排除"] = reasons.get("标题排除", 0) + 1
+            continue
+        # 界面说明：默认全字匹配，支持 * 通配符（如「医生*」），不做子串模糊匹配
+        if exclude_authors and any(fnmatch.fnmatchcase(author, x) for x in exclude_authors):
+            reasons["作者排除"] = reasons.get("作者排除", 0) + 1
+            continue
+        if min_like and _int(v.get("liked_count")) < min_like:
+            reasons["点赞不足"] = reasons.get("点赞不足", 0) + 1
+            continue
+        if min_comment and _int(v.get("comment_count")) < min_comment:
+            reasons["评论数不足"] = reasons.get("评论数不足", 0) + 1
+            continue
+        if min_collect and _int(v.get("collected_count")) < min_collect:
+            reasons["收藏不足"] = reasons.get("收藏不足", 0) + 1
+            continue
+        if min_share and _int(v.get("share_count")) < min_share:
+            reasons["转发不足"] = reasons.get("转发不足", 0) + 1
+            continue
+        if publish_days > 0:
+            created = _int(v.get("create_time"))
+            if created > 1_000_000_000_000:
+                created //= 1000
+            if created and now - created > publish_days * 86400:
+                reasons["发布时间超窗"] = reasons.get("发布时间超窗", 0) + 1
+                continue
+        # 内容形式：1 视频，2 图文（抖音图文 aweme_type=68）
+        if search_format in ("1", "2"):
+            is_note = str(v.get("aweme_type") or "") in ("68", "150", "152")
+            if search_format == "1" and is_note:
+                reasons["内容形式不符"] = reasons.get("内容形式不符", 0) + 1
+                continue
+            if search_format == "2" and not is_note:
+                reasons["内容形式不符"] = reasons.get("内容形式不符", 0) + 1
+                continue
+        sec = _duration_sec(v)
+        if not _duration_hit(sec, local_duration) or not _duration_hit(sec, search_duration):
+            reasons["时长不符"] = reasons.get("时长不符", 0) + 1
+            continue
+        out.append(v)
+    if log and (local_duration != "0" or search_duration != "0"):
+        if not any(_duration_sec(v) is not None for v in videos):
+            log("视频时长筛选已配置，但本次产出无视频时长值，时长筛选无法生效", "warning")
+    # 排序方式：0 综合排序（保持 MediaCrawler 原序）、1 最新发布、2 最多点赞
+    sort = str(cfg.get("searchSort") or "0").strip()
+    if sort == "1":
+        out.sort(key=lambda v: _int(v.get("create_time")), reverse=True)
+    elif sort == "2":
+        out.sort(key=lambda v: _int(v.get("liked_count")), reverse=True)
+    if reasons and log:
+        log("视频本地过滤：" + "，".join(f"{k} {n} 条" for k, n in reasons.items()))
+    if log and str(cfg.get("searchScope") or "0") == "3":
+        log("搜索范围「还未看过」：按本任务已读视频去重表执行")
+    return out
+
+
+_COMMENT_TIME_MINUTES = {"1d": 24 * 60, "3d": 3 * 24 * 60, "1w": 7 * 24 * 60, "1mo": 30 * 24 * 60}
+_IP_KEYS = ("ip_location", "ipLocation", "ip_label", "region")
+_REGION_SUFFIXES = ("特别行政区", "壮族自治区", "回族自治区", "维吾尔自治区", "自治区", "省", "市")
+
+
+def _norm_region(raw: Any) -> str:
+    """省份名归一：去掉「IP属地：」前缀与 省/市/自治区/特别行政区 后缀。"""
+    x = str(raw or "").strip()
+    for prefix in ("IP属地：", "IP属地:", "IP属地"):
+        if x.startswith(prefix):
+            x = x[len(prefix):].strip()
+            break
+    for suf in _REGION_SUFFIXES:
+        if x.endswith(suf) and len(x) > len(suf):
+            x = x[:-len(suf)]
+            break
+    return x
+
+
+def _province_hit(loc: Any, regions: list[str]) -> bool:
+    """评论 IP 属地按省级比较（抖音只返回省级）。"""
+    nloc = _norm_region(loc)
+    if not nloc:
+        return False
+    for r in regions:
+        nr = _norm_region(r)
+        if nr and (nr == nloc or nr in nloc or nloc in nr):
+            return True
+    return False
+
+
+def _comment_window_minutes(cfg: dict) -> int:
+    """评论时间：组合预设（全部/1天内/3天内/1周内/1个月内/自定义）+ 分钟数。
+
+    前端保存时会把预设折算成 commentWindowMinutes；这里再做一次预设兜底，
+    兼容只存了 commentTimePreset 的历史配置。
+    """
+    preset = str(cfg.get("commentTimePreset") or "").strip()
+    minutes = _int(cfg.get("commentWindowMinutes"))
+    if minutes > 0:
+        return minutes
+    if preset == "custom":
+        return minutes if minutes > 0 else 0
+    return _COMMENT_TIME_MINUTES.get(preset, 0)
+
+
+def filter_comments(comments: list[dict], cfg: dict,
+                    log: Callable[[str, str], None] | None = None) -> list[dict]:
+    """落实「评论区筛选」：关键词、昵称通配、IP 属地、时间窗、每视频前 N 条。"""
+    include_kw = _str_list(cfg.get("commentIncludeKeywords"))
+    exclude_kw = _str_list(cfg.get("commentExcludeKeywords"))
+    include_names = _str_list(cfg.get("commentIncludeNicknames"))
+    exclude_names = _str_list(cfg.get("commentExcludeNicknames"))
+    mode = str(cfg.get("commentLocationFilterMode") or "include")
+    regions = _str_list(cfg.get("commentLocationFilterRegions"))
+    window_min = _comment_window_minutes(cfg)
+    per_video = _int(cfg.get("maxCommentsPerVideo"))
+    now_ms = time.time() * 1000
+    has_location = any(str(c.get(k) or "") for c in comments for k in _IP_KEYS)
+    reasons: dict[str, int] = {}
+    out: list[dict] = []
+    for c in comments:
+        text = str(c.get("content") or c.get("text") or "")
+        name = str(c.get("nickname") or "")
+        if include_kw and not any(x in text for x in include_kw):
+            reasons["关键词未命中"] = reasons.get("关键词未命中", 0) + 1
+            continue
+        if exclude_kw and any(x in text for x in exclude_kw):
+            reasons["关键词排除"] = reasons.get("关键词排除", 0) + 1
+            continue
+        if include_names and not any(fnmatch.fnmatchcase(name, x) for x in include_names):
+            reasons["昵称未命中"] = reasons.get("昵称未命中", 0) + 1
+            continue
+        if exclude_names and any(fnmatch.fnmatchcase(name, x) for x in exclude_names):
+            reasons["昵称排除"] = reasons.get("昵称排除", 0) + 1
+            continue
+        if window_min > 0:
+            created = _int(c.get("create_time"))
+            if created:
+                if created < 1_000_000_000_000:
+                    created *= 1000
+                if now_ms - created > window_min * 60_000:
+                    reasons["时间窗外"] = reasons.get("时间窗外", 0) + 1
+                    continue
+        if regions and has_location:
+            loc = next((str(c.get(k) or "") for k in _IP_KEYS if c.get(k)), "")
+            if loc:
+                hit = _province_hit(loc, regions)
+                if (mode == "include" and not hit) or (mode == "exclude" and hit):
+                    reasons["IP属地不符"] = reasons.get("IP属地不符", 0) + 1
+                    continue
+        out.append(c)
+    if per_video > 0:
+        grouped: dict[str, int] = {}
+        trimmed: list[dict] = []
+        for c in out:
+            aid = str(c.get("aweme_id") or "")
+            count = grouped.get(aid, 0)
+            if count >= per_video:
+                reasons["单视频上限"] = reasons.get("单视频上限", 0) + 1
+                continue
+            grouped[aid] = count + 1
+            trimmed.append(c)
+        out = trimmed
+    if reasons and log:
+        log("评论区筛选：" + "，".join(f"{k} {n} 条" for k, n in reasons.items()))
+    if regions and log and not has_location:
+        log("评论 IP 属地筛选已配置，但本次产出无评论 IP 属地值，属地筛选无法生效", "warning")
+    elif regions and log:
+        log(f"评论 IP 属地筛选（省级，{('包含' if mode == 'include' else '排除')} {'、'.join(regions)}）")
+    return out
+
+
+def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict,
+                log: Callable[[str, str], None],
+                stop_check: Callable[[], bool] | None = None) -> dict:
+    """通过 MediaCrawler 源码跑一次关键词搜索 + 评论采集，返回已过滤的视频与评论。"""
+    if not ensure_service(log):
+        return {"ok": False, "error": "MediaCrawler 源码服务未就绪"}
+
+    cookie_str = live_cookie_string(ctx.db_path, ctx.account_id)
+    login_type = "cookie" if cookie_str else "qrcode"
+    if not cookie_str:
+        log("当前账号未导出 CK，MediaCrawler 将使用扫码登录", "warning")
+
+    before = _snapshot_outputs()
+    payload = {
+        "platform": "dy",
+        "login_type": login_type,
+        "crawler_type": "search",
+        "keywords": keyword,
+        "start_page": 1,
+        "enable_comments": True,
+        "enable_sub_comments": cfg.get("expandSubComments") is True,
+        "save_option": "json",
+        "headless": False,
+        "max_notes_count": min(max(video_max, 1), 60),
+        "max_comments_count": comment_limit,
+    }
+    if cookie_str:
+        payload["cookies"] = cookie_str
+
+    limit_text = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
+    log(f"MediaCrawler 下发搜索：关键词「{keyword}」，最多 {payload['max_notes_count']} 条视频，"
+        f"每条视频评论最多 {limit_text}{'（含二级评论）' if payload['enable_sub_comments'] else ''}")
+    try:
+        _request("POST", "/api/crawler/start", payload, timeout=10)
+    except Exception as exc:
+        return {"ok": False, "error": f"MediaCrawler 启动任务失败：{exc}"}
+
+    deadline = time.time() + 25 * 60
+    last_note = 0.0
+    while True:
+        if time.time() >= deadline:
+            # 别浪费已经采到的数据：先停子进程，再按已落盘的部分结果继续过滤入库
+            try:
+                _request("POST", "/api/crawler/stop", timeout=5)
+            except Exception:
+                pass
+            time.sleep(3)
+            log("MediaCrawler 达到单次等待上限（25 分钟），先按已采集到的部分数据入库", "warning")
+            break
+        if stop_check and stop_check():
+            try:
+                _request("POST", "/api/crawler/stop", timeout=5)
+            except Exception:
+                pass
+            return {"ok": False, "error": "已手动停止"}
+        time.sleep(2)
+        try:
+            st = _request("GET", "/api/crawler/status", timeout=5)
+        except Exception:
+            continue
+        if st.get("status") in ("idle", "error"):
+            if st.get("error_message"):
+                return {"ok": False, "error": str(st["error_message"])}
+            break
+        if time.time() - last_note > 30:
+            last_note = time.time()
+            log(f"MediaCrawler 采集中：关键词「{keyword}」（{st.get('status')}）")
+
+    raw_videos, raw_comments = _read_outputs(before)
+    videos = filter_videos(raw_videos, cfg, log)
+    # 评论只对通过视频筛选的作品生效，避免「一周内」筛掉的视频评论仍入库
+    if raw_videos:
+        allowed_ids = {str(v.get("aweme_id") or "") for v in videos}
+        kept = [c for c in raw_comments if str(c.get("aweme_id") or "") in allowed_ids]
+        if len(kept) != len(raw_comments):
+            log(f"按视频筛选结果过滤评论：{len(raw_comments)} → {len(kept)} 条")
+        raw_comments = kept
+    # 同一天多次采集会把同一条评论反复追加到当日文件（旧行没有作品数/属地，新行带补抓字段）：
+    # 按评论 ID 去重保留最后出现的（最新）一条，避免带字段的新行被 per-video 上限挡在外面
+    if raw_comments:
+        dedup: dict[str, dict] = {}
+        for c in raw_comments:
+            key = str(c.get("comment_id") or "") or "|".join(
+                str(c.get(k) or "") for k in ("aweme_id", "content", "create_time", "user_id"))
+            dedup[key] = c
+        if len(dedup) != len(raw_comments):
+            log(f"评论按 ID 去重：{len(raw_comments)} → {len(dedup)} 条")
+        raw_comments = list(dedup.values())
+    comments = filter_comments(raw_comments, cfg, log)
+    log(f"MediaCrawler 回传：视频 {len(raw_videos)} 条（过滤后 {len(videos)} 条），"
+        f"评论 {len(raw_comments)} 条（过滤后 {len(comments)} 条）")
+
+    # 映射成 runners 的既有字段契约（url/author/title/videoId、text/nickname/videoUrl/...）
+    video_by_id: dict[str, dict] = {}
+    items: list[dict] = []
+    for v in videos:
+        vid = str(v.get("aweme_id") or "")
+        url = str(v.get("aweme_url") or (f"https://www.douyin.com/video/{vid}" if vid else ""))
+        title = str(v.get("title") or v.get("desc") or "")
+        video_by_id[vid] = {"url": url, "title": title}
+        items.append({
+            "url": url,
+            "author": str(v.get("nickname") or ""),
+            "title": title,
+            "videoId": vid,
+            "authorId": "",
+        })
+    mapped_comments: list[dict] = []
+    for c in comments:
+        aid = str(c.get("aweme_id") or "")
+        meta = video_by_id.get(aid, {})
+        created = _int(c.get("create_time"))
+        if created and created < 1_000_000_000_000:
+            created *= 1000
+        published = ""
+        if created:
+            try:
+                published = datetime.fromtimestamp(created / 1000).strftime("%Y-%m-%d %H:%M")
+            except (OverflowError, OSError, ValueError):
+                published = ""
+        # 抖音原生评论时间文案就是「时间 · 地区」；collector.ingest_comments 也按「·」拆出 leads.region
+        region = str(c.get("ip_location") or "").strip()
+        published_text = f"{published} · {region}" if (published and region) else (published or region)
+        mapped = {
+            "text": str(c.get("content") or c.get("text") or ""),
+            "nickname": str(c.get("nickname") or ""),
+            "videoUrl": meta.get("url", ""),
+            "caption": meta.get("title", ""),
+            "videoId": aid,
+            "commentId": str(c.get("comment_id") or ""),
+            "userId": str(c.get("user_id") or ""),
+            "publishedText": published_text,
+            "region": region,
+            "createTimeMs": created,
+        }
+        works = c.get("user_works_count")
+        if works is not None and str(works).strip() != "":
+            try:
+                mapped["worksCount"] = max(0, int(float(works)))
+            except (TypeError, ValueError):
+                pass
+        mapped_comments.append(mapped)
+    return {"ok": True, "items": items, "comments": mapped_comments,
+            "raw_videos": len(raw_videos), "raw_comments": len(raw_comments)}

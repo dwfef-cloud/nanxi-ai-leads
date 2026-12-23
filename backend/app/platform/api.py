@@ -420,7 +420,7 @@ def stitch(
 
 
 # ======================================================================
-# AI 辅助能力（走熊猫平台 Key；按 ai:* 价目表扣平台余额，失败自动退回）
+# AI 辅助能力（走上游平台 Key；按 ai:* 价目表扣平台余额，失败自动退回）
 # ======================================================================
 @router.get("/ai/prices")
 def ai_prices(
@@ -801,7 +801,7 @@ def admin_delete_upstream_key(key_id: int, x_admin_token: str | None = Header(de
         raise _err(exc) from exc
 
 
-# ---------------- 上游账户：熊猫积分余额 / 成本单价 / 低余额预警 ----------------
+# ---------------- 上游账户：平台积分余额 / 成本单价 / 低余额预警 ----------------
 @admin_router.get("/upstream-account")
 def admin_upstream_account(x_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
     _admin(x_admin_token)

@@ -365,7 +365,7 @@
         '；确认后将自动为客户入账余额。</span><button type="button" class="btn ghost sm" data-go="orders">去处理 →</button></div>';
     }
     if (o.lowBalance) {
-      banners += '<div class="banner warn"><span class="ic">' + IC.alert + '</span><span>上游熊猫积分余额偏低：当前 <b>' + Math.round(bal.points || 0) + ' 积分</b>，低于预警阈值 ' +
+      banners += '<div class="banner warn"><span class="ic">' + IC.alert + '</span><span>上游平台积分余额偏低：当前 <b>' + Math.round(bal.points || 0) + ' 积分</b>，低于预警阈值 ' +
         fmtInt(o.lowBalancePoints) + ' 积分，请尽快充值。</span><button type="button" class="btn ghost sm" data-go="upstream">去处理 →</button></div>';
     }
     if ((o.succeededWorks || 0) > (o.costedWorks || 0)) {
@@ -1291,7 +1291,7 @@
 
     var banner = low
       ? '<div class="banner warn"><span class="ic">' + IC.alert + '</span><span>余额偏低：当前 <b>' + Math.round(bal.points || 0) + ' 积分</b>，低于预警阈值 ' +
-        fmtInt(a.lowBalancePoints) + ' 积分，请尽快充值。</span><a href="https://ggai.quantv.com/" target="_blank" rel="noopener">打开熊猫平台 ↗</a></div>'
+        fmtInt(a.lowBalancePoints) + ' 积分，请尽快充值。</span><a href="https://ggai.quantv.com/" target="_blank" rel="noopener">打开上游平台 ↗</a></div>'
       : "";
 
     var balVal = bal.ok
@@ -1323,8 +1323,8 @@
           '<div class="foot"><span>改价后自动重算历史作品成本</span></div></div>' +
       '</div>' +
       '<div class="card card-pad">' +
-        '<div class="card-head"><div><h3>上游账户设置</h3><div class="sub">上游成本 = 熊猫实际扣的积分 × 积分单价</div></div>' +
-          '<span class="sp"></span><a class="btn ghost sm" href="https://ggai.quantv.com/" target="_blank" rel="noopener">打开熊猫平台登录 ↗</a></div>' +
+        '<div class="card-head"><div><h3>上游账户设置</h3><div class="sub">上游成本 = 上游平台实际扣的积分 × 积分单价</div></div>' +
+          '<span class="sp"></span><a class="btn ghost sm" href="https://ggai.quantv.com/" target="_blank" rel="noopener">打开上游平台登录 ↗</a></div>' +
         '<div class="form-grid">' +
           '<div class="field"><label for="uaPrice">每 100 积分成本（元）</label>' +
             '<input class="input" id="uaPrice" type="number" step="0.01" min="0" value="' + (a.pointPrice > 0 ? a.pointPrice : "") + '" placeholder="例如 8.33">' +
@@ -1344,7 +1344,7 @@
           '<button type="button" class="btn" data-aa="save-upstream">保存并查询余额</button></div>' +
       '</div>' +
       '<div class="card card-pad">' +
-        '<div class="card-head"><div><h3>上游 API Key（熊猫 AI）</h3><div class="sub">用于提交生成请求；Key 只存服务端库，列表仅显示脱敏串，客户永远拿不到上游 Key</div></div>' +
+        '<div class="card-head"><div><h3>上游 API Key（上游平台 AI）</h3><div class="sub">用于提交生成请求；Key 只存服务端库，列表仅显示脱敏串，客户永远拿不到上游 Key</div></div>' +
           '<span class="sp"></span><button type="button" class="btn ghost sm" data-aa="new-key">' + IC.plus + ' 添加 Key</button></div>' +
         '<div class="table-wrap"><table class="tbl"><thead><tr>' +
           '<th>备注</th><th>Key</th><th>状态</th><th class="num">优先级</th><th>最近使用</th><th>最近错误</th><th class="right">操作</th>' +
@@ -1367,9 +1367,9 @@
   }
   function openKeyDrawer() {
     openDrawer({
-      title: "添加上游 Key", sub: "粘贴熊猫平台（ggai.quantv.com）的 API Key，列表只显示脱敏串。", saveText: "添加 Key",
+      title: "添加上游 Key", sub: "粘贴上游平台（ggai.quantv.com）的 API Key，列表只显示脱敏串。", saveText: "添加 Key",
       html:
-        '<div class="field"><label for="ukKey">熊猫平台 API Key</label>' +
+        '<div class="field"><label for="ukKey">上游平台 API Key</label>' +
           '<input class="input" id="ukKey" autocomplete="off" placeholder="ggai.quantv.com → 设置 → API Key（整串粘贴）">' +
           '<span class="hint">Key 只存服务端库，客户永远拿不到，由平台统一调用并按价目表扣客户余额。</span></div>' +
         '<div class="form-grid">' +
@@ -1378,7 +1378,7 @@
         '</div>',
       onSave: async function () {
         var apiKey = ($("#ukKey").value || "").trim();
-        if (!apiKey) { toast("请粘贴熊猫平台 Key", true); return true; }
+        if (!apiKey) { toast("请粘贴上游平台 Key", true); return true; }
         await adm("/upstream-keys", { method: "POST", body: {
           apiKey: apiKey, label: ($("#ukLabel").value || "").trim(), priority: parseInt($("#ukPrio").value || "100", 10) || 100
         }});
@@ -1683,7 +1683,7 @@
       }
       if (aa === "clear-upstream-token") {
         openConfirm({
-          title: "清除已保存的熊猫登录令牌？", desc: "清除后将无法查询上游积分余额（不影响已有 API Key 提交生成）。", okText: "确认清除", danger: true,
+          title: "清除已保存的上游登录令牌？", desc: "清除后将无法查询上游积分余额（不影响已有 API Key 提交生成）。", okText: "确认清除", danger: true,
           onOk: async function () {
             await adm("/upstream-account", { method: "PUT", body: {
               clearToken: true,

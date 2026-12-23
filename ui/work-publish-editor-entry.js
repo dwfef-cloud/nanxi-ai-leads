@@ -779,7 +779,7 @@
       if (!(res && res.success && res.file && res.file.filePath)) {
         st.phase = "error";
         st.error = (res && res.error) || "下载失败，点此重试";
-        if (res && res.needLogin) { LIB.needLogin = true; LIB.error = res.error || "熊猫AI 未登录"; LIB.rev++; }
+        if (res && res.needLogin) { LIB.needLogin = true; LIB.error = res.error || "AI平台 未登录"; LIB.rev++; }
         updateLib();
         return;
       }
@@ -831,7 +831,7 @@
     if (LIB.renderedRev !== LIB.rev || (showState && !$(".wped-lib-state", body))) {
       LIB.renderedRev = LIB.rev;
       if (LIB.loading && !LIB.loaded) {
-        body.innerHTML = '<div class="wped-lib-state">正在读取熊猫AI「视频创作 · 我的作品」…</div>';
+        body.innerHTML = '<div class="wped-lib-state">正在读取AI平台「视频创作 · 我的作品」…</div>';
       } else if (!hasItems && LIB.error) {
         body.innerHTML = '<div class="wped-lib-state err"><span>' + esc(LIB.error) + '</span>' +
           '<button type="button" data-wped-lib-act="retry">重试</button></div>';
@@ -1451,10 +1451,51 @@
     } catch (e) { /* 忽略 */ }
   }
 
+  function shouldAutoApplySchedule(root) {
+    var plan = root && $('[data-wped="plan"]', root);
+    if (!plan) return false;
+    var checked = $('.ant-radio-wrapper-checked', plan);
+    if (!checked) return false;
+    return !/立即发布/.test((checked.textContent || "").replace(/\s+/g, ""));
+  }
+
+  function findApplyScheduleButton(root) {
+    var plan = root && $('[data-wped="plan"]', root);
+    if (!plan) return null;
+    var buttons = plan.querySelectorAll("button, .ant-btn");
+    for (var i = 0; i < buttons.length; i++) {
+      var text = (buttons[i].textContent || "").replace(/\s+/g, "");
+      if (text.indexOf("应用排期") >= 0) return buttons[i];
+    }
+    return null;
+  }
+
   /* ============================== 事件 ============================== */
   document.addEventListener("click", function (e) {
     var t = e.target;
     if (!t || !t.closest) return;
+    var saveButton = t.closest(".wp-editor button, .wp-editor .ant-btn");
+    if (saveButton && saveButton.dataset.wpedSaveAfterPlan !== "1") {
+      var saveText = (saveButton.textContent || "").replace(/\s+/g, "");
+      var editor = saveButton.closest(".wp-editor");
+      if (editor && /^(保存并启动|保存)$/.test(saveText) && shouldAutoApplySchedule(editor)) {
+        var applyButton = findApplyScheduleButton(editor);
+        if (applyButton && !applyButton.disabled) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+          saveButton.dataset.wpedSaveAfterPlan = "1";
+          applyButton.click();
+          window.setTimeout(function () {
+            saveButton.click();
+            window.setTimeout(function () {
+              delete saveButton.dataset.wpedSaveAfterPlan;
+            }, 0);
+          }, 0);
+          return;
+        }
+      }
+    }
     /* 在编辑页外点「新建任务 / 编辑 / 返回任务」：下次进编辑页从第 1 步开始 */
     var opener = t.closest("button, a, .ant-btn");
     if (opener && !opener.closest(".wp-editor")) {

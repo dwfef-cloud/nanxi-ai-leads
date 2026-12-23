@@ -1,5 +1,5 @@
 /* 平台门户 · 模块三：探店视频（左栏：探店素材 / 门店信息 / 模特选择 / 补充说明 / 生成脚本 + 底部模型与生成；右栏：示例面板）
-   版式对齐熊猫原生探店视频页；AI 分析与生成脚本走平台 /ai/store-* 接口（上游 Key → 熊猫）。 */
+   版式对齐原生探店视频页；AI 分析与生成脚本走平台 /ai/store-* 接口（上游 Key → 上游平台）。 */
 (function () {
   "use strict";
   var PM = window.__PM, P = window.__Portal;
@@ -20,8 +20,8 @@
     }
   ];
 
-  function pc(key) { var c = PM.aiPrice(key); return c === null ? "" : "（" + money(c) + "）"; }
-  function pd(key) { var c = PM.aiPrice(key); return c === null ? "" : " · " + money(c); }
+  function pc(key) { return ""; }
+  function pd(key) { return ""; }
   function aiLabel() { return "✨ AI 分析" + pd("ai:store_analyze"); }
   function scriptLabel() { return "✨ 生成脚本" + pd("ai:store_script"); }
 
@@ -136,7 +136,7 @@
       '</div>' +
       '<button type="button" class="mx-gen" data-mgen="store">' +
         '<span class="mx-gen-lbl">✨ 立即生成视频</span><span class="q" data-mq="store">计算价格中…</span>' +
-        '<span class="help" title="按平台计费规则扣费，生成失败自动退回">?</span>' +
+        '<span class="help" title="生成失败自动退回">?</span>' +
       '</button>' +
     '</div>';
 
@@ -262,7 +262,7 @@
       if (ta) ta.value = info;
       P.scheduleQuote("store");
       P.refreshMe();
-      toast("AI 分析完成" + (res && res.chargedCents ? "（消耗 " + money(res.chargedCents) + "）" : "") + "，可继续点「放大」修改");
+      toast("AI 分析完成" + "，可继续点「放大」修改");
     } catch (err) {
       toast((err && err.message) || "AI 分析失败，请重试", true);
     } finally {
@@ -291,7 +291,7 @@
       if (sc) { sc.scrollTop = sc.scrollHeight; PM.UI.store.scroll = sc.scrollTop; }
       P.scheduleQuote("store");
       P.refreshMe();
-      toast("脚本生成完成" + (res && res.chargedCents ? "（消耗 " + money(res.chargedCents) + "）" : "") + "，可在「生成脚本」里继续修改");
+      toast("脚本生成完成" + "，可在「生成脚本」里继续修改");
     } catch (err) {
       toast((err && err.message) || "脚本生成失败，请重试", true);
     } finally {

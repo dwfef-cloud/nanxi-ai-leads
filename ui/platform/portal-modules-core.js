@@ -96,7 +96,7 @@
   };
   PM.aiCost = function (key) {
     var c = PM.aiPrice(key);
-    return c === null ? "" : "（" + money(c) + "）";
+    return "";
   };
 
   /* ---------------- 模型加载 ---------------- */
@@ -137,7 +137,7 @@
   PM.onQuote = function (module) {
     var q = S.quote[module] || null, err = S.quoteErr[module] || "", busy = !!S.busy[module];
     var model = P.currentModel(module);
-    var txt = busy ? "提交中…" : err ? "价格获取失败" : q ? ("预计 " + money(q.amountCents)) : "计算价格中…";
+    var txt = "";
     Array.prototype.forEach.call(document.querySelectorAll('[data-mq="' + module + '"]'), function (el) {
       el.textContent = txt;
       if (err) el.title = err; else el.removeAttribute("title");
@@ -173,7 +173,7 @@
       var works = (res && res.works) || [];
       S.results[module] = works.concat(S.results[module] || []).slice(0, 20);
       works.forEach(function (w) { P.watchWork(w.id, module); });
-      if (!opts.silent) toast("已提交生成，扣费 " + money((res.quote && res.quote.amountCents) || 0));
+      if (!opts.silent) toast("已提交生成");
       P.refreshMe();
       return res;
     } catch (e) {
@@ -589,12 +589,12 @@
     grid.innerHTML = c.items.map(function (w) { return P.workCardHtml(w, { from: "", showModule: false }); }).join("");
   };
 
-  /* ---------------- 熊猫原生工作台嵌入（视频创作 / 探店视频 / 数字人） ----------------
+  /* ---------------- 原生工作台嵌入（视频创作 / 探店视频 / 数字人） ----------------
      与 coze-runner.html 同一套直达路由：iframe 直连 ggai 原生页，桌面壳会把主题注入成深海军蓝。
-     优势：界面与熊猫平台原生完全一致；限制：原生页里的生成直接消耗上游熊猫账号积分，
+     优势：界面与上游平台原生完全一致；限制：原生页里的生成直接消耗上游平台账号积分，
      不经过本平台的客户余额（平台余额目前只作用于本平台自己的接口与作品数据）。 */
   /* 三个模块均由本平台自有页面承接（走本平台 API / 后台 Key 直连上游），
-     不再用 iframe 嵌熊猫原生页（原生页里的生成消耗的是熊猫账号积分，不走平台余额）。
+     不再用 iframe 嵌原生页（原生页里的生成消耗的是上游平台账号积分，不走平台余额）。
      原生嵌入代码保留但停用：把下面清空的映射恢复即可切回。 */
   var NATIVE_PAGES = {};
   PM._native = {};
@@ -647,16 +647,16 @@
     if (!cfg) return;
     viewEl2.innerHTML =
       '<div class="mx-native" data-native-mod="' + module + '">' +
-        '<div class="mx-native-loading" data-native-loading><span class="spinner"></span> 正在加载熊猫原生工作台…</div>' +
+        '<div class="mx-native-loading" data-native-loading><span class="spinner"></span> 正在加载原生工作台…</div>' +
         '<div class="mx-native-frames"></div>' +
-        '<button type="button" class="mx-native-reenter" data-native-reenter="' + module + '" title="若页面停在熊猫首页或登录页，登录后点此重新打开当前功能页">重新进入本页</button>' +
+        '<button type="button" class="mx-native-reenter" data-native-reenter="' + module + '" title="若页面停在上游平台首页或登录页，登录后点此重新打开当前功能页">重新进入本页</button>' +
       '</div>';
     var host = viewEl2.querySelector(".mx-native-frames");
     var rec = PM._native[module];
     if (!rec) {
       var f = document.createElement("iframe");
       f.className = "mx-native-frame pending";
-      f.setAttribute("title", cfg.title + "（熊猫原生）");
+      f.setAttribute("title", cfg.title + "（原生）");
       f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen; autoplay; microphone; camera; downloads");
       f.setAttribute("referrerpolicy", "no-referrer-when-downgrade");
       f.src = cfg.url;

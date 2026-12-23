@@ -8,7 +8,12 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import json
+import time
 from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from app.models.domain import CrawlTask, Lead, now_utc
 from app.repositories.base import Repository
@@ -34,6 +39,7 @@ class CrawlService:
     def __init__(self, repo: Repository) -> None:
         self._repo = repo
         self._processes: dict[str, subprocess.Popen] = {}
+        self._output_snapshots: dict[str, dict[str, float]] = {}
 
     def list_tasks(self, status: str | None = None) -> list[CrawlTask]:
         return self._repo.list_crawl_tasks(status=status)
@@ -86,18 +92,43 @@ class CrawlService:
     def get_status(self, task_id: str) -> CrawlTask:
         task = self._repo.get_crawl_task(task_id)
         proc = self._processes.get(task_id)
-        if proc is not None and proc.poll() is not None:
-            returncode = proc.returncode
+        if proc is None:
+            return task
+
+        if proc.poll() is not None:
             if task.status == "running":
-                if returncode == 0:
-                    task.status = "completed"
-                else:
-                    task.status = "failed"
-                    task.error_message = f"MediaCrawler 进程退出码: {returncode}"
+                task.status = "failed"
+                task.error_message = f"MediaCrawler API 进程退出码: {proc.returncode}"
                 task.finished_at = now_utc()
                 task.updated_at = now_utc()
                 self._repo.save_crawl_task(task)
-            del self._processes[task_id]
+            self._processes.pop(task_id, None)
+            self._output_snapshots.pop(task_id, None)
+            return task
+
+        if task.status == "running":
+            try:
+                status = self._mediacrawler_request(
+                    "GET", f"{self._mediacrawler_api_url()}/api/crawler/status"
+                )
+            except (HTTPError, URLError, OSError, ValueError):
+                return task
+
+            crawler_status = status.get("status")
+            if crawler_status == "idle":
+                self._import_mediacrawler_output(task)
+                task.status = "completed"
+                task.finished_at = now_utc()
+                task.updated_at = now_utc()
+                self._repo.save_crawl_task(task)
+                self._stop_process(task_id)
+            elif crawler_status == "error":
+                task.status = "failed"
+                task.error_message = status.get("error_message") or "MediaCrawler 采集失败"
+                task.finished_at = now_utc()
+                task.updated_at = now_utc()
+                self._repo.save_crawl_task(task)
+                self._stop_process(task_id)
         return task
 
     def import_comments(self, payload: CrawlImportRequest) -> dict:
@@ -250,14 +281,9 @@ class CrawlService:
 
     def _launch_mediacrawler(self, task: CrawlTask) -> None:
         try:
-            mediacrawler_root = os.getenv(
-                "MEDIA_CRAWLER_ROOT",
-                r"D:\24\MediaCrawler-main (1)\MediaCrawler-main",
-            )
-            venv_python = os.getenv(
-                "MEDIA_CRAWLER_VENV",
-                r"D:\.venv\mediacrawler\Scripts\python.exe",
-            )
+            mediacrawler_root = self._mediacrawler_root()
+            venv_python = self._mediacrawler_python(mediacrawler_root)
+            api_url = self._mediacrawler_api_url()
 
             if not os.path.isdir(mediacrawler_root):
                 task.error_message = f"MediaCrawler 目录不存在: {mediacrawler_root}"
@@ -288,7 +314,7 @@ class CrawlService:
             proc = subprocess.Popen(
                 [
                     venv_python, "-m", "uvicorn", "api.main:app",
-                    "--host", "127.0.0.1", "--port", "8080",
+                    "--host", "127.0.0.1", "--port", str(self._mediacrawler_port()),
                 ],
                 cwd=mediacrawler_root,
                 stdout=subprocess.DEVNULL,
@@ -297,14 +323,179 @@ class CrawlService:
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
             )
             self._processes[task.id] = proc
+            self._output_snapshots[task.id] = self._capture_output_snapshot(mediacrawler_root)
+
+            self._wait_for_mediacrawler(api_url)
+            self._start_mediacrawler_task(api_url, task)
         except Exception as exc:
+            proc = self._processes.pop(task.id, None)
+            self._output_snapshots.pop(task.id, None)
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
             task.error_message = f"MediaCrawler 启动失败（已降级为手动导入模式）: {exc}"
+            task.status = "failed"
             task.updated_at = now_utc()
             self._repo.save_crawl_task(task)
+
+    def _mediacrawler_root(self) -> str:
+        configured = os.getenv("MEDIA_CRAWLER_ROOT", "").strip()
+        if configured:
+            return configured
+
+        project_root = Path(__file__).resolve().parents[4]
+        candidates = [
+            project_root / "_vendor" / "MediaCrawler-20261222" / "MediaCrawler",
+            Path.cwd() / "_vendor" / "MediaCrawler-20261222" / "MediaCrawler",
+            Path(r"D:\workbuddy\3、获客系统\获客系统开发")
+            / "_vendor" / "MediaCrawler-20261222" / "MediaCrawler",
+        ]
+        for bundled in candidates:
+            if bundled.is_dir():
+                return str(bundled)
+
+        return r"D:\24\MediaCrawler-main (1)\MediaCrawler-main"
+
+    def _mediacrawler_python(self, root: str) -> str:
+        configured = os.getenv("MEDIA_CRAWLER_VENV", "").strip()
+        if configured:
+            return configured
+
+        bundled = Path(root) / ".venv" / "Scripts" / "python.exe"
+        if bundled.is_file():
+            return str(bundled)
+
+        return r"D:\.venv\mediacrawler\Scripts\python.exe"
+
+    def _mediacrawler_port(self) -> int:
+        try:
+            return int(os.getenv("MEDIA_CRAWLER_PORT", "8080"))
+        except ValueError:
+            return 8080
+
+    def _mediacrawler_api_url(self) -> str:
+        return os.getenv(
+            "MEDIA_CRAWLER_API_URL",
+            f"http://127.0.0.1:{self._mediacrawler_port()}",
+        ).rstrip("/")
+
+    def _wait_for_mediacrawler(self, api_url: str) -> None:
+        deadline = time.monotonic() + 30
+        last_error = ""
+        while time.monotonic() < deadline:
+            try:
+                response = self._mediacrawler_request("GET", f"{api_url}/api/health")
+                if response.get("status") == "ok":
+                    return
+                last_error = f"健康检查返回: {response}"
+            except (HTTPError, URLError, OSError, ValueError) as exc:
+                last_error = str(exc)
+            time.sleep(0.5)
+        raise RuntimeError(f"MediaCrawler API 未就绪: {last_error}")
+
+    def _start_mediacrawler_task(self, api_url: str, task: CrawlTask) -> None:
+        crawler_type = "search"
+        if task.video_url:
+            crawler_type = "detail"
+        elif task.crawl_type == "profile":
+            crawler_type = "creator"
+
+        payload = {
+            "platform": "dy",
+            "login_type": os.getenv("MEDIA_CRAWLER_LOGIN_TYPE", "qrcode"),
+            "crawler_type": crawler_type,
+            "keywords": task.keyword,
+            "specified_ids": task.video_url,
+            "creator_ids": task.competitor_account,
+            "start_page": 1,
+            "enable_comments": True,
+            "enable_sub_comments": False,
+            "save_option": "json",
+            "headless": False,
+            "max_comments_count": task.max_comments,
+        }
+        self._mediacrawler_request("POST", f"{api_url}/api/crawler/start", payload)
+
+    def _mediacrawler_request(
+        self, method: str, url: str, payload: dict | None = None,
+    ) -> dict:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        request = Request(
+            url,
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json"} if data else {},
+        )
+        with urlopen(request, timeout=8) as response:
+            body = response.read().decode("utf-8")
+        return json.loads(body) if body else {}
+
+    def _import_mediacrawler_output(self, task: CrawlTask) -> None:
+        if task.started_at is None:
+            return
+
+        root = Path(self._mediacrawler_root())
+        comments_dir = root / "data" / "douyin" / "json"
+        if not comments_dir.is_dir():
+            return
+
+        started_at = task.started_at
+        items: list[CrawlImportItem] = []
+        for path in comments_dir.glob("*_comments_*.json"):
+            modified_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+            snapshot_mtime = self._output_snapshots.get(task.id, {}).get(str(path))
+            if snapshot_mtime is not None and path.stat().st_mtime <= snapshot_mtime:
+                continue
+            if snapshot_mtime is None and modified_at < started_at.astimezone(timezone.utc):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            rows = data if isinstance(data, list) else [data]
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                items.append(
+                    CrawlImportItem(
+                        nickname=str(row.get("nickname") or row.get("user_nickname") or ""),
+                        content=str(row.get("content") or row.get("text") or ""),
+                        comment_id=str(row.get("comment_id") or row.get("cid") or ""),
+                        aweme_id=str(row.get("aweme_id") or ""),
+                        video_title=str(row.get("video_desc") or row.get("video_title") or ""),
+                        source_url=str(row.get("aweme_url") or row.get("source_url") or ""),
+                        user_id=str(row.get("user_id") or ""),
+                        create_time=str(row.get("create_time") or ""),
+                    )
+                )
+
+        if items:
+            self.import_comments(
+                CrawlImportRequest(
+                    task_id=task.id,
+                    source=task.source,
+                    keyword=task.keyword,
+                    items=items,
+                )
+            )
+
+    def _capture_output_snapshot(self, root: str) -> dict[str, float]:
+        comments_dir = Path(root) / "data" / "douyin" / "json"
+        if not comments_dir.is_dir():
+            return {}
+        return {
+            str(path): path.stat().st_mtime
+            for path in comments_dir.glob("*_comments_*.json")
+        }
 
     def _stop_process(self, task_id: str) -> None:
         proc = self._processes.pop(task_id, None)
         if proc is not None and proc.poll() is None:
+            try:
+                self._mediacrawler_request(
+                    "POST", f"{self._mediacrawler_api_url()}/api/crawler/stop"
+                )
+            except (HTTPError, URLError, OSError, ValueError):
+                pass
             try:
                 proc.terminate()
                 proc.wait(timeout=5)
@@ -313,3 +504,4 @@ class CrawlService:
                     proc.kill()
                 except Exception:
                     pass
+        self._output_snapshots.pop(task_id, None)

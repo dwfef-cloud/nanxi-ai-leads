@@ -1,6 +1,6 @@
-/* 平台门户 · 模块四：数字人（顶栏：创作流程/我的作品/示例；四栏六卡，版式对齐熊猫原生数字人页：
+/* 平台门户 · 模块四：数字人（顶栏：创作流程/我的作品/示例；四栏六卡，版式对齐原生数字人页：
    01 IP深度学习 / 02 音视频生成 / 03 视频编辑 + 04 标题标签关键词 / 05 字幕和音乐 + 06 自动化控制台）
-   所有 AI 能力均走平台 /ai/* 接口（上游 Key → 熊猫），按平台余额扣费。 */
+   所有 AI 能力均走平台 /ai/* 接口（上游 Key → 上游平台），按平台余额扣费。 */
 (function () {
   "use strict";
   var PM = window.__PM, P = window.__Portal;
@@ -16,7 +16,7 @@
     { title: "示例 2 · 数字人讲解", sub: "知识讲解", src: "./assets/native/avatar-examples/ex2.mp4", poster: "./assets/native/avatar-examples/ex2.jpg" }
   ];
 
-  function pc(key) { var c = PM.aiPrice(key); return c === null ? "" : "（" + money(c) + "）"; }
+  function pc(key) { return ""; }
   function copyLabel() { return "生成爆款文案" + pc("ai:avatar_copy"); }
   function synthLabel() { return "生成语音" + pc("ai:avatar_tts"); }
   function metaLabel() { return "生成标题标签关键词" + pc("ai:avatar_meta"); }
@@ -63,7 +63,7 @@
     return '<label class="av-f"><span>' + label + '</span>' + inner + '</label>';
   }
 
-  /* ---------------- 音色（熊猫官方音色库 /ai/tts-voices） ---------------- */
+  /* ---------------- 音色（官方音色库 /ai/tts-voices） ---------------- */
   function voiceList() {
     var vs = PM.UI.avatar.voices;
     if (vs && vs.length) return vs;
@@ -185,7 +185,7 @@
     copyBusy = true;
     var btn = document.querySelector("[data-av-gen-copy]");
     if (btn) { btn.disabled = true; btn.textContent = "生成中…"; }
-    logAvatar("正在调用熊猫 AI 生成爆款文案…");
+    logAvatar("正在调用上游平台 AI 生成爆款文案…");
     try {
       S.extra.avatar = a;
       var r = await P.api("/ai/avatar-copy", { method: "POST", body: {
@@ -209,7 +209,7 @@
       copyBusy = false;
       if (!silent) {
         paintAvatar();
-        toast("爆款文案已生成" + (r.chargedCents ? "（消耗 " + money(r.chargedCents) + "）" : "") + "，可直接修改后再配音");
+        toast("爆款文案已生成" + "，可直接修改后再配音");
       }
       return text;
     } catch (e) {
@@ -230,7 +230,7 @@
     metaBusy = true;
     var btn = document.querySelector("[data-av-genmeta]");
     if (btn) { btn.disabled = true; btn.textContent = "生成中…"; }
-    logAvatar("正在调用熊猫 AI 生成标题标签关键词…");
+    logAvatar("正在调用上游平台 AI 生成标题标签关键词…");
     try {
       S.extra.avatar = a;
       var r = await P.api("/ai/avatar-meta", { method: "POST", body: {
@@ -259,7 +259,7 @@
       P.refreshMe();
       metaBusy = false;
       paintAvatar();
-      if (!silent) toast("标题、标签和关键词已生成" + (r.chargedCents ? "（消耗 " + money(r.chargedCents) + "）" : ""));
+      if (!silent) toast("标题、标签和关键词已生成");
       return true;
     } catch (e) {
       metaBusy = false;
@@ -560,7 +560,7 @@
   }
   function autoLabel() {
     var est = autoEstimate();
-    return "开启一键自动模式" + (est ? "（约 " + money(est) + "）" : "");
+    return "开启一键自动模式";
   }
   function refreshAvatarAuto() {
     var ab = document.querySelector("[data-av-auto]");
@@ -624,7 +624,7 @@
     if (btn) { btn.disabled = true; btn.textContent = "合成中…"; }
     try {
       S.extra.avatar = a; // 确保 data-x 绑定的字段已落库
-      logAvatar("正在调用熊猫云端配音（" + voiceName(a.voice) + "）…");
+      logAvatar("正在调用云端配音（" + voiceName(a.voice) + "）…");
       var res = await P.api("/ai/avatar-tts", { method: "POST", body: {
         text: text, voice: a.voice,
         rate: parseInt(a.rate, 10) || 100,
@@ -637,7 +637,7 @@
       P.refreshMe();
       logAvatar("云端配音完成并已保存为音频素材");
       PM.UI.avatar.synthing = false;
-      toast("语音已生成" + (res && res.chargedCents ? "（消耗 " + money(res.chargedCents) + "）" : ""));
+      toast("语音已生成");
       paintAvatar();
       return true;
     } catch (e) {
@@ -759,7 +759,7 @@
       }
       if (u.canceled) { finishAuto("已停止（未提交生成）"); return; }
       if (!a.audio) {
-        setProgress(26, "熊猫云端配音");
+        setProgress(26, "云端配音");
         var ok = await avatarSynth(null, true);
         if (!ok) throw new Error("配音失败，请检查音色或直接上传音频");
         logAvatar("配音完成");

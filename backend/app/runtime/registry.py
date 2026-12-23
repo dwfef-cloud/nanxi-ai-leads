@@ -102,6 +102,7 @@ def start(db_path, kind: str, task_id: str, trigger: str = "manual") -> dict:
     # 吞评检测：常规互检（window + 本地样本 / 推荐页样本）、高速自检（backend_api）
     # 都已支持。配置问题（账号不足、人设未绑定等）在这里就拦下，让用户在点击
     # 启动的瞬间看到人话原因，而不是跑空一趟。
+    entity_mc = False
     if kind == "entity":
         from app.runtime import visibility as _visibility
 
@@ -112,8 +113,11 @@ def start(db_path, kind: str, task_id: str, trigger: str = "manual") -> dict:
             if problem:
                 return {"success": False, "code": "visibility_engine_unavailable",
                         "error": problem}
+        else:
+            # 常规线索采集统一连 MediaCrawler 源码引擎，不再走桌面壳浏览器指令。
+            entity_mc = True
     # 先看引擎再看账号：没有已登录的浏览器时，让用户去「加账号」是误导。
-    engine = browser.status(db_path)["engine"]
+    engine = "mediacrawler" if entity_mc else browser.status(db_path)["engine"]
     if engine == "none":
         return {"success": False, "noEngine": True,
                 "error": "没有可用的执行引擎：请确认「红豆铺AI获客」桌面应用已打开并登录抖音"}
