@@ -157,11 +157,18 @@ def _task_tag(task_id: str) -> str:
     return "t" + hashlib.sha1(tid.encode("utf-8")).hexdigest()[:12]
 
 
-def live_dir() -> Path:
-    """实况抓帧目录：MediaCrawler 抓帧写这里，后端 /live-collect/* 接口从这里读。"""
-    from app import paths
+def shell_cdp_url() -> str:
+    """桌面壳的原生执行页调试入口（壳启动时开 127.0.0.1:9333）。
 
-    return paths.DATA_DIR / "live_collect"
+    MediaCrawler 通过它直接驱动实况大屏里该账号的原生页面（同一账号同一页面），
+    不再自己另起浏览器；探测不到（壳没开/端口被占）时返回空串，采集退回独立浏览器。
+    """
+    url = os.getenv("NANXI_SHELL_CDP_URL", "http://127.0.0.1:9333").rstrip("/")
+    try:
+        with _OPENER.open(url + "/json/version", timeout=1.0) as resp:
+            return url if resp.status == 200 else ""
+    except Exception:
+        return ""
 
 
 def _snapshot_outputs(task_id: str = "") -> dict[str, float]:
@@ -448,8 +455,12 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         log("当前账号未导出 CK，MediaCrawler 将使用扫码登录", "warning")
 
     # 多账号并行：每次运行用独立 task_id（run_id）→ MediaCrawler 起独立子进程 + 独立输出目录，
-    # 互不争抢单进程、互不串数据；account_id/live_dir 用于实况大屏抓帧。
+    # 互不争抢单进程、互不串数据；account_id + attach_cdp_url 让它直接驱动实况大屏里
+    # 该账号的原生执行页（大屏与执行器共用同一账号页面，不另开窗口、不抓帧）。
     mc_task_id = str(getattr(ctx, "run_id", "") or f"{ctx.task_id}:{ctx.account_id}")
+    attach_url = shell_cdp_url()
+    if not attach_url:
+        log("桌面壳联调端口不可用，采集将使用独立浏览器（实况大屏不显示采集画面）", "warning")
     before = _snapshot_outputs(mc_task_id)
     payload = {
         "platform": "dy",
@@ -465,8 +476,9 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         "max_comments_count": comment_limit,
         "task_id": mc_task_id,
         "account_id": str(ctx.account_id or ""),
-        "live_dir": str(live_dir()),
     }
+    if attach_url:
+        payload["attach_cdp_url"] = attach_url
     if cookie_str:
         payload["cookies"] = cookie_str
 

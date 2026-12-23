@@ -55,6 +55,17 @@ const { partitionOf, resolvePartition, setDefaultLoginHint } = require("./sessio
  */
 app.commandLine.appendSwitch("proxy-bypass-list", "<-loopback>");
 
+/**
+ * 实况大屏 · 线索采集共用账号原生页 —— 本机 CDP 调试端口。
+ *
+ * 线索采集（MediaCrawler）不再自己另开浏览器窗口/截图：它通过这个端口连上壳，
+ * 认领实况大屏里该账号的原生执行页（WebContentsView）并直接驱动它，大屏卡片
+ * 展示的就是采集器正在操作的同一个页面。只监听 127.0.0.1；多账号并行时每个
+ * 账号一页，靠页面上的 __NANXI_ACCOUNT_ID__ 标记各自认领。端口可用环境变量覆盖。
+ */
+app.commandLine.appendSwitch("remote-debugging-port", String(process.env.NANXI_SHELL_CDP_PORT || "9333"));
+app.commandLine.appendSwitch("remote-debugging-address", "127.0.0.1");
+
 // Windows 的系统通知必须带 AppUserModelId，否则 Notification.isSupported() 为真
 // 但弹不出来（静默失败）。必须在 app ready 之前设置。
 if (process.platform === "win32") app.setAppUserModelId("com.nanxi.lead-desktop");
@@ -489,6 +500,18 @@ function createAutoView(viewKey, accountId) {
   const view = surface.view;
   const entry = { view, surface, attached: false, bounds: null, accountId: String(accountId || ""), manualAccountView: false };
   autoViews.set(viewKey, entry);
+  // 给这页打上账号标记：线索采集（MediaCrawler）连本机调试端口后按标记认领自己账号的页，
+  // 避免多账号并行时认错页。每次导航后 dom-ready 重新写（页面跳转后 window 上的标记会丢）。
+  const wc = view.webContents;
+  const tagAccount = () => {
+    if (wc.isDestroyed()) return;
+    try {
+      wc.executeJavaScript("window.__NANXI_ACCOUNT_ID__=" + JSON.stringify(String(entry.accountId || "")) + ";", true)
+        .catch(() => {});
+    } catch (_) { /* 页面尚未就绪，dom-ready 会再来一次 */ }
+  };
+  wc.on("dom-ready", tagAccount);
+  tagAccount();
   return entry;
 }
 
@@ -555,46 +578,6 @@ function ensureAutoViewFor(viewKey) {
   });
   diagLive("自愈补建视图", viewKey, "→", key, "url=", entry.view.webContents.getURL());
   return entry;
-}
-
-/* 实况大屏 · 采集窗口实时抓帧（MediaCrawler）：
-   MediaCrawler 采集时自己的 Chrome 另起进程，画面由后端抓帧、页面 <img> 渲染在大屏卡片里。
-   这些账号的卡片不能再叠壳里的原生 BrowserView（否则会盖住抓帧画面），
-   所以壳每秒问一次后端 /live-collect/frames，把在抓帧的账号记下来，坐标同步时跳过。 */
-const liveCollectAccounts = new Map(); // accountId -> 最近一次上报时间
-function startLiveCollectWatch() {
-  if (startLiveCollectWatch.__started) return;
-  startLiveCollectWatch.__started = true;
-  const poll = () => {
-    let req;
-    try {
-      req = http.get(BRIDGE_BASE + "/live-collect/frames", (res) => {
-        if (res.statusCode !== 200) { res.resume(); return; }
-        let body = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => { if (body.length < 512 * 1024) body += chunk; });
-        res.on("end", () => {
-          let data = null;
-          try { data = JSON.parse(body); } catch (_) { return; }
-          if (!data || !Array.isArray(data.frames)) return;
-          const now = Date.now();
-          for (const f of data.frames) {
-            const acc = String((f && f.accountId) || "").trim();
-            if (!acc) continue;
-            if (f.active) liveCollectAccounts.set(acc, now);
-            else liveCollectAccounts.delete(acc);
-          }
-          for (const [acc, at] of liveCollectAccounts) {
-            if (now - at > 15000) liveCollectAccounts.delete(acc);
-          }
-        });
-      });
-      req.on("error", () => {});
-      req.setTimeout(1500, () => req.destroy());
-    } catch (_) { /* 后端还没起：下一轮再试 */ }
-  };
-  poll();
-  setInterval(poll, 1000).unref?.();
 }
 
 /* ---------------------------- 原生执行页的可见性确认，不再采样/镜像画面 */
@@ -682,11 +665,6 @@ function protectRemoteView(webContents) {
 }
 
 function attachAuto(entry) {
-  if (entry.accountId && liveCollectAccounts.has(String(entry.accountId))) {
-    // 该账号的采集画面正在大屏由实时抓帧展示，原生视图不要再叠上去
-    entry.attached = false;
-    return;
-  }
   if (!entry.view.webContents.isDestroyed()) {
     entry.view.webContents.setAudioMuted(!!systemSettings.get().allViewsMuted);
   }
@@ -1295,19 +1273,6 @@ function handleViewChannel(channel, argsJson) {
         note: "dashboard inactive",
       };
     }
-    const liveAccount = viewKeyAccount(viewKey);
-    if (liveAccount && liveCollectAccounts.has(liveAccount)) {
-      const activeEntry = resolveAutoView(viewKey).entry;
-      if (activeEntry && activeEntry.attached && !activeEntry.surface?.isPoppedForVerify?.()) {
-        try { detachAuto(activeEntry); } catch (_) { /* 摘除失败不影响抓帧展示 */ }
-      }
-      return {
-        success: true,
-        mode: "live-frame",
-        viewKey,
-        note: "live-collect frame shown on dashboard",
-      };
-    }
     // 大屏发的是任务级 key（entity_/monitor_/publish_），视图是账号级的 → 归一后再找。
     // 未登记时取该账号现有执行页面，禁止为大屏另开平台页。
     const resolved = resolveAutoView(viewKey);
@@ -1780,7 +1745,6 @@ async function createWindow(pane) {
   });
   startBoundsLoop();
   startLiveFollow();
-  startLiveCollectWatch();
   startGgaiThemeWatch(win);
   // Login and dashboard now reuse the execution surface; no spare platform tab.
 

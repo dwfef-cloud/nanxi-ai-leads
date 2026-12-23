@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
 from starlette.concurrency import run_in_threadpool
 
 from app import (ai_personas, collector, comment_likes, digital_human, export_files, leadgen_pools,
@@ -6150,65 +6150,6 @@ def ipc_health() -> dict:
             "executor": sched.get("executor"),
         },
     }
-
-
-@router.get("/live-collect/frames")
-def live_collect_frames() -> dict:
-    """线索采集（MediaCrawler）实况抓帧清单：实况大屏按账号卡片显示采集窗口画面。
-
-    采集子进程每秒把截图写到 live_collect/<key>.jpg，并更新 <key>.json 状态；
-    active 需同时满足「状态标记在跑」和「画面 15 秒内还在刷新」，避免进程异常退出后
-    残留的旧帧一直挂在大屏上。
-    """
-    from app.runtime import mediacrawler_engine as mc
-
-    base = mc.live_dir()
-    frames: list[dict] = []
-    now_ms = int(time.time() * 1000)
-    if base.is_dir():
-        for meta_path in sorted(base.glob("*.json")):
-            key = meta_path.stem
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key or ""):
-                continue
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(meta, dict):
-                continue
-            img = base / f"{key}.jpg"
-            try:
-                captured_ms = int(img.stat().st_mtime * 1000)
-            except OSError:
-                captured_ms = 0
-            fresh = bool(captured_ms) and (now_ms - captured_ms) < 15000
-            frames.append({
-                "key": key,
-                "accountId": str(meta.get("accountId") or ""),
-                "taskId": str(meta.get("taskId") or ""),
-                "active": bool(meta.get("active")) and fresh,
-                "hasFrame": captured_ms > 0,
-                "capturedAt": captured_ms,
-                "updatedAt": int(meta.get("updatedAt") or 0),
-                "title": str(meta.get("title") or ""),
-                "url": str(meta.get("url") or ""),
-                "error": str(meta.get("error") or ""),
-            })
-    return {"success": True, "frames": frames}
-
-
-@router.get("/live-collect/frame/{key}")
-def live_collect_frame(key: str):
-    """读取某账号采集窗口的最新抓帧（JPEG）。"""
-    from app.runtime import mediacrawler_engine as mc
-
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key or ""):
-        return JSONResponse(status_code=404, content={"detail": "无效的画面编号"})
-    path = mc.live_dir() / f"{key}.jpg"
-    if not path.is_file():
-        return JSONResponse(status_code=404, content={"detail": "画面尚未生成"})
-    return FileResponse(str(path), media_type="image/jpeg",
-                        headers={"Cache-Control": "no-store, max-age=0"})
 
 
 @router.get("/ipc/events")
