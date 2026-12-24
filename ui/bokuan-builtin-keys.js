@@ -3,6 +3,6 @@
    · panda：上游平台 Key（ggai.quantv.com → 设置 → API Key）
    · link ：Linke 平台 Key（cc888.ai → 左下角头像 → API 密钥），功能3/4 反推用 */
 window.NB_BUILTIN_KEYS = {
-  panda: "",
-  link: ""
+  panda: "sk_live_cbGwNLSMev9t_b1Ks7-cD6M9XAFgVjaJIRbYJX_UtNk",
+  link: "sk-2f25b1539beaf7d4af3628d3e53ad117e7957102ad14f07a"
 };
