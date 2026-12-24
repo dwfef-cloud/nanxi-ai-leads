@@ -35,6 +35,93 @@ function configure(opts) {
   if (opts && opts.uiBase) uiBase = String(opts.uiBase || "");
 }
 
+/* ------------------------------ 自建平台作品（AI 创作平台 /api/platform/works） ------------------------------ */
+/* 2026-12-24 改造后「视频创作」已是自建平台门户（iframe ./platform/index.html，同源 localStorage 存 platform_token_v1），
+   不再依赖 ggai.quantv.com 的 localStorage.token；作品发布页的「视频创作 · 我的作品」改为直接读平台作品接口。 */
+function platformOrigin() {
+  try { if (uiBase) return new URL(uiBase).origin; } catch (e) { /* ignore */ }
+  return "http://127.0.0.1:8899";
+}
+
+function isPlatformWorkUrl(url) {
+  return /\/api\/platform\/works\/[^/]+\/file\/\d+/i.test(String(url || ""));
+}
+
+/* 取平台令牌与机器码：优先用渲染进程传来的 payload，其次从主窗口 localStorage 读取 */
+async function platformAuth(win, payload) {
+  const p = payload || {};
+  let token = String(p.platformToken || p.token || "").trim();
+  let machine = String(p.machineCode || p.machine || "").trim();
+  if ((!token || !machine) && win && !win.isDestroyed()) {
+    try {
+      const raw = await win.webContents.executeJavaScript(
+        '(function(){try{return JSON.stringify({token:localStorage.getItem("platform_token_v1")||"",machine:(window.__desktopShell&&window.__desktopShell.machineCode)||(window.__platformMachine&&window.__platformMachine())||""});}catch(e){return "";}})()',
+        true
+      );
+      const j = JSON.parse(raw || "{}");
+      if (!token) token = String(j.token || "").trim();
+      if (!machine) machine = String(j.machine || "").trim();
+    } catch (e) { /* ignore */ }
+  }
+  return { token, machine };
+}
+
+function platformNeedLogin() {
+  return { success: false, needLogin: true, error: "还没有登录 AI 创作平台，请先打开「视频创作」登录后再试" };
+}
+
+async function listPlatformWorks(win, payload) {
+  const dir = libraryDir();
+  try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
+  const { token, machine } = await platformAuth(win, payload);
+  if (!token) return platformNeedLogin();
+  const base = platformOrigin();
+  let res;
+  try {
+    res = await rawFetch(base + "/api/platform/works?limit=80", {
+      method: "GET",
+      headers: { Accept: "application/json", Authorization: "Bearer " + token, "X-Platform-Machine": machine },
+    }, 20000);
+  } catch (e) {
+    return { success: false, error: "连接 AI 创作平台失败：" + String((e && e.message) || e).slice(0, 80) };
+  }
+  if (res.status === 401) return platformNeedLogin();
+  if (!res.ok) return { success: false, error: "读取作品失败（HTTP " + res.status + "）" };
+  let data = null;
+  try { data = await res.json(); } catch (e) { return { success: false, error: "作品接口返回了无法解析的内容" }; }
+  const rawItems = Array.isArray(data && data.items) ? data.items : [];
+  const items = [];
+  for (const w of rawItems) {
+    if (!w || w.status !== "succeeded" || w.kind !== "video") continue; // 作品发布只收视频成片
+    const f = (w.files || [])[0];
+    if (!f || f.pending) continue;
+    const filePath = String(f.url || ("/api/platform/works/" + encodeURIComponent(w.id) + "/file/0"));
+    const item = {
+      id: "pf_" + String(w.id || ""),
+      platform: true,
+      platformWorkId: String(w.id || ""),
+      title: String(w.title || w.modelTitle || "视频作品").slice(0, 30),
+      modelName: String(w.modelTitle || ""),
+      source: "platform:" + String(w.module || ""),
+      createdAt: String(w.createdAt || ""),
+      completedAt: String(w.updatedAt || w.createdAt || ""),
+      url: base + filePath + "?t=" + encodeURIComponent(token) + "&m=" + encodeURIComponent(machine),
+      count: (w.files || []).length,
+    };
+    const dest = path.join(dir, fileNameFor(item));
+    try {
+      const st = fs.statSync(dest);
+      if (st.size > 0) {
+        item.downloaded = true;
+        item.file = fileMeta(dest, item);
+      }
+    } catch (e) { /* 未下载 */ }
+    items.push(item);
+  }
+  return { success: true, items, libraryDir: dir };
+}
+
+
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 function libraryDir() {
@@ -432,7 +519,13 @@ function toWorkItem(raw, dir) {
 
 /* ------------------------------ 列表 ------------------------------ */
 
+/* 作品列表：读自建平台作品（当前「视频创作」已迁到平台门户，不再走 ggai.quantv.com） */
 async function listWorks(win, payload) {
+  return listPlatformWorks(win, payload || {});
+}
+
+/* 旧版：ggai.quantv.com 作品列表（保留给未迁移的老账号/排查用） */
+async function listGgaiLegacy(win, payload) {
   const p = payload || {};
   const dir = libraryDir();
   try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
@@ -563,6 +656,25 @@ async function downloadWork(win, payload) {
     const st = fs.statSync(dest);
     if (st.size > 0) return { success: true, cached: true, file: fileMeta(dest, task) };
   } catch (e) {}
+
+  /* 自建平台作品：直接带平台令牌下载（?t=&m= 查询参数鉴权），不依赖 ggai 登录态 */
+  if (task.platform || isPlatformWorkUrl(task.url)) {
+    const { token, machine } = await platformAuth(win, p);
+    if (!token) return platformNeedLogin();
+    let dlUrl = task.url;
+    try {
+      const u = new URL(task.url);
+      u.searchParams.set("t", token);
+      if (machine) u.searchParams.set("m", machine);
+      dlUrl = u.toString();
+    } catch (e) { /* 用原地址 */ }
+    try {
+      await streamToFile(dlUrl, {}, dest, 180000);
+      return { success: true, file: fileMeta(dest, task) };
+    } catch (e) {
+      return { success: false, error: "下载作品失败（" + String((e && e.message) || e).slice(0, 60) + "）" };
+    }
+  }
 
   const auth = await getAuth(win);
   if (!auth || !auth.token) {

@@ -2856,11 +2856,14 @@ function dmConversationsJs(scrollScreens) {
       avatarImgs: avatars,
     };
   };
+  const isFolderTitle = (t) => t.indexOf("陌生人消息") === 0 || t.indexOf("陌生人的消息") === 0;
   const seen = new Map();
   const collect = () => {
     for (const it of document.querySelectorAll('[data-e2e="conversation-item"]')) {
       const row = read(it);
-      if (!row.title) continue;
+      // 「陌生人消息」是折叠入口那一格，不是某个人的会话：当会话返回会被当成
+      // 找不到的会话反复重试（还会挡住后面的陌生人会话）。
+      if (!row.title || isFolderTitle(row.title)) continue;
       const key = row.title + "|" + row.time + "|" + row.preview;
       if (!seen.has(key)) seen.set(key, row);
     }
@@ -2899,6 +2902,9 @@ function dmConversationsJs(scrollScreens) {
   if (openStrangerFolder()) {
     strangerOpened = true;
     await sleep(1600);
+    collect();
+    // 折叠层展开后子会话可能分批渲染：再等一拍收一次，避免只收到前几条。
+    await sleep(700);
     collect();
   }
   let box = null;
@@ -3051,13 +3057,17 @@ function dmThreadJs(title, limit) {
   }
   if (!item && box) box.scrollTop = 0;
   if (!item) {
-    // 陌生人私信被折在「陌生人消息」一格里：点开后重找（找不到就照旧报未命中）
+    // 陌生人私信被折在「陌生人消息」一格里：点开后重找（找不到就照旧报未命中）。
+    // 该格的真实可点元素可能是行容器或内层文本节点，取面积最小的候选点击，
+    // 避免点到包住整个列表的父容器。
+    const folderCands = [];
     for (const el of document.querySelectorAll("div, li, button, a, span")) {
       const text = (el.innerText || "").trim();
       const isStranger = text.indexOf("陌生人消息") === 0 || text.indexOf("陌生人的消息") === 0;
       if (!isStranger) continue;
+      if (el.querySelector('[data-e2e="conversation-item"]')) continue;
       const rect = el.getBoundingClientRect();
-      if (rect.width < 80 || rect.width > 520 || rect.height < 28 || rect.height > 140) continue;
+      if (rect.width < 60 || rect.width > 520 || rect.height < 24 || rect.height > 140) continue;
       if (rect.top < 0 || rect.top > (window.innerHeight || 800)) continue;
       let childHas = false;
       for (const c of el.children) {
@@ -3065,16 +3075,25 @@ function dmThreadJs(title, limit) {
         if (ct.indexOf("陌生人消息") === 0 || ct.indexOf("陌生人的消息") === 0) { childHas = true; break; }
       }
       if (childHas) continue;
-      dispatch(el);
-      await sleep(1600);
+      folderCands.push({ el, area: rect.width * rect.height });
+    }
+    folderCands.sort((a, b) => a.area - b.area);
+    if (folderCands.length) {
+      dispatch(folderCands[0].el);
+      await sleep(1800);
       item = find();
       box = findBox();
-      for (let i = 0; i < 10 && !item; i++) {
+      for (let i = 0; i < 12 && !item; i++) {
         if (box) box.scrollTop += 420;
         await sleep(500);
         item = find();
       }
-      break;
+      // 折叠层里可能在底部才渲染目标：再把列表滚回顶部找一轮
+      if (!item && box) {
+        box.scrollTop = 0;
+        await sleep(500);
+        item = find();
+      }
     }
   }
   if (!item) return { found: false, title: TITLE, reason: "会话列表里没有找到该会话（滚动后仍未命中）" };

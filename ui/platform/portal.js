@@ -679,7 +679,8 @@
       if (f.pending) {
         media = '<div class="tiny muted"><span class="spinner"></span> 成片正在转存到你的空间，稍后自动刷新…</div>';
       } else if (w.kind === "image") {
-        media = '<div class="work-media"><img src="' + esc(fileUrl(w, 0)) + '" alt="' + esc(w.title) + '" loading="lazy"></div>';
+        var imgUrl = fileUrl(w, 0);
+        media = '<div class="work-media"><img src="' + esc(imgUrl) + '" alt="' + esc(w.title) + '" loading="lazy" data-img-zoom="' + esc(imgUrl) + '" data-img-zoom-title="' + esc(w.title || "") + '" title="点击放大" style="cursor:zoom-in"></div>';
       } else {
         media = '<div class="work-media"><video src="' + esc(fileUrl(w, 0)) + '" controls playsinline preload="metadata"></video></div>';
       }
@@ -969,6 +970,34 @@
   }
   function closeModal() { $("#modalRoot").innerHTML = ""; }
 
+  /* 图片放大预览（轻量灯箱，独立挂 body 不占 modalRoot）：点击图片切换 原尺寸 / 适应窗口，点空白 / × / Esc 关闭 */
+  function openImageZoom(url, title) {
+    if (!url) return;
+    var old = document.getElementById("imgZoomLayer");
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+    var layer = document.createElement("div");
+    layer.id = "imgZoomLayer";
+    layer.className = "img-zoom-layer";
+    layer.innerHTML =
+      '<button type="button" class="img-zoom-x" title="关闭（Esc）">×</button>' +
+      (title ? '<div class="img-zoom-t">' + esc(title) + '</div>' : '') +
+      '<div class="img-zoom-box"><img src="' + esc(url) + '" alt="" draggable="false"></div>' +
+      '<div class="img-zoom-h">点击图片切换 原尺寸 / 适应窗口 · 点击空白处或按 Esc 关闭</div>';
+    document.body.appendChild(layer);
+    function close() {
+      if (layer.parentNode) layer.parentNode.removeChild(layer);
+      document.removeEventListener("keydown", onKey, true);
+    }
+    function onKey(e) { if (e.key === "Escape") { e.stopPropagation(); close(); } }
+    document.addEventListener("keydown", onKey, true);
+    layer.addEventListener("click", function (e) {
+      var t = e.target;
+      if (t && t.closest && t.closest(".img-zoom-x")) { e.stopPropagation(); close(); return; }
+      if (t && t.tagName === "IMG") { layer.classList.toggle("actual"); return; }
+      close();
+    });
+  }
+
   async function submitOrder(orderId) {
     var memoEl = document.querySelector('[data-memo="' + orderId + '"]');
     var memo = memoEl ? (memoEl.value || "").trim() : "";
@@ -1038,6 +1067,9 @@
 
     var delBtn = t.closest ? t.closest("[data-del]") : null;
     if (delBtn) { deleteWork(delBtn.getAttribute("data-del"), delBtn.getAttribute("data-from")); return; }
+
+    var zimg = t.closest ? t.closest("[data-img-zoom]") : null;
+    if (zimg) { ev.preventDefault(); openImageZoom(zimg.getAttribute("data-img-zoom"), zimg.getAttribute("data-img-zoom-title") || ""); return; }
 
     var wf = t.closest ? t.closest("[data-wf]") : null;
     if (wf) {
@@ -1224,7 +1256,7 @@
     currentModel: currentModel, defaultParams: defaultParams, selectModel: selectModel, segOf: segOf,
     buildParams: buildParams, scheduleQuote: scheduleQuote, runQuote: runQuote,
     watchWork: watchWork, replaceWork: replaceWork, refreshMe: refreshMe, go: go, renderHeader: renderHeader,
-    statusBadge: statusBadge, fileUrl: fileUrl, workCardHtml: workCardHtml
+    statusBadge: statusBadge, fileUrl: fileUrl, workCardHtml: workCardHtml, openImageZoom: openImageZoom
   };
 
   boot();

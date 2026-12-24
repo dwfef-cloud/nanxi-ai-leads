@@ -262,7 +262,8 @@ def test_group_chat_is_skipped(tmp_path, monkeypatch):
     assert "群聊" in rows[0][1]
 
 
-def test_last_message_from_me_does_not_reply(tmp_path, monkeypatch):
+def test_thread_with_only_my_messages_does_not_reply(tmp_path, monkeypatch):
+    """整段只有我自己发的消息（没有对方来信）→ 没有可回的内容。"""
     ctx = _ctx(tmp_path)
     _scope(monkeypatch, tmp_path, ctx)
     sent = []
@@ -272,8 +273,7 @@ def test_last_message_from_me_does_not_reply(tmp_path, monkeypatch):
             return _conversations(("小美", "10:00", "好的"))
         if cmd["type"] == "read-dm-threads":
             return _threads({"title": "小美", "found": True, "isGroup": False,
-                             "messages": [{"time": "09:00", "fromMe": False, "text": "在吗"},
-                                          {"time": "10:00", "fromMe": True, "text": "好的"}]})
+                             "messages": [{"time": "10:00", "fromMe": True, "text": "好的"}]})
         sent.append(cmd)
         return {"ok": True}
 
@@ -286,6 +286,101 @@ def test_last_message_from_me_does_not_reply(tmp_path, monkeypatch):
         con.close()
     assert got["sent"] == 0
     assert sent == []
+
+
+def test_last_from_me_still_processes_unseen_inbound(tmp_path, monkeypatch):
+    """2026-12-24：最后一句是我说的不再整会话跳过——对方之前发的未处理消息仍要回。"""
+    ctx = _ctx(tmp_path)
+    _scope(monkeypatch, tmp_path, ctx)
+    sent = []
+
+    def fake_execute(cmd, **kwargs):
+        if cmd["type"] == "read-dm-conversations":
+            return _conversations(("小美", "10:00", "好的"))
+        if cmd["type"] == "read-dm-threads":
+            return _threads({"title": "小美", "found": True, "isGroup": False,
+                             "messages": [{"time": "09:00", "fromMe": False, "text": "在吗"},
+                                          {"time": "10:00", "fromMe": True, "text": "好的"}]})
+        sent.append(cmd)
+        return {"ok": True, "status": "sent_ok", "code": "message_visible_in_conversation"}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    con = autoreply._connect(ctx.db_path)
+    try:
+        first = autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                                   86400, 50, {"send-dm-chat": 10})
+        # 第二轮同一段会话不能再回一次（按已处理内容去重）
+        con.execute("UPDATE autoreply_conversations SET fingerprint='x'")
+        con.commit()
+        second = autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                                    86400, 50, {"send-dm-chat": 10})
+    finally:
+        con.close()
+    assert first["sent"] == 1
+    assert second["sent"] == 0
+    assert len([c for c in sent if c["type"] == "send-dm-chat"]) == 1
+
+
+def test_consecutive_inbound_messages_are_combined(tmp_path, monkeypatch):
+    """对方连发多条：合并成一条待处理内容，不能只看最后一条。"""
+    ctx = _ctx(tmp_path)
+    _scope(monkeypatch, tmp_path, ctx)
+    seen_content = []
+
+    def fake_execute(cmd, **kwargs):
+        if cmd["type"] == "read-dm-conversations":
+            return _conversations(("小美", "10:00", "想了解"))
+        if cmd["type"] == "read-dm-threads":
+            return _threads({"title": "小美", "found": True, "isGroup": False,
+                             "messages": [{"time": "09:00", "fromMe": False, "text": "你好"},
+                                          {"time": "09:01", "fromMe": False, "text": "想了解获客"},
+                                          {"time": "09:02", "fromMe": False, "text": "多少钱"}]})
+        return {"ok": True, "status": "sent_ok", "code": "message_visible_in_conversation"}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    monkeypatch.setattr(autoreply, "_judge",
+                        lambda *a, **k: seen_content.append(a[3]) or (True, "命中"))
+    con = autoreply._connect(ctx.db_path)
+    try:
+        autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                           86400, 50, {"send-dm-chat": 10})
+    finally:
+        con.close()
+    assert seen_content == ["你好\n想了解获客\n多少钱"]
+
+
+def test_missing_conversation_is_not_marked_seen(tmp_path, monkeypatch):
+    """会话本轮没找到（如陌生人折叠层没点开）不能记指纹，否则下一轮永远不再读。"""
+    ctx = _ctx(tmp_path)
+    _scope(monkeypatch, tmp_path, ctx)
+    calls = []
+
+    def fake_execute(cmd, **kwargs):
+        if cmd["type"] == "read-dm-conversations":
+            return _conversations(("陌生人A", "10:00", "你好"))
+        if cmd["type"] == "read-dm-threads":
+            calls.append(cmd)
+            if len(calls) == 1:
+                return _threads({"title": "陌生人A", "found": False,
+                                 "reason": "会话列表里没有找到该会话"})
+            return _threads({"title": "陌生人A", "found": True, "isGroup": False,
+                             "messages": [{"time": "10:00", "fromMe": False,
+                                           "text": "你好，想了解获客"}]})
+        return {"ok": True, "status": "sent_ok", "code": "message_visible_in_conversation"}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    con = autoreply._connect(ctx.db_path)
+    try:
+        first = autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                                   86400, 50, {"send-dm-chat": 10})
+        # 没记指纹 → 第二轮仍会重新发起 read-dm-threads
+        second = autoreply._dm_pass(ctx.db_path, ctx, _cfg(), con, "acc-1", True,
+                                    86400, 50, {"send-dm-chat": 10})
+    finally:
+        con.close()
+    assert first["sent"] == 0
+    assert second["sent"] == 1
+    assert len(calls) == 2
 
 
 def test_duplicate_message_is_not_replied_twice(tmp_path, monkeypatch):

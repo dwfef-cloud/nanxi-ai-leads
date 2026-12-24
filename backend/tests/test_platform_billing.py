@@ -293,10 +293,10 @@ def test_works_and_assets_isolated_between_users(client):
 
     gen_a = client.post(
         "/api/platform/generate",
-        json={"module": "video", "modelId": "mock-image", "params": {"prompt": "门店图", "images": ["asset:" + asset["id"]]}},
+        json={"module": "video", "modelId": "mock-video", "params": {"prompt": "门店图", "images": ["asset:" + asset["id"]]}},
         headers=_headers(tok_a),
     ).json()["works"][0]
-    assert gen_a["amountCents"] == 100
+    assert gen_a["amountCents"] == 1500
     wa = _poll(client, tok_a, gen_a["id"], 2)
     assert wa["status"] == "succeeded"
 
@@ -307,7 +307,7 @@ def test_works_and_assets_isolated_between_users(client):
     # B 不能引用 A 的素材
     r = client.post(
         "/api/platform/generate",
-        json={"module": "video", "modelId": "mock-image", "params": {"prompt": "盗用", "images": ["asset:" + asset["id"]]}},
+        json={"module": "video", "modelId": "mock-video", "params": {"prompt": "盗用", "images": ["asset:" + asset["id"]]}},
         headers=_headers(tok_b),
     )
     assert r.status_code == 400 and "无权使用" in r.json()["detail"]

@@ -994,3 +994,6 @@ video:fullscreen {
   object-position: center center !important;
   background: #000 !important;
 }
+
+/* 作品卡片标题角标不拦截图片点击放大（点击穿透到下层 img） */
+.ex-card .badge-tl { pointer-events: none; }

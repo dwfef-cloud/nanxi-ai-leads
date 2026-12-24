@@ -44,9 +44,16 @@
   };
   PM.modelOptionsHtml = function (module, selectedId) {
     var list = S.models[module] || [];
-    return list.map(function (m) {
-      return '<option value="' + esc(m.id) + '"' + (m.id === selectedId ? " selected" : "") + '>' + esc(m.title) + '</option>';
-    }).join("");
+    function opt(m) { return '<option value="' + esc(m.id) + '"' + (m.id === selectedId ? " selected" : "") + '>' + esc(m.title) + '</option>'; }
+    if (module === "video") {
+      var vids = list.filter(function (m) { return m.type !== "image"; });
+      var imgs = list.filter(function (m) { return m.type === "image"; });
+      if (vids.length && imgs.length) {
+        return '<optgroup label="视频模型">' + vids.map(opt).join("") + '</optgroup>' +
+          '<optgroup label="图片模型">' + imgs.map(opt).join("") + '</optgroup>';
+      }
+    }
+    return list.map(opt).join("");
   };
   /* 视频/探店底部的「视频设置」摘要与弹层 */
   PM.settingsSummary = function (module) {
@@ -108,7 +115,17 @@
       if (!loading[module]) {
         loading[module] = (async function () {
           var res = await api("/models?module=" + encodeURIComponent(module));
-          S.models[module] = res || [];
+          var items = res || [];
+          if (module === "video") {
+            // 双保险：视频创作保留「生视频 + 生成图片」两类模型，剔除无 prompt 的工具模型（旧后端/缓存仍可能混入）；
+            // 视频模型排前、图片模型排后
+            items = items.filter(function (m) {
+              if (!m || (m.type !== "video" && m.type !== "image")) return false;
+              return (m.schema || []).some(function (p) { return p && p.key === "prompt"; });
+            });
+            items.sort(function (a, b) { return (a.type === "video" ? 0 : 1) - (b.type === "video" ? 0 : 1); });
+          }
+          S.models[module] = items;
           return S.models[module];
         })();
       }
@@ -149,6 +166,19 @@
   };
 
   /* ---------------- 提交生成（四模块共用） ---------------- */
+  /* 视频/探店提交成功后自动切到右栏「我的作品」并预置生成中卡片，避免停在「作品示例」看不到任务状态 */
+  PM.showWorksAfterGenerate = function (module, works) {
+    if (module !== "video" && module !== "store") return;
+    if (!works || !works.length) return;
+    var c = PM.worksCache[module];
+    if (!c) c = PM.worksCache[module] = { items: [], loaded: true, loading: false, error: "" };
+    var seen = {};
+    works.forEach(function (w) { seen[w.id] = 1; });
+    c.items = works.concat((c.items || []).filter(function (x) { return !seen[x.id]; })).slice(0, 30);
+    c.loaded = true; c.error = "";
+    if (PM.UI[module]) PM.UI[module].panelTab = "works";
+    if (S.view === module) PM.repaintPanel(module);
+  };
   PM.generate = async function (module, opts) {
     opts = opts || {};
     if (S.busy[module]) return null;
@@ -173,6 +203,7 @@
       var works = (res && res.works) || [];
       S.results[module] = works.concat(S.results[module] || []).slice(0, 20);
       works.forEach(function (w) { P.watchWork(w.id, module); });
+      PM.showWorksAfterGenerate(module, works);
       if (!opts.silent) toast("已提交生成");
       P.refreshMe();
       return res;
@@ -196,7 +227,7 @@
     if (w.status === "succeeded" && w.files && w.files.length && !w.files[0].pending) {
       var url = P.fileUrl(w, 0);
       if (w.kind === "image") {
-        return '<div class="ex-card">' + badge + '<img src="' + esc(url) + '" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:1"></div>';
+        return '<div class="ex-card">' + badge + '<img src="' + esc(url) + '" alt="" data-img-zoom="' + esc(url) + '" data-img-zoom-title="' + esc(w.title || "") + '" title="点击放大" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:1;cursor:zoom-in"></div>';
       }
       return '<div class="ex-card">' + badge + '<video src="' + esc(url) + '" controls playsinline preload="metadata"></video></div>';
     }
@@ -412,6 +443,15 @@
     }
     if (t.closest(".vd-ctl")) { PM.closePops(); return; }
     PM.closePops();
+
+    var zimg = t.closest("[data-img-zoom]");
+    if (zimg) {
+      ev.preventDefault();
+      var zurl = zimg.getAttribute("data-img-zoom");
+      var zt = zimg.getAttribute("data-img-zoom-title") || "";
+      if (P.openImageZoom) P.openImageZoom(zurl, zt);
+      return;
+    }
 
     var reBtn = t.closest("[data-native-reenter]");
     if (reBtn) { PM.reloadNative(reBtn.getAttribute("data-native-reenter")); return; }

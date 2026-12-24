@@ -313,3 +313,140 @@ def test_own_work_stay_defaults_and_zero_disable():
     assert autoreply._own_work_stay_ms({}) == (10000, 20000)
     assert autoreply._own_work_stay_ms({"ownWorkStayMin": 0, "ownWorkStayMax": 0}) == (0, 0)
     assert autoreply._own_work_stay_ms({"ownWorkStayMin": 30, "ownWorkStayMax": 5}) == (5000, 30000)
+
+
+# ---------------------------------------------------------------- 别人作品下的评论回复（2026-12-24）
+OTHER_VIDEO = "https://www.douyin.com/video/7999999999999999999"
+
+
+def _seed_my_comment(db: Path, text: str = "这个功能很实用", url: str = OTHER_VIDEO,
+                     account_id: str = "acc-1") -> None:
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS live_action_results ("
+        "id INTEGER PRIMARY KEY, task_id TEXT, action TEXT, keyword TEXT, title TEXT,"
+        "url TEXT, text TEXT, status TEXT, code TEXT, created_ms INTEGER,"
+        "account_id TEXT, run_id TEXT, author_name TEXT, published_at TEXT,"
+        "published_text TEXT)")
+    con.execute(
+        "INSERT INTO live_action_results (task_id,action,keyword,title,url,text,status,code,"
+        "created_ms,account_id,run_id,author_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("leadgen-1", "post-comment", "获客", "同行视频", url, text, "sent_ok", "sent_ok",
+         1798000000000, account_id, "run-1", "别人"))
+    con.commit()
+    con.close()
+
+
+def _run_others(tmp_path, monkeypatch, comments, cfg=None, task_id="ar-other-reply"):
+    ctx = _ctx(tmp_path, task_id=task_id)
+    _seed_my_comment(ctx.db_path)
+    effective = cfg or _cfg()
+    actions = autoreply._reply_actions(effective)
+    monkeypatch.setattr(autoreply, "_own_works", lambda *a, **k: ([], SELF))
+    monkeypatch.setattr(autoreply, "_action_delay", lambda *a, **k: None)
+    monkeypatch.setattr(autoreply, "_judge", lambda *a, **k: (True, "命中"))
+    monkeypatch.setattr(autoreply, "_comment_text",
+                        lambda *a, **k: {"ok": True, "text": "谢谢回复"})
+    monkeypatch.setattr(autoreply, "_notify", lambda *a, **k: None)
+    calls = []
+
+    def fake_execute(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd["type"] == "read-comments":
+            return {"ok": True, "comments": comments}
+        return {"ok": True, "items": []}
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    steps = []
+
+    def fake_step(db_path, ctx_, cfg_, account_id, action, **kw):
+        steps.append({"action": action, **kw})
+        return {"action": action, "ok": True, "status": "sent_ok", "code": "sent_ok",
+                "text": kw.get("text", "")}
+
+    monkeypatch.setattr(autoreply, "_comment_step", fake_step)
+    con = autoreply._connect(ctx.db_path)
+    try:
+        got = autoreply._others_replies_pass(
+            ctx.db_path, ctx, effective, con, "acc-1",
+            autoreply._lookback_seconds(effective), actions,
+            {k: 3 for k in actions}, {k: 0 for k in actions}, SELF)
+    finally:
+        con.close()
+    return got, steps, calls
+
+
+def _my_other_top(**kw) -> dict:
+    base = {
+        "nickname": SELF, "text": "这个功能很实用", "commentId": "7900000000000000001",
+        "userId": "MS4wLjABAAAAself-uid", "isAuthor": False, "depth": 0,
+        "parentIdx": -1, "ageMinutes": 120, "videoUrl": OTHER_VIDEO,
+        "videoId": "7999999999999999999", "caption": "同行视频",
+    }
+    base.update(kw)
+    return base
+
+
+def test_others_video_reply_after_my_comment_is_acted(tmp_path, monkeypatch):
+    """我在别人作品下发过评论，有人回复我 → 评论回复链路也要处理（不再只看自己作品）。"""
+    comments = [_my_other_top(),
+                _other(videoUrl=OTHER_VIDEO, videoId="7999999999999999999",
+                       commentId="7900000000000000002", nickname="路人乙",
+                       text="请教下怎么用", ageMinutes=5)]
+    got, steps, calls = _run_others(tmp_path, monkeypatch, comments)
+    assert got["acted"] == 1
+    assert [s["action"] for s in steps] == ["reply-comment"]
+    assert steps[0]["comment_id"] == "7900000000000000002"
+    read = [c for c in calls if c["type"] == "read-comments"][0]
+    assert read["videoUrls"] == [OTHER_VIDEO]
+
+
+def test_others_video_reply_without_my_comment_is_ignored(tmp_path, monkeypatch):
+    """别人作品下我根本没评论过（正文对不上）→ 那里的回复与我无关。"""
+    comments = [_top(videoUrl=OTHER_VIDEO, videoId="7999999999999999999",
+                     text="别人的评论"),
+                _other(videoUrl=OTHER_VIDEO, videoId="7999999999999999999",
+                       ageMinutes=5)]
+    got, steps, _ = _run_others(tmp_path, monkeypatch, comments)
+    assert got["acted"] == 0 and steps == []
+
+
+def test_others_video_reply_not_older_than_my_comment(tmp_path, monkeypatch):
+    """回复比我的评论还早（或同时）→ 不是回我。"""
+    comments = [_my_other_top(ageMinutes=5),
+                _other(videoUrl=OTHER_VIDEO, videoId="7999999999999999999",
+                       commentId="7900000000000000003", ageMinutes=30)]
+    got, steps, _ = _run_others(tmp_path, monkeypatch, comments)
+    assert got["acted"] == 0 and steps == []
+
+
+def test_others_video_reply_requires_sent_ok_record(tmp_path, monkeypatch):
+    """只认 sent_ok 的评论回执；失败/未确认的评论没有真的发出去，不能拿来当锚点。"""
+    ctx = _ctx(tmp_path, task_id="ar-other-status")
+    _seed_my_comment(ctx.db_path)
+    con = sqlite3.connect(ctx.db_path)
+    con.execute("UPDATE live_action_results SET status='sent_fail'")
+    con.commit()
+    con.close()
+    assert autoreply._my_other_commented_videos(ctx.db_path, "acc-1") == []
+
+
+# ---------------------------------------------------------------- 同行话术识别（2026-12-24）
+def test_peer_pitch_messages_are_filtered_by_judge(tmp_path):
+    """截图里的同行推销话术：直接判掉，不回复不发私信（即使没开 AI 研判）。"""
+    cfg = _cfg(useAiJudge=False, keywords="")
+    examples = [
+        ("嗯哼，是个实干家",
+         "抱歉打扰，我们自研了一个AI工具，可以自动挖掘意向客户，数字人快速成片，"
+         "省去拍摄剪辑。开发团队直营，没有中间环节，费用较同行有优势。如果刚好用得上，可以交流一下。"),
+        ("小城的朵朵朵生活",
+         "截流获客，无限私信，像我这样直接对接你的客户，加我了解。电话/VX: 1319424244"),
+        ("40691345711", "像我这样不错过你的最新评论，专业获客工具免费测试"),
+    ]
+    for nick, text in examples:
+        ok, reason = autoreply._judge(str(tmp_path / "x.db"), cfg, nick, text)
+        assert ok is False and "同行" in reason, (nick, reason)
+    # 真实客户询价不能被误杀
+    ok, reason = autoreply._judge(str(tmp_path / "x.db"), cfg, "小美",
+                                  "你好，想了解下你们的获客系统多少钱")
+    assert ok is True, reason

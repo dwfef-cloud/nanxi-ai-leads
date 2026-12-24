@@ -626,6 +626,17 @@
   }
 
   /* ============================== 作品库：视频创作 · 我的作品 ============================== */
+  /* 自建平台登录态：AI 创作平台 iframe 与主页面同源，令牌存 localStorage["platform_token_v1"]；机器码由桌面壳注入 */
+  function platformAuthPayload() {
+    var token = "", machine = "";
+    try { token = localStorage.getItem("platform_token_v1") || ""; } catch (e) { /* ignore */ }
+    try {
+      var ds = window.__desktopShell;
+      machine = (ds && ds.machineCode) || (window.__platformMachine && window.__platformMachine()) || "";
+    } catch (e) { /* ignore */ }
+    return { platformToken: token, machineCode: String(machine || "") };
+  }
+
   function libViewInvoke(channel, payload) {
     try {
       var ds = window.__desktopShell;
@@ -664,7 +675,7 @@
     LIB.loading = true;
     if (manual) { LIB.error = ""; LIB.needLogin = false; }
     updateLib();
-    libViewInvoke("ggai-my-works", {}).then(function (res) {
+    libViewInvoke("ggai-my-works", platformAuthPayload()).then(function (res) {
       LIB.loading = false;
       LIB.lastLoadAt = Date.now();
       if (res && res.success) {
@@ -775,7 +786,9 @@
     st.phase = "downloading";
     st.error = "";
     updateLib();
-    libViewInvoke("ggai-download-work", { task: { id: w.id, url: w.url, title: w.title, modelName: w.modelName, createdAt: w.createdAt } }).then(function (res) {
+    var dlPayload = platformAuthPayload();
+    dlPayload.task = { id: w.id, url: w.url, title: w.title, modelName: w.modelName, createdAt: w.createdAt, platform: !!w.platform };
+    libViewInvoke("ggai-download-work", dlPayload).then(function (res) {
       if (!(res && res.success && res.file && res.file.filePath)) {
         st.phase = "error";
         st.error = (res && res.error) || "下载失败，点此重试";

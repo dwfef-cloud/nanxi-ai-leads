@@ -760,6 +760,15 @@ def _judge(db_path, cfg: dict, nickname: str, content: str) -> tuple[bool, str]:
     excluded = {n.casefold() for n in _names(cfg.get("excludeUsers"))}
     if nickname.casefold() in excluded:
         return False, "在排除用户名单里"
+    # 同行/竞品一律不理会（2026-12-24 用户截图：陌生人私信里来推销截流/无限私信/
+    # 自研 AI 获客工具的同行）。硬规则先判，不花模型调用，也不被关键词/AI 开关绕过。
+    try:
+        from app.execution import live_leadgen
+        peer = live_leadgen.peer_block_reason({"nickname": nickname, "text": content})
+    except Exception:  # noqa: BLE001 规则模块异常不能影响正常回复
+        peer = None
+    if peer:
+        return False, peer
     keywords = _names(cfg.get("keywords"))
     hit = [k for k in keywords if k.casefold() in (content or "").casefold()]
     if keywords and not hit:
@@ -863,7 +872,8 @@ def run(db_path, rec: dict, ctx) -> None:
     elif _enabled(cfg, "watchComments", default=False):
         sources.append("作品评论（已勾选但没开任何动作，只记录不回复）")
     if reply_actions:
-        sources.append(f"评论回复（{'、'.join(_ACTION_LABEL.get(k, k) for k in reply_actions)}）")
+        sources.append(f"评论回复（{'、'.join(_ACTION_LABEL.get(k, k) for k in reply_actions)}；"
+                       f"含自己作品与别人作品下的楼中楼）")
     if notice_actions:
         sources.append("互动通知（" + "、".join(
             _NOTICE_SCENE_LABEL[k] + "→" + "/".join(_ACTION_LABEL.get(a, a)
@@ -935,6 +945,16 @@ def run(db_path, rec: dict, ctx) -> None:
                     scanned += got["scanned"]
                     stats.update({"sent": sent, "scanned": scanned,
                                   "replyActed": acted_replies})
+                    # 别人作品下「我评论后别人回我」：我评论过的视频回读评论区楼中楼。
+                    got = _others_replies_pass(db_path, ctx, cfg, con, account_id, lookback,
+                                               reply_actions,
+                                               {k: v for k, v in caps.items()
+                                                if k in reply_actions},
+                                               used, nickname)
+                    acted_replies += got["acted"]
+                    scanned += got["scanned"]
+                    stats.update({"sent": sent, "scanned": scanned,
+                                  "replyActed": acted_replies})
                 if notice_actions:
                     got = _notice_pass(db_path, ctx, cfg, con, account_id, lookback,
                                        notice_actions, caps, used)
@@ -990,7 +1010,9 @@ def _dm_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
         return {"sent": 0, "scanned": 0}
     if res.get("strangerOpened"):
         runners.log(ctx, "已展开会话列表里的「陌生人消息」折叠入口，陌生人发的私信一并纳入本轮判断")
-    conversations = [c for c in (res.get("conversations") or []) if c.get("title")]
+    conversations = [c for c in (res.get("conversations") or [])
+                     if c.get("title")
+                     and not str(c.get("title")).strip().startswith(("陌生人消息", "陌生人的消息"))]
     if not conversations:
         runners.log(ctx, "私信会话列表为空（该账号暂无会话，或页面未渲染完）")
         return {"sent": 0, "scanned": 0}
@@ -1033,13 +1055,17 @@ def _dm_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
         th = thread_by_title.get(title)
         if th is None:
             continue
-        if not th.get("found") and str(th.get("reason") or "").startswith("读取失败"):
+        # 会话没找到（例如「陌生人消息」折叠层没点开）不记指纹：记了就永远
+        # 当成已看过，下一轮再也不会重试这个会话。
+        if not th.get("found"):
+            continue
+        if str(th.get("reason") or "").startswith("读取失败"):
             continue
         _mark_conversation(con, ctx.task_id, account_id, title, fingerprint)
         marked += 1
     con.commit()
     if marked < len(batch):
-        runners.log(ctx, f"有 {len(batch) - marked} 个会话读取失败，本轮不记指纹、下一轮重试",
+        runners.log(ctx, f"有 {len(batch) - marked} 个会话本轮没读到（未记指纹，下一轮重试）",
                     "warn")
 
     sent = 0
@@ -1060,17 +1086,27 @@ def _dm_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
         messages = thread.get("messages") or []
         if not messages:
             continue
-        last = messages[-1]
+        # 2026-12-24 用户口径：不能只取会话最后一条判断，也不能因为最后一句是我说的
+        # 就整会话跳过。先把「我最后一次发言之后对方连续发来的消息」合并成一条待处理
+        # 内容；如果最后一句是我说的且后面没有新来消息，仍回看对方最近几条（靠 seen
+        # 去重，处理过的不重复回，未处理过的不丢）。
+        clean = [(bool(m.get("fromMe")), str(m.get("text") or "").strip())
+                 for m in messages if str(m.get("text") or "").strip()]
+        if not clean:
+            continue
+        last_mine = max((i for i, (mine, _text) in enumerate(clean) if mine), default=-1)
+        after = [text for mine, text in clean[last_mine + 1:] if not mine]
+        if after:
+            inbound = after
+        else:
+            inbound = [text for mine, text in clean if not mine][-3:]
+        if not inbound:
+            continue
         scanned += 1
-        content = str(last.get("text") or "").strip()
+        content = "\n".join(inbound)[:500]
         # 对方主页标识（壳侧会话面板锚点）：关键词规则勾「关注用户」时用它下发
         # follow-user；读不到就是空串，关注这步跳过、私信照发（不按昵称猜人）。
         uid = str(thread.get("uid") or "").strip()
-        if last.get("fromMe"):
-            # 最后一句是我说的：等对方回，不重复追问
-            continue
-        if not content:
-            continue
         event_key = hashlib.sha256(f"{title}|{content}".encode("utf-8")).hexdigest()[:16]
         if store.seen_has(db_path, ctx.task_id, f"dm|{event_key}"):
             _event(db_path, task_id=ctx.task_id, account_id=account_id, source="dm",
@@ -1868,115 +1904,16 @@ def _comment_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
 # --------------------------------------------------------------------------
 # 评论回复：有人回复了我的评论
 # --------------------------------------------------------------------------
-def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
-                  lookback: float, actions: dict, caps: dict, used: dict,
-                  nickname: str, batch_size: int | None = None) -> dict:
-    """一轮「评论回复」处理：进我的作品 → 读评论区楼中楼 → 找「别人回复了我的评论」。
-
-    为什么必须进作品，而不是翻通知：抖音顶栏通知弹层只有「赞了你的作品 / 关注了你 /
-    赞了你的评论」三类，47 条历史里一条「回复了你的评论」都没有（2026-11-18 实证）。
-    真实的回复关系就在自己作品的评论区里。
-
-    判定要同时满足，缺一不可：
-      1. 子项 depth > 0：确实挂在某条评论下面，不是一级评论
-      2. 同一楼中楼里有我发的评论 —— 我没在这层楼里说过话，别人发言就与我无关
-      3. 子项不是我，且比我最后一次发言更晚（age 更小）：别人回我的前提是我先说过话
-    """
+def _process_replies(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
+                     replies: list[dict], reply_actions: list[str], caps: dict,
+                     used: dict) -> dict:
+    """把已识别出的「别人回复我的评论」逐条研判并执行四个动作（自己作品/别人作品共用）。"""
     from app.runtime import runners
-
-    if not actions:
-        return {"scanned": 0, "acted": 0}
-    works, self_name = _own_works(db_path, ctx, account_id)
-    self_name = self_name or nickname
-    if not works:
-        runners.log(ctx, "没读到自己作品列表，本轮跳过评论回复", "warn")
-        return {"scanned": 0, "acted": 0}
-    batch = _next_work_batch(db_path, ctx.task_id, account_id, "reply", works,
-                             batch_size or COMMENT_VIDEOS_PER_PASS)
-    urls = [str(w["url"]) for w in batch]
-    if len(works) > len(urls):
-        runners.log(ctx, f"本轮浏览楼中楼：{len(urls)} 篇（主页共 {len(works)} 篇，按批轮换）")
-    stay_lo, stay_hi = _own_work_stay_ms(cfg)
-    # 时间窗口一律在后端判：页面那套年龄解析不认「11月05日 20:42」这种绝对日期。
-    res = browser.execute({"type": "read-comments", "accountId": account_id,
-                           "videoUrls": urls, "limit": REPLY_LIMIT_PER_VIDEO,
-                           "expandSubComments": True, "commentWindowMinutes": 0,
-                           "ownWorkDwellMinMs": stay_lo, "ownWorkDwellMaxMs": stay_hi},
-                          db_path=db_path, account_id=account_id, log=_log_cb(ctx),
-                          stop_check=ctx.stop.is_set,
-                          timeout=300.0 + len(urls) * (stay_hi / 1000.0 + 20.0))
-    if not res.get("ok"):
-        runners.log(ctx, f"读取作品评论区失败：{res.get('error') or '未知原因'}", "warn")
-        return {"scanned": 0, "acted": 0}
-
-    raw = [c for c in (res.get("comments") or []) if isinstance(c, dict)]
-    # 2026-12-19 用户口径：评论回复只回「最近一天内、还没回应过的」
-    minutes = int(max(1, min(COMMENT_REPLY_WINDOW_MINUTES, lookback // 60)))
-
-    def mine_of(c: dict) -> bool:
-        """这条评论是不是我发的。
-
-        isAuthor 来自页面的「作者」徽章，只在作品作者本人视角稳定 ——
-        换第二个账号读同一页时徽章读不到、isAuthor 全 false（真机实测）。
-        所以昵称兜底必须留着。
-        """
-        if c.get("isAuthor"):
-            return True
-        return bool(self_name and str(c.get("nickname") or "").strip() == self_name)
-
-    def age_of(c: dict):
-        age = c.get("ageMinutes")
-        if not isinstance(age, (int, float)):
-            age = _comment_age_minutes(str(c.get("publishedText") or ""))
-        return age
-
-    # 按一级评论分组。抖音的二级评论在 DOM 上是**扁平一层**：我回复了「1A.」，
-    # 别人回复我，两者 depth 都是 1、parent 都是「1A.」（2026-11-18 真机实测），
-    # 所以「父评论是不是我」判不出「谁回复谁」。平台评论接口有 reply_id，但要
-    # 签名参数，页面内直接 fetch 会超时（14s 拿不到）。
-    # 可用的判据：同一楼中楼里，**在我最后一次发言之后**出现的新回复就是有人回了我 ——
-    # 别人回我的前提是我先在这层楼里说过话。
-    groups: dict[int, list[dict]] = {}
-    toomany = 0
-    for item in raw:
-        if int(item.get("depth") or 0) <= 0:
-            continue
-        parent_idx = item.get("parentIdx")
-        if not isinstance(parent_idx, int) or parent_idx < 0 or parent_idx >= len(raw):
-            toomany += 1
-            continue
-        groups.setdefault(parent_idx, []).append(item)
-
-    replies: list[dict] = []
-    for parent_idx, siblings in groups.items():
-        mine_ages = [a for a in (age_of(c) for c in siblings if mine_of(c))
-                     if isinstance(a, (int, float))]
-        if not mine_ages:
-            # 这层楼里我没说过话 → 别人在这里发言不是「回复我」
-            continue
-        last_mine_age = min(mine_ages)     # age 越小越新 = 我最后一次发言
-        for item in siblings:
-            if mine_of(item):
-                continue
-            age = age_of(item)
-            if age is None or age > minutes:
-                continue
-            # 比我最后一次发言更早的，可能是回复别人（或就在回我上一句），不重复处理
-            if age >= last_mine_age:
-                continue
-            replies.append({**item, "ageMinutes": age,
-                            "parentText": str(raw[parent_idx].get("text") or "")[:120]})
-    if not replies:
-        runners.log(ctx, f"读了 {len(urls)} 个作品的楼中楼：这轮没有「别人回复我的评论」"
-                         f"（子回复总数 {sum(1 for c in raw if int(c.get('depth') or 0) > 0)}，"
-                         f"其中在我发言之后的新回复 0 条，认不出父评论的 {toomany} 条）")
-        return {"scanned": 0, "acted": 0}
 
     scanned = 0
     acted = 0
     handled = 0
     cursor = 0
-    reply_actions = list(actions.keys())
     for item in replies:
         if ctx.stop.is_set() or handled >= REPLY_ACTIONS_PER_PASS:
             break
@@ -2103,6 +2040,230 @@ def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: 
                  f"{reason}；" + (skipped_reason or "动作未确认"), receipts,
                  retryable=retryable)
     return {"scanned": scanned, "acted": acted}
+
+
+def _replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
+                  lookback: float, actions: dict, caps: dict, used: dict,
+                  nickname: str, batch_size: int | None = None,
+                  *, works_override: list[dict] | None = None,
+                  anchor_map: dict[str, set[str]] | None = None,
+                  rotation_kind: str = "reply",
+                  label: str = "自己作品") -> dict:
+    """一轮「评论回复」处理：进我的作品 → 读评论区楼中楼 → 找「别人回复了我的评论」。
+
+    为什么必须进作品，而不是翻通知：抖音顶栏通知弹层只有「赞了你的作品 / 关注了你 /
+    赞了你的评论」三类，47 条历史里一条「回复了你的评论」都没有（2026-11-18 实证）。
+    真实的回复关系就在自己作品的评论区里。
+
+    判定要同时满足，缺一不可：
+      1. 子项 depth > 0：确实挂在某条评论下面，不是一级评论
+      2. 同一楼中楼里有我发的评论 —— 我没在这层楼里说过话，别人发言就与我无关
+      3. 子项不是我，且比我最后一次发言更晚（age 更小）：别人回我的前提是我先说过话
+    """
+    from app.runtime import runners
+
+    if not actions:
+        return {"scanned": 0, "acted": 0}
+    if works_override is not None:
+        works, self_name = works_override, nickname
+    else:
+        works, self_name = _own_works(db_path, ctx, account_id)
+        self_name = self_name or nickname
+    if not works:
+        runners.log(ctx, f"没读到{label}列表，本轮跳过评论回复", "warn")
+        return {"scanned": 0, "acted": 0}
+    batch = _next_work_batch(db_path, ctx.task_id, account_id, rotation_kind, works,
+                             batch_size or COMMENT_VIDEOS_PER_PASS)
+    urls = [str(w["url"]) for w in batch]
+    if len(works) > len(urls):
+        runners.log(ctx, f"本轮浏览{label}评论区楼中楼：{len(urls)} 篇"
+                         f"（共 {len(works)} 篇，按批轮换）")
+    stay_lo, stay_hi = _own_work_stay_ms(cfg)
+    # 时间窗口一律在后端判：页面那套年龄解析不认「11月05日 20:42」这种绝对日期。
+    res = browser.execute({"type": "read-comments", "accountId": account_id,
+                           "videoUrls": urls, "limit": REPLY_LIMIT_PER_VIDEO,
+                           "expandSubComments": True, "commentWindowMinutes": 0,
+                           "ownWorkDwellMinMs": stay_lo, "ownWorkDwellMaxMs": stay_hi},
+                          db_path=db_path, account_id=account_id, log=_log_cb(ctx),
+                          stop_check=ctx.stop.is_set,
+                          timeout=300.0 + len(urls) * (stay_hi / 1000.0 + 20.0))
+    if not res.get("ok"):
+        runners.log(ctx, f"读取作品评论区失败：{res.get('error') or '未知原因'}", "warn")
+        return {"scanned": 0, "acted": 0}
+
+    raw = [c for c in (res.get("comments") or []) if isinstance(c, dict)]
+    # 2026-12-19 用户口径：评论回复只回「最近一天内、还没回应过的」
+    minutes = int(max(1, min(COMMENT_REPLY_WINDOW_MINUTES, lookback // 60)))
+
+    def is_anchor(c: dict) -> bool:
+        """别人作品下我发过的那条评论：按我发出时的正文定位（没有作者徽章可依赖）。"""
+        if not anchor_map:
+            return False
+        key = _comment_key(c.get("text"))
+        return bool(key and key in anchor_map.get(_video_key(c.get("videoUrl")), set()))
+
+    def mine_of(c: dict) -> bool:
+        """这条评论是不是我发的。
+
+        isAuthor 来自页面的「作者」徽章，只在作品作者本人视角稳定 ——
+        换第二个账号读同一页时徽章读不到、isAuthor 全 false（真机实测）。
+        所以昵称兜底必须留着；别人作品下再用「我发过的正文」兜底。
+        """
+        if c.get("isAuthor") or is_anchor(c):
+            return True
+        return bool(self_name and str(c.get("nickname") or "").strip() == self_name)
+
+    def age_of(c: dict):
+        age = c.get("ageMinutes")
+        if not isinstance(age, (int, float)):
+            age = _comment_age_minutes(str(c.get("publishedText") or ""))
+        return age
+
+    # 按一级评论分组。抖音的二级评论在 DOM 上是**扁平一层**：我回复了「1A.」，
+    # 别人回复我，两者 depth 都是 1、parent 都是「1A.」（2026-11-18 真机实测），
+    # 所以「父评论是不是我」判不出「谁回复谁」。平台评论接口有 reply_id，但要
+    # 签名参数，页面内直接 fetch 会超时（14s 拿不到）。
+    # 可用的判据：同一楼中楼里，**在我最后一次发言之后**出现的新回复就是有人回了我 ——
+    # 别人回我的前提是我先在这层楼里说过话。
+    groups: dict[int, list[dict]] = {}
+    toomany = 0
+    for item in raw:
+        if int(item.get("depth") or 0) <= 0:
+            continue
+        parent_idx = item.get("parentIdx")
+        if not isinstance(parent_idx, int) or parent_idx < 0 or parent_idx >= len(raw):
+            toomany += 1
+            continue
+        groups.setdefault(parent_idx, []).append(item)
+
+    replies: list[dict] = []
+    for parent_idx, siblings in groups.items():
+        parent_item = raw[parent_idx]
+        # 别人作品下我发的是一条一级评论时，父评论本身就是我的发言；
+        # 挂在这条下面的子回复都是「回复我」。
+        parent_is_mine = is_anchor(parent_item)
+        mine_ages = [a for a in (age_of(c) for c in siblings if mine_of(c))
+                     if isinstance(a, (int, float))]
+        if parent_is_mine:
+            parent_age = age_of(parent_item)
+            if isinstance(parent_age, (int, float)):
+                mine_ages.append(parent_age)
+        if not mine_ages:
+            # 这层楼里我没说过话 → 别人在这里发言不是「回复我」
+            continue
+        last_mine_age = min(mine_ages)     # age 越小越新 = 我最后一次发言
+        for item in siblings:
+            if mine_of(item):
+                continue
+            age = age_of(item)
+            if age is None or age > minutes:
+                continue
+            # 比我最后一次发言更早的，可能是回复别人（或就在回我上一句），不重复处理
+            if age >= last_mine_age:
+                continue
+            replies.append({**item, "ageMinutes": age,
+                            "parentText": str(raw[parent_idx].get("text") or "")[:120]})
+    if not replies:
+        runners.log(ctx, f"读了 {len(urls)} 个作品的楼中楼：这轮没有「别人回复我的评论」"
+                         f"（子回复总数 {sum(1 for c in raw if int(c.get('depth') or 0) > 0)}，"
+                         f"其中在我发言之后的新回复 0 条，认不出父评论的 {toomany} 条）")
+        return {"scanned": 0, "acted": 0}
+
+    return _process_replies(db_path, ctx, cfg, con, account_id, replies,
+                            list(actions.keys()), caps, used)
+
+
+def _comment_key(text) -> str:
+    """评论正文比对键：去空白 + 大小写归一（平台可能插入不可见空白）。"""
+    return re.sub(r"\s+", "", str(text or "")).casefold()
+
+
+def _video_key(raw) -> str:
+    """视频地址归一成 video:<id>，链接带不带 query/尾斜杠都能对上。"""
+    text = str(raw or "")
+    m = re.search(r"/video/(\d{6,})", text)
+    if m:
+        return "video:" + m.group(1)
+    return text.split("?")[0].rstrip("/")
+
+
+MY_OTHER_COMMENT_KEEP_DAYS = 14
+OTHERS_COMMENT_VIDEOS_PER_PASS = 2
+OTHERS_COMMENT_LIMIT = 60
+
+
+def _my_other_commented_videos(db_path, account_id: str, *, exclude_urls=(),
+                               limit: int = 24, keep_days: int = MY_OTHER_COMMENT_KEEP_DAYS
+                               ) -> list[dict]:
+    """我评论过的别人作品（来自线索获客实际发出的主评/回复回执 live_action_results）。
+
+    只认 sent_ok 的 post-comment / reply-comment，记录了目标视频地址与我发出的正文。
+    手动在手机上评论的作品没有本地记录，不在本表覆盖范围内（不猜、不扫全站）。
+    """
+    now_ms = int(time.time() * 1000)
+    exclude = {_video_key(u) for u in exclude_urls if u}
+    con = None
+    try:
+        con = sqlite3.connect(str(db_path), timeout=10)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "SELECT url, text, created_ms FROM live_action_results"
+            " WHERE account_id=? AND action IN ('post-comment','reply-comment')"
+            " AND status='sent_ok' ORDER BY created_ms DESC, id DESC LIMIT 300",
+            (str(account_id),)).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if con is not None:
+            con.close()
+    out: dict[str, dict] = {}
+    for row in rows:
+        key = _video_key(row["url"])
+        text = str(row["text"] or "").strip()
+        if not key.startswith("video:") or not text or key in exclude:
+            continue
+        try:
+            stamp = int(row["created_ms"] or 0)
+        except (TypeError, ValueError):
+            stamp = 0
+        if stamp and now_ms - stamp > int(keep_days) * 86400 * 1000:
+            continue
+        vid = key.split(":", 1)[1]
+        item = out.setdefault(key, {"url": f"https://www.douyin.com/video/{vid}",
+                                    "videoId": vid, "texts": [], "created_ms": stamp})
+        ct = _comment_key(text)
+        if ct and all(_comment_key(x) != ct for x in item["texts"]) and len(item["texts"]) < 5:
+            item["texts"].append(text)
+        if len(out) >= limit:
+            break
+    return list(out.values())
+
+
+def _others_replies_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: str,
+                         lookback: float, actions: dict, caps: dict, used: dict,
+                         nickname: str) -> dict:
+    """评论回复（别人作品）：我在别人视频下发过评论，之后有人回复我的那条评论。
+
+    2026-12-24 用户口径：评论回复不能只看自己作品评论区的楼中楼，也要到别人作品下
+    找「我评论后别人回我」。事件源：本账号 live_action_results 里 sent_ok 的主评/回复
+    → 回读这些视频评论区，锚定我发出的正文，取挂在下面的新回复。
+    """
+    if not actions:
+        return {"scanned": 0, "acted": 0}
+    works, _self_name = _own_works(db_path, ctx, account_id)
+    own_urls = [str(w.get("url") or "") for w in works or []]
+    records = _my_other_commented_videos(db_path, account_id, exclude_urls=own_urls)
+    if not records:
+        return {"scanned": 0, "acted": 0}
+    anchor_map = {_video_key(r["url"]): {_comment_key(t) for t in r["texts"]}
+                  for r in records if r.get("texts")}
+    return _replies_pass(db_path, ctx, cfg, con, account_id, lookback, actions, caps, used,
+                         nickname, batch_size=OTHERS_COMMENT_VIDEOS_PER_PASS,
+                         works_override=records, anchor_map=anchor_map,
+                         rotation_kind="other-reply", label="别人作品")
+
+
+
 
 
 # --------------------------------------------------------------------------
@@ -2393,6 +2554,15 @@ def _notice_pass(db_path, ctx, cfg: dict, con: sqlite3.Connection, account_id: s
                    outcome="dedup", note="该通知已处理过")
             continue
 
+        try:
+            from app.execution import live_leadgen
+            peer = live_leadgen.peer_block_reason({"nickname": nick, "text": raw_text})
+        except Exception:  # noqa: BLE001 规则模块异常不能影响正常通知处理
+            peer = None
+        if peer:
+            done("filtered", peer)
+            runners.log(ctx, f"@{nick} 的互动通知跳过：{peer}")
+            continue
         acts = notice_actions[bucket]
         # 熟人白名单：按动作名过滤掉「对熟人跳过」的动作（2026-12-19）。
         familiar_skipped: list[str] = []

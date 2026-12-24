@@ -520,6 +520,10 @@ def model_supported(module: str, model: dict[str, Any]) -> bool:
         # 数字人专用模型（需要形象视频 + 音频）只归「数字人」模块，不混进通用视频创作
         if "source_video_url" in keys or "source_audio_url" in keys:
             return False
+        # 视频创作同时收「生视频」和「生成图片」两类模型：图片模型产出图片作品（kind 由 kind_for 判定为 image）；
+        # 必须有 prompt 字段，视频增强/去字幕/画质增强/去背景这类无 prompt 的工具模型不进列表
+        if "prompt" not in keys or "prompt" not in types:
+            return False
         return model.get("type") in ("image", "video")
     if module == "store":
         # 探店靠「门店信息+口播文案」拼成 prompt，模型必须带 prompt 字段才能提交
@@ -565,6 +569,9 @@ def models_for_module(module: str) -> list[dict[str, Any]]:
     except UpstreamError as exc:
         raise PlatformError(503 if exc.status in (0, 502, 503) else 502, exc.message or "模型服务暂不可用") from exc
     out = [public_model(m) for m in items if model_supported(module, m)]
+    if module == "video":
+        # 生视频模型排在前、生成图片模型排在后（稳定排序，组内保持上游顺序）
+        out.sort(key=lambda m: 0 if m.get("type") == "video" else 1)
     return out
 
 

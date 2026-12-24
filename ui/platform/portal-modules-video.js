@@ -84,6 +84,10 @@
     var maxRefs = rp ? Math.min(rp.maxSize || 6, 6) : 0;
     var prompt = pv.prompt || "";
     var open = PM.UI.video.setOpen === true;
+    var isImg = !!(model && model.type === "image");
+    var genLbl = isImg ? "🖼 立即生成图片" : "✨ 立即生成视频";
+    var setLbl = isImg ? "图片设置" : "视频设置";
+    var ph = isImg ? "描述你想生成的画面，使用 @ 指定参考素材" : "输入视频脚本，使用 @ 指定参考素材";
 
     var thumbs = refs.map(function (a) {
       return '<span class="vd-thumb-sm"><img src="' + esc(a.previewUrl + P.tokenQuery()) + '" alt=""><button type="button" class="x" data-vd-rm="' + esc(a.id) + '" title="移除">×</button></span>';
@@ -113,7 +117,7 @@
         '<div class="vd-script-box">' +
           '<div class="vd-script-top"><span>' + refs.length + ' / ' + maxRefs + ' 参考图</span><button type="button" class="exp" title="放大编辑" data-vd-expand>⛶</button></div>' +
           '<div class="vd-media-row">' + thumbs + addImg + '</div>' +
-          '<textarea class="vd-script" data-p="video:prompt" maxlength="10000" placeholder="输入视频脚本，使用 @ 指定参考素材">' + esc(prompt) + '</textarea>' +
+          '<textarea class="vd-script" data-p="video:prompt" maxlength="10000" placeholder="' + ph + '">' + esc(prompt) + '</textarea>' +
           '<div class="vd-script-bottom"><span data-vd-count>' + prompt.length + ' / 10000</span><span class="sp"></span>' +
             '<button type="button" class="vd-super" data-vd-super>✨ 超级编导</button></div>' +
         '</div>' +
@@ -126,13 +130,13 @@
           '</div>' +
           '<div class="vd-ctl' + (open ? " open" : "") + '" data-set-ctl>' +
             '<span class="ic">⚙</span>' +
-            '<div class="meta"><span class="k">视频设置</span><span class="v" data-set-v data-set-summary="video">' + esc(PM.settingsSummary("video")) + '</span></div>' +
+              '<div class="meta"><span class="k">' + setLbl + '</span><span class="v" data-set-v data-set-summary="video">' + esc(PM.settingsSummary("video")) + '</span></div>' +
             '<button type="button" class="caret" data-set-toggle title="展开设置">▾</button>' +
             '<div class="pop">' + pop + '</div>' +
           '</div>' +
         '</div>' +
         '<button type="button" class="mx-gen" data-mgen="video">' +
-          '<span class="mx-gen-lbl">✨ 立即生成视频</span><span class="q" data-mq="video">计算价格中…</span>' +
+          '<span class="mx-gen-lbl">' + genLbl + '</span><span class="q" data-mq="video">计算价格中…</span>' +
           '<span class="help" title="生成失败自动退回">?</span>' +
         '</button>' +
       '</div>') +
@@ -186,6 +190,7 @@
     var nm = document.querySelector(".vd-main");
     if (nm) nm.scrollTop = top;
     PM.onQuote("video");
+    if ((PM.UI.video.panelTab || "ex") === "works") PM.loadModuleWorks("video", false);
   }
 
   async function uploadRefs(files) {
