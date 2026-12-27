@@ -669,6 +669,41 @@ def _maybe_collect_account_stats(db_path, now_ms: int) -> bool:
     return True
 
 
+def _due_batch_follow(db_path, now_ms: int) -> dict:
+    """批量跟进定时任务到点触发（任务表 batch_follow_tasks.next_run_ms）。
+
+    这些任务不在 sched_store 的 KINDS 排期表里，单独检查；启动后由 batch_runner
+    执行，run 结束时 batch_follow.on_run_finished 负责重排下一轮时间。
+    """
+    result: dict[str, list[dict]] = {"fired": [], "skipped": []}
+    try:
+        con = sqlite3.connect(str(db_path), timeout=10)
+        try:
+            has = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_follow_tasks'"
+            ).fetchone()
+        finally:
+            con.close()
+        if not has:
+            return result
+        from app.runtime import batch_follow
+
+        for task in batch_follow.due_tasks(db_path, now_ms):
+            res = batch_follow.run_saved_task(db_path, str(task["id"]), from_schedule=True)
+            ok = bool(res.get("ok"))
+            record = {
+                "kind": "batch_follow", "taskId": task["id"], "action": "start",
+                "window": time.strftime("%Y-%m-%d %H:%M", time.localtime(now_ms / 1000)),
+                "status": "fired" if ok else "skipped",
+                "detail": (f"runId={res.get('runId')} total={res.get('total')}" if ok
+                           else str(res.get("error") or res.get("reason") or "启动失败")),
+            }
+            (result["fired"] if ok else result["skipped"]).append(record)
+    except Exception as exc:  # noqa: BLE001 单个模块异常不影响其它排期
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
 def run_once(db_path, now_ms: int | None = None) -> dict:
     """跑一轮：读排期 → 到点触发 → 落记录。可被手工调用（诊断用）。"""
     now_ms = int(now_ms or time.time() * 1000)
@@ -700,6 +735,13 @@ def run_once(db_path, now_ms: int | None = None) -> dict:
         stats_fired = _maybe_collect_account_stats(db_path, now_ms)
         if stats_fired:
             result["accountStatsTriggered"] = True
+        batch_follow = _due_batch_follow(db_path, now_ms)
+        if batch_follow.get("fired"):
+            result["fired"].extend(batch_follow["fired"])
+        if batch_follow.get("skipped"):
+            result["skipped"].extend(batch_follow["skipped"])
+        if batch_follow.get("error"):
+            result["batchFollowError"] = batch_follow["error"]
 
         limit = max_concurrent(db_path)
         running_now = _running_count()

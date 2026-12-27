@@ -252,6 +252,35 @@ def _parse_ms(raw: str) -> int:
     return 0
 
 
+def _hm_minutes(raw: Any) -> int | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    hh, _, mm = text.partition(":")
+    try:
+        hour, minute = int(hh), int(mm or 0)
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+def daily_end_ms(schedule: Mapping, now_ms: int | None = None) -> int:
+    """daily 任务当前时段的结束时间戳（毫秒）；跨天时段（startHm > endHm）也能算。"""
+    end = _hm_minutes(schedule.get("endHm"))
+    if end is None:
+        return 0
+    start = _hm_minutes(schedule.get("startHm"))
+    now_ms = int(now_ms if now_ms is not None else _now_ms())
+    lt = time.localtime(now_ms / 1000.0)
+    now_min = lt.tm_hour * 60 + lt.tm_min
+    day_offset = 1 if start is not None and start > end and now_min >= start else 0
+    target = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + day_offset,
+                          end // 60, end % 60, 0, 0, 0, -1))
+    return int(target * 1000)
+
+
 def save_task(db_path, payload: Any) -> dict:
     """保存定时任务。id 存在即更新，否则新建。"""
     data = payload if isinstance(payload, Mapping) else {}
@@ -296,14 +325,179 @@ def save_task(db_path, payload: Any) -> dict:
     return {"success": True, "id": task_id, "nextRunAt": next_ms}
 
 
+def _schedule_next_ms(schedule: Mapping, *, now_ms: int, ended_ms: int | None = None) -> int:
+    kind = str(schedule.get("type") or "once")
+    if kind == "once":
+        return 0
+    if kind == "daily":
+        return _next_run_ms(schedule)
+    if kind == "after_finish":
+        hours = int(schedule.get("intervalHours") or 0)
+        minutes = int(schedule.get("intervalMinutes") or 0)
+        delta = max(0, hours * 60 + minutes) * 60_000
+        if delta <= 0:
+            return 0
+        return int(ended_ms if ended_ms is not None else now_ms) + delta
+    return 0
+
+
+def active_run_id(db_path, task_id: str) -> str:
+    """该任务当前是否已有执行中的 run（用于定时触发/手动开始去重）。"""
+    if not task_id:
+        return ""
+    ensure_tables(db_path)
+    with _connect(db_path) as con:
+        row = con.execute(
+            "SELECT id FROM batch_follow_runs WHERE task_id=? AND status IN "
+            "('running','paused','pending','preparing','queued','draining','retrying') "
+            "ORDER BY started_ms DESC LIMIT 1", (task_id,)).fetchone()
+    return str(row["id"]) if row else ""
+
+
+def _advance_task_after_attempt(db_path, task_id: str, now_ms: int, retry_ms: int = 0) -> None:
+    """定时触发失败/无新线索时推进 next_run_ms，避免同一轮次反复触发。"""
+    with _connect(db_path) as con:
+        row = con.execute("SELECT * FROM batch_follow_tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            return
+        enabled = bool(row["enabled"])
+        schedule = _json(row["schedule"], {})
+        typ = str(schedule.get("type") or "once")
+        if not enabled:
+            next_ms, last_status = 0, "disabled"
+        elif retry_ms:
+            next_ms, last_status = now_ms + int(retry_ms), "scheduled"
+        else:
+            next_ms = _schedule_next_ms(schedule, now_ms=now_ms)
+            last_status = "completed" if typ == "once" else "scheduled"
+        con.execute(
+            "UPDATE batch_follow_tasks SET next_run_ms=?,last_status=?,updated_ms=? WHERE id=?",
+            (next_ms, last_status, now_ms, task_id))
+
+
+def on_run_finished(db_path, task_id: str, run_id: str, ended_ms: int,
+                    run_status: str = "") -> None:
+    """批量 run 结束后重排定时任务的 next_run_ms（daily 按完成时刻算下一轮，
+    after_finish 从本轮结束起算间隔；once 跑完即无下次）。"""
+    if not task_id:
+        return
+    try:
+        ensure_tables(db_path)
+        with _connect(db_path) as con:
+            row = con.execute("SELECT * FROM batch_follow_tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                return
+            enabled = bool(row["enabled"])
+            schedule = _json(row["schedule"], {})
+            typ = str(schedule.get("type") or "once")
+            if not enabled:
+                next_ms, last_status = 0, "disabled"
+            elif typ == "once":
+                next_ms, last_status = 0, "completed"
+            else:
+                next_ms = _schedule_next_ms(schedule, now_ms=ended_ms, ended_ms=ended_ms)
+                last_status = "scheduled" if next_ms else "completed"
+            con.execute(
+                "UPDATE batch_follow_tasks SET last_ended_ms=?,next_run_ms=?,last_status=?,"
+                "last_run_id=COALESCE(?,last_run_id),updated_ms=? WHERE id=?",
+                (ended_ms, next_ms, last_status, run_id or None, ended_ms, task_id))
+    except sqlite3.Error:
+        return
+
+
+def due_tasks(db_path, now_ms: int) -> list[dict]:
+    """到点且启用的定时批量跟进任务。"""
+    ensure_tables(db_path)
+    with _connect(db_path) as con:
+        rows = con.execute(
+            "SELECT id,name,next_run_ms FROM batch_follow_tasks "
+            "WHERE enabled=1 AND next_run_ms>0 AND next_run_ms<=? "
+            "ORDER BY next_run_ms ASC", (int(now_ms),)).fetchall()
+    return [{"id": r["id"], "name": r["name"] or "",
+             "nextRunAt": r["next_run_ms"] or 0} for r in rows]
+
+
+def run_saved_task(db_path, task_id: str, *, from_schedule: bool = False) -> dict:
+    """按已保存任务配置立即执行一轮（任务「开始」按钮与定时调度共用）。"""
+    ensure_tables(db_path)
+    with _connect(db_path) as con:
+        row = con.execute("SELECT * FROM batch_follow_tasks WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        return {"ok": False, "success": False, "error": "任务不存在"}
+    active = active_run_id(db_path, task_id)
+    if active:
+        return {"ok": False, "success": False, "error": "任务正在执行中", "runId": active}
+    blocked = _start_block_reason(db_path)
+    if blocked:
+        if from_schedule:
+            _advance_task_after_attempt(db_path, task_id, _now_ms(), retry_ms=60_000)
+        return {"ok": False, "success": False, "error": blocked}
+    filters = _json(row["filters"], {})
+    if not isinstance(filters, dict):
+        filters = {}
+    max_leads = int(row["max_leads"] or 0)
+    quantity_mode = str(row["quantity_mode"] or "total")
+    account_limits = _json(row["account_success_limits"], {})
+    if not isinstance(account_limits, dict):
+        account_limits = {}
+    limit = max_leads
+    if limit <= 0:
+        if quantity_mode == "account_success" and account_limits:
+            limit = sum(max(0, int(v or 0)) for v in account_limits.values())
+        if limit <= 0:
+            limit = 50000
+    limit = max(1, min(50000, limit))
+    from app.api import ipc_bridge
+
+    items = ipc_bridge._leads_for_batch({"filters": filters, "limit": limit}).get("items") or []
+    if not items:
+        if from_schedule:
+            _advance_task_after_attempt(db_path, task_id, _now_ms())
+        return {"ok": False, "success": False, "error": "没有可跟进的线索"}
+    cfg = _json(row["config"], {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if account_limits:
+        cfg["accountSuccessLimits"] = account_limits
+    if quantity_mode:
+        cfg["quantityMode"] = quantity_mode
+    schedule = _json(row["schedule"], {})
+    if isinstance(schedule, dict) and str(schedule.get("type") or "") == "daily":
+        now_ms = _now_ms()
+        end_ms = daily_end_ms(schedule, now_ms)
+        if end_ms and (end_ms > now_ms or from_schedule):
+            # 到点强制停止：执行器在每条线索/动作前检查，超过每日结束时间不再发新动作。
+            cfg["_dailyEndAt"] = end_ms
+    res = start_batch(db_path, {"leads": items, "config": cfg, "taskId": task_id,
+                                "taskName": row["name"] or "定时跟进"})
+    if not res.get("ok"):
+        if from_schedule:
+            _advance_task_after_attempt(db_path, task_id, _now_ms(), retry_ms=60_000)
+        return {"ok": False, "success": False, "error": res.get("reason") or "启动失败"}
+    run_id = str(res.get("runId") or "")
+    now = _now_ms()
+    with _connect(db_path) as con:
+        con.execute(
+            "UPDATE batch_follow_tasks SET last_run_id=?,last_status=?,next_run_ms=0,updated_ms=? "
+            "WHERE id=?", (run_id, "running", now, task_id))
+    return {"ok": True, "success": True, "runId": run_id,
+            "total": int(res.get("total") or len(items))}
+
+
 def control_task(db_path, payload: Any) -> dict:
-    """任务操作：stop / pause / resume / delete / clear_logs / run_now。"""
+    """任务操作：run / stop / pause(disable) / resume(enable) / delete / clear_logs。"""
     data = payload if isinstance(payload, Mapping) else {}
     task_id = str(data.get("id") or "").strip()
     action = str(data.get("action") or "").strip()
     if not task_id:
         return {"success": False, "error": "缺少任务 id"}
     ensure_tables(db_path)
+    if action in {"run", "run_now"}:
+        return run_saved_task(db_path, task_id)
+    if action == "enable":
+        action = "resume"
+    elif action == "disable":
+        action = "pause"
     with _connect(db_path) as con:
         row = con.execute("SELECT * FROM batch_follow_tasks WHERE id=?", (task_id,)).fetchone()
         if not row:
@@ -347,11 +541,6 @@ def control_task(db_path, payload: Any) -> dict:
             con.execute("UPDATE batch_follow_tasks SET last_status=?,updated_ms=? WHERE id=?",
                         ("stopped", _now_ms(), task_id))
             return {"success": True}
-        if action == "run_now":
-            blocked = _start_block_reason(db_path)
-            if blocked:
-                return {"success": False, "error": blocked}
-            return {"success": False, "error": "立即执行需桌面端逐动作授权后由任务入口启动"}
         return {"success": False, "error": f"不支持的任务操作：{action or '空'}"}
 
 
@@ -619,18 +808,43 @@ def cancel_user_history(payload: Any) -> dict:
 
 
 def delete_failed_leads(db_path) -> dict:
-    """删除跟进失败且被标记的线索（config.deleteFailedLeads 打开时才标记）。"""
+    """清空跟进失败线索：删除最终失败且没有成功记录的 leads 行。
+
+    旧实现只删 leads.status='batch_follow_failed'，而全库从未写入该状态，
+    按钮恒 deleted=0。现在以 batch_follow_items 的真实失败记录为准（兼容
+    lead_id=leads.id 与历史 sec_uid 口径），曾经成功过的线索不删。
+    """
     ensure_tables(db_path)
     with _connect(db_path) as con:
         has = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leads'").fetchone()
         if not has:
             return {"success": True, "deleted": 0}
         cols = {r[1] for r in con.execute("PRAGMA table_info(leads)")}
-        if "status" not in cols:
-            return {"success": True, "deleted": 0}
-        cur = con.execute("DELETE FROM leads WHERE status='batch_follow_failed'")
-        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-    return {"success": True, "deleted": deleted}
+        failed = {str(r[0]) for r in con.execute(
+            "SELECT DISTINCT lead_id FROM batch_follow_items "
+            "WHERE status='failed' AND TRIM(COALESCE(lead_id,''))<>'' "
+            "AND lead_id NOT IN (SELECT DISTINCT lead_id FROM batch_follow_items "
+            "                    WHERE status='success' AND TRIM(COALESCE(lead_id,''))<>'')"
+        ).fetchall()}
+        deleted = 0
+        targets = sorted(failed)
+        for start in range(0, len(targets), 500):
+            chunk = targets[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            clauses = [f"id IN ({marks})"]
+            params: list[Any] = list(chunk)
+            if "comment_user_id" in cols:
+                clauses.append(f"comment_user_id IN ({marks})")
+                params.extend(chunk)
+            where = " OR ".join(clauses)
+            deleted += con.execute(f"SELECT COUNT(*) FROM leads WHERE {where}",
+                                   tuple(params)).fetchone()[0]
+            con.execute(f"DELETE FROM leads WHERE {where}", tuple(params))
+        if "status" in cols:
+            cur = con.execute("DELETE FROM leads WHERE status='batch_follow_failed'")
+            deleted += max(0, cur.rowcount or 0)
+        con.commit()
+    return {"success": True, "deleted": int(deleted)}
 
 
 def test_proxy(payload: Any) -> dict:
@@ -733,6 +947,67 @@ def claim_release(db_path, run_id: str) -> None:
     ensure_tables(db_path)
     with _connect(db_path) as con:
         con.execute("DELETE FROM batch_follow_claims WHERE run_id=?", (run_id,))
+
+
+# 最近失败线索的重试窗口（与 claim() 的 24 小时口径一致）。
+RETRY_WINDOW_MS = 24 * 3600 * 1000
+_ACTIVE_RUN_STATUSES = ("running", "paused", "pending", "preparing", "queued",
+                        "draining", "retrying", "stopping")
+
+
+def prefilter_leads(db_path, leads: list[dict], cfg: Mapping, run_id: str) -> tuple[list[dict], list[dict]]:
+    """按「领取规则」在真正执行前筛一遍线索，返回 (可执行线索, 跳过记录)。
+
+    跳过记录形如 ``{"lead": lead, "key": reason_key, "reason": 中文原因}``。
+    - duplicate：本轮同一批里重复出现
+    - processing：另一条正在执行的批量 run 已领取该用户（batch_follow_claims）
+    - recent_failed：24 小时内已有失败动作记录
+    - touched：已触达（skipTouched/filterFollowHistory 开启时按触达账本过滤）
+    """
+    ensure_tables(db_path)
+    now = _now_ms()
+    touched_on = (cfg.get("skipTouched") is not False
+                  and cfg.get("filterFollowHistory") is not False)
+    with _connect(db_path) as con:
+        marks = ",".join("?" * len(_ACTIVE_RUN_STATUSES))
+        processing = {str(r["lead_id"]) for r in con.execute(
+            f"SELECT c.lead_id FROM batch_follow_claims c "
+            f"JOIN batch_follow_runs r ON r.id=c.run_id "
+            f"WHERE c.run_id<>? AND r.status IN ({marks})",
+            (run_id, *_ACTIVE_RUN_STATUSES)).fetchall()}
+        recent_failed = {str(r["lead_id"]) for r in con.execute(
+            "SELECT DISTINCT lead_id FROM batch_follow_items "
+            "WHERE status='failed' AND created_ms>?", (now - RETRY_WINDOW_MS,)).fetchall()}
+    touched: set[str] = set()
+    if touched_on:
+        try:
+            from app.api import ipc_bridge
+            touched = {str(x) for x in ipc_bridge._touch_ledger().touched_ids()}
+        except Exception:  # noqa: BLE001 账本不可用不能阻断批量启动
+            touched = set()
+
+    runnable: list[dict] = []
+    skipped: list[dict] = []
+    seen: set[str] = set()
+    for lead in leads:
+        lead_id = str(lead.get("leadId") or lead.get("id") or "").strip()
+        key = lead_id or str(lead.get("userUrl") or "").strip()
+        reason_key = ""
+        if key and key in seen:
+            reason_key = "duplicate"
+        elif lead_id and lead_id in processing:
+            reason_key = "processing"
+        elif lead_id and lead_id in recent_failed:
+            reason_key = "recent_failed"
+        elif lead_id and lead_id in touched:
+            reason_key = "touched"
+        if key:
+            seen.add(key)
+        if reason_key:
+            skipped.append({"lead": lead, "key": reason_key, "reason": SKIP_REASONS[reason_key]})
+        else:
+            runnable.append(lead)
+    return runnable, skipped
 
 
 # ------------------------------------------------------------------- 启动
@@ -881,7 +1156,13 @@ def runtime_state(db_path) -> dict:
 
     for r in rows:
         account_ids = _json(r["account_ids"], []) or []
-        for aid in account_ids:
+        run_active = batch_runner.active_account_ids(str(r["id"]))
+        # 只把已真正拿到执行槽的账号标为「批量任务中」；排队账号在日志里有
+        # 「排队等待执行槽」说明，避免 4 个窗口全亮着却只有 2 个在动。
+        # 内存态缺失（如壳刚重启但旧 run 尚未归位）时退回全部账号，避免标签全丢。
+        running_ids = (run_active & set(account_ids)) if run_active else set(account_ids)
+        queued_ids = [str(a) for a in account_ids if a not in running_ids]
+        for aid in running_ids:
             # 与实况大屏卡片、账号池、任务流使用同一套 viewKey（douyin_<账号id>）。
             # 以前这里给 batch_<id>：大屏按 douyin_<id> 查 batchRunningStates 永远查不到，
             # 批量运行的账号卡片与实况画面因此从未出现。
@@ -913,6 +1194,7 @@ def runtime_state(db_path) -> dict:
             "runId": str(r["id"]), "taskId": str(r["task_id"]),
             "taskName": str(r["task_name"] or ""), "status": str(r["status"]),
             "accounts": [str(a) for a in account_ids],
+            "queuedAccounts": queued_ids,
             "total": int(r["total"] or 0), "current": int(r["current"] or 0),
             "success": int(r["success"] or 0), "failed": int(r["failed"] or 0),
             "skipped": int(r["skipped"] or 0),

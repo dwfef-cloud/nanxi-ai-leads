@@ -32,10 +32,15 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from app.admin.keys import PLAN_ACCOUNT_LIMITS
 from app.execution import live_scope
 
-# 同时执行的账号数：与作品发布一致，2 个窗口并行足够，再多容易被判定异常。
+# 无卡密/演示授权时的兜底并行账号数。
 MAX_PARALLEL_ACCOUNTS = 2
+# 卡密套餐 → 并行账号上限的单一来源与 ipc_bridge._als_license_seats 共用
+# （app.admin.keys.PLAN_ACCOUNT_LIMITS：B 2 / S 10 / P 20 / U 30）。
+# 兼容旧常量引用：仅私信并行上限同样由卡密套餐决定。
+MAX_PARALLEL_DM_ACCOUNTS = 30
 # 与 live_scope.BATCH_MAX_PER_ACTION / 壳侧 BATCH_MAX_CAP 对齐
 MAX_ACTION_CAP = 5000
 # 两条线索之间的随机间隔（秒），带一点真人节奏
@@ -49,6 +54,8 @@ _STOP: dict[str, threading.Event] = {}
 # 账号级停止：大屏「仅停止此账号」只让该账号退出批次，同批其他账号不受影响。
 _ACCOUNT_STOP: dict[tuple[str, str], threading.Event] = {}
 _BUSY_ACCOUNTS: set[str] = set()
+# 已真正拿到执行槽的账号（run_id -> account_id 集合），用于区分「批量任务中」与「排队等待」。
+_ACTIVE_ACCOUNT_KEYS: dict[str, set[str]] = {}
 _STATE_LOCK = threading.Lock()
 _DB_LOCK = threading.Lock()
 
@@ -155,6 +162,55 @@ def active_run_ids() -> set[str]:
         return set(_STOP)
 
 
+def active_account_ids(run_id: str) -> set[str]:
+    """本次运行已获得执行槽、真正开始动作的账号 id 集合。"""
+    with _STATE_LOCK:
+        return set(_ACTIVE_ACCOUNT_KEYS.get(str(run_id), ()))
+
+
+def license_parallel_limit() -> int:
+    """批量跟进并行账号上限：与前端账号上限同源，按 ALS 商业码档位（2/10/20/30）。
+
+    优先取本机激活记录里的后台 plan，回退码内离线解析的套餐字母；
+    与 ipc_bridge._als_license_seats 共用 PLAN_ACCOUNT_LIMITS。
+    非商业码或解析失败退回 2；实际并行数 = min(选中账号数, 上限)，单账号节奏不变。
+    """
+    try:
+        from app.admin.keys import parse_code
+        from app.api import license_local
+
+        state = license_local.load_state()
+        code = str(state.get("active_code") or "")
+        parsed = parse_code(code) or {}
+        plan = ""
+        for rec in state.get("codes") or []:
+            if isinstance(rec, dict) and rec.get("code") == code and rec.get("plan"):
+                plan = str(rec["plan"])
+                break
+        plan = plan or str(parsed.get("plan") or "")
+        return int(PLAN_ACCOUNT_LIMITS.get(plan, MAX_PARALLEL_ACCOUNTS))
+    except Exception:  # noqa: BLE001 - 卡密库不可用不阻断批量执行
+        return MAX_PARALLEL_ACCOUNTS
+
+
+# 兼容旧调用名
+dm_parallel_limit = license_parallel_limit
+
+
+def mark_account_active(run_id: str, account_id: str) -> None:
+    with _STATE_LOCK:
+        _ACTIVE_ACCOUNT_KEYS.setdefault(str(run_id), set()).add(str(account_id))
+
+
+def unmark_account_active(run_id: str, account_id: str) -> None:
+    with _STATE_LOCK:
+        keys = _ACTIVE_ACCOUNT_KEYS.get(str(run_id))
+        if keys is not None:
+            keys.discard(str(account_id))
+            if not keys:
+                _ACTIVE_ACCOUNT_KEYS.pop(str(run_id), None)
+
+
 def mark_stale_stopped(db_path, run_id: str) -> bool:
     """Close a persisted active run when its in-memory worker no longer exists."""
     if is_running(run_id):
@@ -165,7 +221,14 @@ def mark_stale_stopped(db_path, run_id: str) -> bool:
             "WHERE id=? AND status IN ('running','paused','pending','preparing','queued','stopping')",
             (_now_ms(), run_id),
         )
-        return cur.rowcount > 0
+        changed = cur.rowcount > 0
+    if changed:
+        try:
+            from app.runtime import batch_follow
+            batch_follow.claim_release(db_path, run_id)
+        except Exception:  # noqa: BLE001
+            pass
+    return changed
 
 
 def reconcile_stale_runs(db_path, *, grace_ms: int = 30_000) -> int:
@@ -185,7 +248,14 @@ def reconcile_stale_runs(db_path, *, grace_ms: int = 30_000) -> int:
                 "WHERE id=? AND status IN ('running','paused','pending','preparing','queued','stopping')",
                 [(_now_ms(), run_id) for run_id in stale_ids],
             )
-        return len(stale_ids)
+    if stale_ids:
+        try:
+            from app.runtime import batch_follow
+            for run_id in stale_ids:
+                batch_follow.claim_release(db_path, run_id)
+        except Exception:  # noqa: BLE001
+            pass
+    return len(stale_ids)
 
 
 # --------------------------------------------------------------- 文案
@@ -210,6 +280,27 @@ def _persona_payload(cfg: Mapping[str, Any], account_id: str) -> dict:
     return payload
 
 
+# 与评论获客/自动回复同口径的随机表情池：评论区只用中文语气尾缀，私信用表情符号。
+_COMMENT_SUFFIXES = ("", " 哈", "～", " 呢", " 呀", " 吧")
+_DM_SUFFIXES = ("", "", "😊", "🙌", "✨")
+
+
+def _apply_comment_suffix(cfg: Mapping[str, Any], text: str) -> str:
+    """页面「添加随机表情（仅本地话术末尾追加）」；不把正文顶过 60 字上限。"""
+    if not text or cfg.get("commentUseRandomSuffix") is not True:
+        return text
+    suffix = random.choice(_COMMENT_SUFFIXES)
+    return text + suffix if len(text) + len(suffix) <= 60 else text
+
+
+def _apply_dm_suffix(cfg: Mapping[str, Any], text: str) -> str:
+    """页面「私信加随机表情」（useRandomSuffix）；AI 与模板都生效。"""
+    if not text or cfg.get("useRandomSuffix") is not True:
+        return text
+    suffix = random.choice(_DM_SUFFIXES)
+    return text + suffix if len(text) + len(suffix) <= 200 else text
+
+
 def _comment_text(db_path, cfg: Mapping[str, Any], account_id: str, *, nickname: str,
                   works_title: str) -> tuple[str, str, str]:
     """返回 (正文, 原因, 结果码)。AI 模式失败时返回空正文 —— 不拿话术冒充 AI 结果。"""
@@ -228,27 +319,36 @@ def _comment_text(db_path, cfg: Mapping[str, Any], account_id: str, *, nickname:
     text = _fill(_pick_line(cfg.get("commentTemplate")), nickname)
     if not 5 <= len(text) <= 60:
         return "", "评论话术为空或长度不在 5 到 60 字之间", "invalid_template"
+    text = _apply_comment_suffix(cfg, text)
     return text, "", ""
 
 
-def _dm_text(db_path, cfg: Mapping[str, Any], account_id: str, *, nickname: str) -> tuple[str, str]:
+def _dm_text(db_path, cfg: Mapping[str, Any], account_id: str, *, nickname: str,
+             lead_comment: str = "") -> tuple[str, str]:
     if cfg.get("dmUseAi") is True:
         from app.execution.live_leadgen import GenerationError, generate
 
+        # 批量私信以前传 {"title":"私信"} 且 commentSeed 前端从未设置，generate 会
+        # 当成「视频主评」生成并让 AI 判是否值得评论，模型只看到标题“私信”就
+        # 大量跳过（标题无关）。这里优先用线索原评论作为回复上下文；没有原评论
+        # 时给一句明确的私信开场说明，并标记 dm=True 走私信场景。
+        seed = str(cfg.get("commentSeed") or lead_comment or "").strip()
+        if not seed:
+            seed = "（对方没有留下文字评论，请写一条自然的私信开场白）"
         try:
             generated = generate(db_path, {**_persona_payload(cfg, account_id),
                                            "aiGoal": cfg.get("aiGoal") or "回应用户的评论，自然交流，不留联系方式"},
                                  {"title": "私信", "nickname": nickname,
-                                  "comment": str((cfg.get("commentSeed") or "")[:200])})
+                                  "comment": seed[:200], "dm": True})
         except GenerationError as exc:
             return "", f"AI 生成私信失败：{exc}"
         if not generated.get("ok"):
             return "", str(generated.get("reason") or "AI 未生成可发送的私信")
-        return str(generated.get("text") or ""), ""
+        return _apply_dm_suffix(cfg, str(generated.get("text") or "")), ""
     text = _fill(_pick_line(cfg.get("template")), nickname)
     if not 5 <= len(text) <= 200:
         return "", "私信话术为空或长度不在 5 到 200 字之间"
-    return text, ""
+    return _apply_dm_suffix(cfg, text), ""
 
 
 # --------------------------------------------------------------- 作用域
@@ -366,6 +466,204 @@ def _percent(raw: Any, default: int) -> int:
         return default
 
 
+def _int_in(raw: Any, default: int, low: int, high: int) -> int:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return max(low, min(high, int(float(raw))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _float_in(raw: Any, default: float, low: float, high: float) -> float:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return max(low, min(high, float(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _mention_names(cfg: Mapping[str, Any]) -> list[str]:
+    """@提及账号：多行/逗号分隔，去掉粘贴时自带的 @，去重后最多 10 个。"""
+    raw = str(cfg.get("commentMentionNicknames") or "")
+    names: list[str] = []
+    for part in re.split(r"[,，、\r\n]+", raw):
+        name = part.strip().lstrip("@").strip()
+        if name and name not in names and len(name) <= 100:
+            names.append(name)
+    return names[:10]
+
+
+def _comment_extras(db_path, run_id: str, account_id: str, account_nickname: str,
+                    video_url: str, cfg: Mapping[str, Any], base_text: str,
+                    stopped, cursor: dict) -> tuple[dict, str, str]:
+    """按批量弹窗口径准备首作评论的配图 / 原生 GIF 表情 / @提及。
+
+    返回 ``(extras, 最终正文, 错误)``；错误非空表示本条评论不能发送（不降级成无附件
+    假发送）。各项严格按页面概率判定：没抽中就是纯文字，不会强制附带。
+    """
+    from app.runtime import browser
+
+    if cfg.get("enableCommentMention") is True:
+        names = _mention_names(cfg)
+        if not names:
+            return {}, base_text, "@提及账号未填写昵称或抖音号，未发送"
+    else:
+        names = []
+    mention_on = bool(names) and random.randint(1, 100) <= _percent(cfg.get("commentMentionPercent"), 100)
+
+    gif_mode = cfg.get("enableCommentExpression") is True
+    image_mode = cfg.get("enableCommentImage") is True and not gif_mode
+    attachment_pct = _percent(cfg.get("commentAttachmentPercent"), 20)
+    gif_on = gif_mode and random.randint(1, 100) <= attachment_pct
+    count = _int_in(cfg.get("commentExpressionCount"), 3, 1, 8)
+    image_paths = [str(p).strip() for p in (cfg.get("commentImagePaths") or []) if str(p or "").strip()]
+    image_on = image_mode and bool(image_paths) and random.randint(1, 100) <= attachment_pct
+    if not (gif_on or mention_on or image_on):
+        return {}, base_text, ""
+
+    extras: dict[str, Any] = {}
+    final_text = base_text
+    if gif_on or mention_on:
+        result = browser.execute({
+            "type": "inspect-comment-extras", "videoUrl": video_url,
+            "mentionQueries": names if mention_on else [],
+            "stickerCount": count if gif_on else 0,
+            "nickname": account_nickname or account_id, "runId": run_id,
+        }, db_path=db_path, account_id=account_id, engine="shell", timeout=120,
+            stop_check=stopped)
+        if not isinstance(result, dict) or not result.get("ok"):
+            err = (result or {}).get("error") if isinstance(result, dict) else "读取失败"
+            return {}, base_text, f"读取评论附件失败：{err or '未知原因'}，未发送"
+        if gif_on:
+            stickers = [s for s in (result.get("stickers") or []) if isinstance(s, dict)]
+            valid = [s for s in stickers if re.fullmatch(r"[A-Za-z0-9_-]{1,160}", str(s.get("id", "")))
+                     and isinstance(s.get("name"), str) and bool(s["name"]) and len(s["name"]) <= 100
+                     and re.fullmatch(r"https://[^\s]{1,1500}", str(s.get("url", "")))]
+            if len(valid) < count:
+                return {}, base_text, (
+                    f"平台GIF表情包不足配置数量（需 {count} 个，读到 {len(valid)} 个）或标识无法核对，未发送")
+            idx = int(cursor.get("sticker") or 0) % count
+            cursor["sticker"] = idx + 1
+            chosen = valid[idx]
+            extras.update(stickerId=str(chosen["id"]), stickerName=str(chosen["name"]),
+                          stickerUrl=str(chosen["url"]))
+        if mention_on:
+            mentions_raw = [m for m in (result.get("mentions") or []) if isinstance(m, dict)]
+            targets: list[dict] = []
+            for name in names:
+                found = [m for m in mentions_raw if m.get("query") == name]
+                valid = [m for m in found
+                         if re.fullmatch(r"[A-Za-z0-9_-]{6,160}", str(m.get("id", "")))
+                         and isinstance(m.get("name"), str) and m["name"] and len(m["name"]) <= 100]
+                if len(found) != 1 or len(valid) != 1:
+                    return {}, base_text, f"@账号未找到唯一的平台用户：{name}，未发送"
+                target = {"id": str(valid[0]["id"]), "name": str(valid[0]["name"]), "query": name}
+                if not any(t["id"] == target["id"] for t in targets):
+                    targets.append(target)
+            position = str(cfg.get("commentMentionPosition") or "before")
+            if position not in {"before", "after", "random"}:
+                position = "before"
+            if position == "random":
+                position = random.choice(("before", "after"))
+            mention_text = " ".join("@" + t["name"] for t in targets)
+            final_text = (mention_text + " " + base_text if position == "before"
+                          else base_text + " " + mention_text)
+            if len(final_text) > 200:
+                return {}, base_text, "评论正文加 @账号后超过 200 字，未发送"
+            extras.update(
+                mentionTargets=json.dumps(targets, ensure_ascii=False, separators=(",", ":")),
+                mentionPosition=position, commentBody=base_text)
+    if image_on and not gif_on:
+        try:
+            from app.execution.leadgen_media import image_info
+
+            extras.update(image_info(random.choice(image_paths)))
+        except (OSError, ValueError) as exc:
+            return {}, base_text, f"评论配图无法读取：{exc}，未发送"
+    return extras, final_text, ""
+
+
+def _profile_gate_reason(db_path, run_id: str, account_id: str, account_nickname: str,
+                         recipient: str, nickname: str, cfg: Mapping[str, Any], stopped) -> str:
+    """批量弹窗「高级设置 · 性别/年龄」：用主页公开资料核验后再决定是否跟进。"""
+    from app.runtime import browser
+
+    gender = str(cfg.get("genderFilter") or "all")
+    if gender not in {"all", "male", "male_unknown", "female", "female_unknown"}:
+        gender = "all"
+    age_on = cfg.get("ageFilterEnabled") is True
+    if gender == "all" and not age_on:
+        return ""
+    result = browser.execute({
+        "type": "inspect-profile", "recipientId": recipient,
+        "commentAuthor": nickname, "nickname": account_nickname or account_id,
+        "runId": run_id,
+    }, db_path=db_path, account_id=account_id, engine="shell", timeout=120, stop_check=stopped)
+    item = result.get("item") if isinstance(result, dict) else None
+    if not isinstance(result, dict) or not result.get("ok") or not isinstance(item, dict) or not item:
+        err = (result or {}).get("error") if isinstance(result, dict) else "读取失败"
+        return f"主页资料无法核对（{err or '私密或未公开'}），已跳过"
+    if item.get("private") is not False:
+        return "主页私密或未公开，已跳过"
+    actual_gender = item.get("gender") if item.get("gender") in {"male", "female"} else None
+    if gender != "all":
+        base = gender.removesuffix("_unknown")
+        ok = actual_gender == base or (gender.endswith("_unknown") and actual_gender is None)
+        if not ok:
+            label = {"male": "男", "male_unknown": "男或未知", "female": "女",
+                     "female_unknown": "女或未知"}.get(gender, gender)
+            return f"性别不符合筛选条件（要求{label}），已跳过"
+    if age_on:
+        age = item.get("age")
+        allow_unknown = cfg.get("ageAllowUnknown") is True
+        unknown_age = not isinstance(age, int) or isinstance(age, bool) or age == 0 or age >= 100
+        if unknown_age:
+            if not allow_unknown:
+                return "年龄未公开或异常（0 岁 / 100 岁及以上），已跳过"
+        else:
+            lo = _int_in(cfg.get("ageMin"), 0, 0, 120)
+            hi = _int_in(cfg.get("ageMax"), 100, 0, 120)
+            if lo > hi:
+                lo, hi = hi, lo
+            if not lo <= age <= hi:
+                return f"年龄不符合筛选条件（要求 {lo}–{hi} 岁），已跳过"
+    return ""
+
+
+def _gap_bounds(cfg: Mapping[str, Any]) -> tuple[float, float]:
+    """页面「间隔(秒)」：两条线索之间的随机等待；未配置时沿用 LEAD_GAP_S。"""
+    raw_lo, raw_hi = cfg.get("delayMin"), cfg.get("delayMax")
+    if (raw_lo is None or str(raw_lo).strip() == "") and (raw_hi is None or str(raw_hi).strip() == ""):
+        return float(LEAD_GAP_S[0]), float(LEAD_GAP_S[1])
+    lo = _float_in(raw_lo, float(LEAD_GAP_S[0]), 0.0, 3600.0)
+    hi = _float_in(raw_hi, float(LEAD_GAP_S[1]), 0.0, 3600.0)
+    if hi < lo:
+        hi = lo
+    return lo, hi
+
+
+def _follow_wait_bounds(cfg: Mapping[str, Any]) -> tuple[float, float]:
+    """页面「关注等待」：关注成功后、私信前随机等待秒数（默认 3–8 秒）。"""
+    lo = _float_in(cfg.get("followDmDelayMin"), 3.0, 0.0, 60.0)
+    hi = _float_in(cfg.get("followDmDelayMax"), 8.0, 0.0, 120.0)
+    if hi < lo:
+        hi = lo
+    return lo, hi
+
+
+def _deadline_ms(cfg: Mapping[str, Any]) -> int:
+    try:
+        return int(cfg.get("_dailyEndAt") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _deadline_reached(deadline_ms: int) -> bool:
+    return bool(deadline_ms) and _now_ms() >= deadline_ms
+
+
 def _leadgen_timing(db_path) -> dict:
     """从「评论获客」已保存的配置里拉取操作节奏（每次执行现读，改了自动跟上）：
     - stayMin/stayMax：单个视频停留秒数（进入作品浏览/观看）
@@ -438,7 +736,9 @@ def _pick_first_work(result: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict:
 
 def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any],
                   cfg: Mapping[str, Any], flags: tuple[str, ...],
-                  stopped, pacing: dict | None = None) -> tuple[str, str, dict]:
+                  stopped, pacing: dict | None = None,
+                  account_nickname: str = "", extras_cursor: dict | None = None,
+                  deadline_ms: int = 0) -> tuple[str, str, dict]:
     """执行一条线索。返回 (状态, 原因, 统计)。状态取 success/failed/skipped。"""
     from app.execution import live_leadgen
 
@@ -446,6 +746,14 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
     timing = _leadgen_timing(db_path)
     if not isinstance(pacing, dict):
         pacing = {"due": 0.0}
+    if not isinstance(extras_cursor, dict):
+        extras_cursor = {}
+
+    def expired() -> bool:
+        return _deadline_reached(deadline_ms)
+
+    def halt() -> bool:
+        return bool(stopped()) or expired()
 
     user_url = str(lead.get("userUrl") or "").strip()
     recipient = profile_id(user_url)
@@ -462,14 +770,14 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
         # 两次互动之间按「评论获客 → 互动间隔」等待（浏览与停留耗时计入间隔）
         due = float(pacing.get("due") or 0.0)
         now = time.monotonic()
-        if due > now and not stopped():
+        if due > now and not halt():
             _log(db_path, run_id,
                  f"{nickname}：等待互动间隔约 {int(round(due - now))} 秒"
                  f"（评论获客设置 {timing['gap_lo']}–{timing['gap_hi']} 秒）",
                  account=account_id)
-            if not _sleep_until(due, stopped):
+            if not _sleep_until(due, halt):
                 return False
-        if stopped():
+        if halt():
             return False
         result = live_leadgen.perform(
             db_path, action, account_id=account_id, task_id=run_id, video_url=video_url,
@@ -522,6 +830,23 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
     if isinstance(lead, dict):
         lead["nickname"] = nickname  # 结果与日志用真实昵称，便于对照
 
+    # 高级设置中的性别/年龄筛选：开启时按主页公开资料核验，私密/未公开/不匹配跳过整条线索。
+    profile_skip = _profile_gate_reason(db_path, run_id, account_id, account_nickname,
+                                        recipient, nickname, cfg, halt)
+    if profile_skip:
+        stats = {"success": 0, "failed": 0, "skipped": 1}
+        return "skipped", profile_skip, stats
+
+    # 同行/竞品拦截：与评论获客 / 自动回复同一套本地硬规则。拿主页真实昵称 + 线索
+    # 原评论判断，命中直接跳过整条线索（不关注、不评论、不发私信）。
+    peer = live_leadgen.peer_block_reason({
+        "nickname": nickname,
+        "text": str(lead.get("comment") or ""),
+    })
+    if peer:
+        stats = {"success": 0, "failed": 0, "skipped": 1}
+        return "skipped", peer, stats
+
     if "profile" in flags:
         first_work = _pick_first_work(scanned, cfg)
         work_url = str(first_work.get("url") or "") if first_work else ""
@@ -537,13 +862,13 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
         percent = _percent(cfg.get(percent_key), 100)
         do_follow = bool(cfg.get("enableProfileFirstFollow")) and \
             (random.randint(1, 100) <= percent)
-    if do_follow and not stopped():
+    if do_follow and not halt():
         run_action("follow-user", video_url=user_url, nickname=nickname, touch="follow")
 
     # 进入作者的首作作品里浏览：打开视频页停留「视频停留」配置的秒数
     # （评论获客保存的 stayMin–stayMax），让窗口真的进入作品页观看，
     # 再按页面设置的概率执行点赞/收藏/评论。关注在进入作品前已完成。
-    if first_work and not stopped() and timing["stay_hi"] > 0:
+    if first_work and not halt() and timing["stay_hi"] > 0:
         from app.runtime import browser as _browser
         dwell = random.randint(timing["stay_lo"], timing["stay_hi"])
         _log(db_path, run_id,
@@ -553,7 +878,9 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
         watched = _browser.execute(
             {"type": "watch-video", "videoUrl": work_url, "seconds": dwell, "runId": run_id},
             db_path=db_path, account_id=account_id, engine="shell",
-            timeout=dwell + 180, stop_check=stopped)
+            timeout=dwell + 180, stop_check=halt)
+        if expired():
+            return _deadline_result(done, problems, stats)
         if stopped():
             return "skipped", "已停止", stats
         if not (isinstance(watched, dict) and watched.get("ok")):
@@ -583,7 +910,7 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
             _log(db_path, run_id,
                  f"{nickname}：首作收藏未抽中（概率 {collect_pct}%），本条不收藏",
                  account=account_id)
-        if cfg.get("enableProfileFirstComment") is not False and not stopped():
+        if cfg.get("enableProfileFirstComment") is not False and not halt():
             text, why, code = _comment_text(db_path, cfg, account_id, nickname=nickname,
                                             works_title=works_title)
             if not text:
@@ -593,20 +920,42 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
                     stats["failed"] += 1
                 problems.append(f"post-comment:{why}")
             else:
-                _append_reviewed_comment(live_scope.monitor_scope_file(run_id, account_id),
-                                         work_url, text)
-                run_action("post-comment", video_url=work_url, text=text,
-                           nickname=nickname, touch="profileComment")
+                extras, send_text, extra_error = _comment_extras(
+                    db_path, run_id, account_id, account_nickname, work_url, cfg, text,
+                    halt, extras_cursor)
+                if extra_error:
+                    stats["failed"] += 1
+                    problems.append(f"post-comment:{extra_error}")
+                else:
+                    _append_reviewed_comment(live_scope.monitor_scope_file(run_id, account_id),
+                                             work_url, send_text)
+                    run_action("post-comment", video_url=work_url, text=send_text,
+                               nickname=nickname, extras=extras or None, touch="profileComment")
 
     # 3) 私信（页面口径：首作互动后执行，无作品也可发送）
-    do_dm = "dm" in flags and not stopped()
+    do_dm = "dm" in flags and not halt()
     if do_dm and "profile" in flags:
         percent_key = "profileFirstNoWorksDmPercent" if not first_work else "profileFirstDmPercent"
         percent = _percent(cfg.get(percent_key), 100)
         do_dm = (cfg.get("enableProfileFirstDm") is not False) and \
             (random.randint(1, 100) <= percent)
+    if do_dm and cfg.get("dmTarget") == "followed_only" and "follow-user" not in done:
+        stats["skipped"] += 1
+        problems.append("send-dm:私信对象仅关注成功，本次未关注成功不发私信")
+        do_dm = False
     if do_dm:
-        text, why = _dm_text(db_path, cfg, account_id, nickname=nickname)
+        # 「关注等待」：关注成功后按配置随机等待再发私信（默认 3–8 秒）
+        if "follow-user" in done:
+            wait_lo, wait_hi = _follow_wait_bounds(cfg)
+            wait_s = random.uniform(wait_lo, wait_hi)
+            if wait_s > 0:
+                _log(db_path, run_id, f"{nickname}：关注成功，等待约 {int(round(wait_s))} 秒后发送私信",
+                     account=account_id)
+                if not _sleep_until(time.monotonic() + wait_s, halt):
+                    return _deadline_result(done, problems, stats) if expired() else (
+                        "skipped", "已停止", stats)
+        text, why = _dm_text(db_path, cfg, account_id, nickname=nickname,
+                             lead_comment=str(lead.get("comment") or ""))
         if not text:
             stats["failed"] += 1
             problems.append(f"send-dm:{why}")
@@ -615,7 +964,7 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
                        touch="message")
 
     # 4) 分享主页
-    if "share" in flags and not stopped():
+    if "share" in flags and not halt():
         target = _share_target(cfg)
         if not target:
             stats["skipped"] += 1
@@ -626,12 +975,23 @@ def _process_lead(db_path, run_id: str, account_id: str, lead: Mapping[str, Any]
                                "shareRecipientId": target.get("id", ""),
                                "shareRecipientKind": target.get("kind", "")})
 
+    if expired():
+        return _deadline_result(done, problems, stats)
     if stats["failed"] and not done:
         return "failed", "；".join(problems)[:280], stats
     if not done:
         return "skipped", "；".join(problems)[:280] or "没有任何动作被执行", stats
     reason = "、".join(done) + ("；部分失败：" + "；".join(problems) if problems else "")
     return "success", reason[:280], stats
+
+
+def _deadline_result(done: list[str], problems: list[str], stats: dict) -> tuple[str, str, dict]:
+    """单条线索执行到一半撞上每日结束时间：已发出的动作如实记成功，其余不再发。"""
+    if done:
+        unfinished = "；部分失败：" + "；".join(problems) if problems else ""
+        reason = "、".join(done) + unfinished + "；已到达每日执行结束时间，后续动作未执行"
+        return "success", reason[:280], stats
+    return "skipped", "已到达每日执行结束时间，后续动作未执行", stats
 
 
 def _share_target(cfg: Mapping[str, Any]) -> dict:
@@ -649,11 +1009,25 @@ def _share_target(cfg: Mapping[str, Any]) -> dict:
 
 
 # --------------------------------------------------------------- 账号线程
+def _delete_failed_lead(db_path, lead: Mapping[str, Any]) -> None:
+    """配置 deleteFailedLeads 开启时：本条最终失败后从线索库删除对应 leads 行。"""
+    lead_id = str(lead.get("leadId") or lead.get("id") or "").strip()
+    if not lead_id:
+        return
+    try:
+        with sqlite3.connect(str(db_path), timeout=15) as con:
+            con.execute("DELETE FROM leads WHERE id=?", (lead_id,))
+            con.commit()
+    except sqlite3.Error:
+        return
+
+
 def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads: list[dict],
                     cfg: Mapping[str, Any], flags: tuple[str, ...], stop: threading.Event,
                     success_limit: int) -> None:
     from app.runtime import browser
 
+    mark_account_active(run_id, account_id)
     try:
         # 按新节奏（视频停留 + 互动间隔）估算作用域有效期：每条线索最多约 5 次互动，
         # 每次间隔最长按 300 秒计，再留余量，避免长批次跑到一半作用域过期。
@@ -668,7 +1042,24 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
         is_stopped = lambda: stop.is_set() or account_stop.is_set()
         ok = 0
         pacing = {"due": 0.0}
-        for lead in leads:
+        cursor: dict = {}
+        deadline_ms = _deadline_ms(cfg)
+        deadline_noted = False
+
+        def note_deadline(where: str) -> None:
+            nonlocal deadline_noted
+            if not deadline_noted:
+                deadline_noted = True
+                _log(db_path, run_id,
+                     f"已到达每日执行时段结束时间（{where}），停止本轮批量跟进",
+                     level="warning", account=nickname or account_id)
+            stop.set()
+
+        gap_lo, gap_hi = _gap_bounds(cfg)
+        for index, lead in enumerate(leads):
+            if _deadline_reached(deadline_ms):
+                note_deadline("进入下一条线索前")
+                break
             if is_stopped():
                 break
             if success_limit and ok >= success_limit:
@@ -680,10 +1071,17 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
                      account=nickname or account_id)
                 stop.set()
                 break
-            status, reason, stats = _process_lead(db_path, run_id, account_id, lead, cfg, flags,
-                                                   is_stopped, pacing=pacing)
+            status, reason, stats = _process_lead(
+                db_path, run_id, account_id, lead, cfg, flags, is_stopped, pacing=pacing,
+                account_nickname=nickname or account_id, extras_cursor=cursor,
+                deadline_ms=deadline_ms)
             ok += 1 if status == "success" else 0
             _item(db_path, run_id, lead, account_id, str(cfg.get("type") or ""), status, reason)
+            if status == "failed" and cfg.get("deleteFailedLeads") is True:
+                _delete_failed_lead(db_path, lead)
+                _log(db_path, run_id,
+                     f"{lead.get('nickname') or lead.get('leadId')}：已按配置从线索库删除失败线索",
+                     level="warning", account=nickname or account_id)
             _bump(db_path, run_id, current=1,
                   success=1 if status == "success" else 0,
                   failed=1 if status == "failed" else 0,
@@ -691,11 +1089,25 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
             _log(db_path, run_id, f"{lead.get('nickname') or lead.get('leadId')}：{reason}",
                  level="normal" if status != "failed" else "error",
                  account=nickname or account_id)
+            if _deadline_reached(deadline_ms):
+                note_deadline("本条线索执行后")
+                break
             if is_stopped():
                 break
-            deadline = time.time() + random.uniform(*LEAD_GAP_S)
-            while time.time() < deadline and not is_stopped():
-                time.sleep(min(0.4, max(0.05, deadline - time.time())))
+            if index >= len(leads) - 1:
+                break
+            gap = random.uniform(gap_lo, gap_hi)
+            if gap > 0:
+                gap_end = time.time() + gap
+                if deadline_ms:
+                    gap_end = min(gap_end, time.time() + max(0.0, (deadline_ms - _now_ms()) / 1000.0))
+                while time.time() < gap_end and not is_stopped():
+                    if _deadline_reached(deadline_ms):
+                        break
+                    time.sleep(min(0.4, max(0.05, gap_end - time.time())))
+                if _deadline_reached(deadline_ms):
+                    note_deadline("线索间隔等待中")
+                    break
         try:
             Path(scope_file).unlink()
         except OSError:
@@ -704,16 +1116,34 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
         _log(db_path, run_id, f"账号 {nickname or account_id} 执行线程异常：{type(exc).__name__}: {exc}",
              level="error", account=nickname or account_id)
     finally:
+        unmark_account_active(run_id, account_id)
         with _STATE_LOCK:
             _BUSY_ACCOUNTS.discard(account_id)
 
 
 def _finish(db_path, run_id: str, status: str) -> None:
+    ended = _now_ms()
+    task_id = ""
     with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
+        row = con.execute("SELECT task_id FROM batch_follow_runs WHERE id=?", (run_id,)).fetchone()
+        task_id = str(row[0] or "") if row else ""
         con.execute("UPDATE batch_follow_runs SET status=?, ended_ms=? WHERE id=?",
-                    (status, _now_ms(), run_id))
+                    (status, ended, run_id))
+        con.commit()
+    if task_id:
+        try:
+            from app.runtime import batch_follow
+            batch_follow.on_run_finished(db_path, task_id, run_id, ended, status)
+        except Exception:  # noqa: BLE001 重排定时失败不影响 run 收尾
+            pass
+    try:
+        from app.runtime import batch_follow
+        batch_follow.claim_release(db_path, run_id)
+    except Exception:  # noqa: BLE001 领取记录清理失败不阻断收尾
+        pass
     with _STATE_LOCK:
         _STOP.pop(run_id, None)
+        _ACTIVE_ACCOUNT_KEYS.pop(run_id, None)
         for key in [k for k in _ACCOUNT_STOP if k[0] == run_id]:
             _ACCOUNT_STOP.pop(key, None)
 
@@ -796,26 +1226,56 @@ def start(db_path, payload: Any) -> dict:
     task_id = str(data.get("taskId") or "")
     task_name = str(data.get("taskName") or cfg.get("taskName") or "立即执行")
     limits = cfg.get("accountSuccessLimits") if isinstance(cfg.get("accountSuccessLimits"), dict) else {}
+    from app.runtime import batch_follow
+
+    runnable, pre_skipped = batch_follow.prefilter_leads(db_path, leads, cfg, run_id)
+    total = len(runnable) + len(pre_skipped)
     now = _now_ms()
     with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
         con.execute("INSERT INTO batch_follow_runs(id,task_id,task_name,kind,status,started_ms,"
                     "total,account_ids,selection) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (run_id, task_id, task_name, "manual", "running", now, len(leads),
+                    (run_id, task_id, task_name, "manual", "running", now, total,
                      json.dumps(account_ids), json.dumps(cfg, ensure_ascii=False)[:20000]))
+
+    for skipped in pre_skipped:
+        skipped_lead = skipped["lead"]
+        _item(db_path, run_id, skipped_lead, "", str(cfg.get("type") or ""),
+              "skipped", skipped["reason"])
+        _bump(db_path, run_id, current=1, skipped=1)
+        _log(db_path, run_id,
+             f"{skipped_lead.get('nickname') or skipped_lead.get('leadId') or '线索'}："
+             f"领取规则跳过（{skipped['reason']}）",
+             level="warning")
+
+    if not runnable:
+        _finish(db_path, run_id, "completed")
+        return {"ok": True, "runId": run_id, "total": total, "accounts": 0,
+                "skipped": len(pre_skipped)}
 
     stop_event = threading.Event()
     with _STATE_LOCK:
         _STOP[run_id] = stop_event
 
-    buckets = _split_leads(leads, account_ids)
+    buckets = _split_leads(runnable, account_ids)
     queue = list(buckets.items())
+    for account_id, account_leads in queue:
+        lead_ids = [str(l.get("leadId") or l.get("id") or "").strip()
+                    for l in account_leads if str(l.get("leadId") or l.get("id") or "").strip()]
+        if lead_ids:
+            batch_follow.claim_mark(db_path, run_id, lead_ids, account_id)
     with _STATE_LOCK:
         for account_id, _account_leads in queue:
             _ACCOUNT_STOP[(run_id, account_id)] = threading.Event()
-    # 账号数多于并行上限时排队：一个线程空出来再领下一个账号
-    semaphore = threading.Semaphore(MAX_PARALLEL_ACCOUNTS)
+    # 账号数多于卡密并行上限时排队：一个线程空出来再领下一个账号
+    parallel_limit = license_parallel_limit()
+    semaphore = threading.Semaphore(parallel_limit)
 
     def account_thread(account_id: str, account_leads: list[dict]) -> None:
+        if len(queue) > parallel_limit:
+            _log(db_path, run_id,
+                 f"账号 {nicknames.get(account_id, '') or account_id} 排队等待执行槽"
+                 f"（卡密并行上限 {parallel_limit}，前序账号执行中）",
+                 account=nicknames.get(account_id, "") or account_id)
         with semaphore:
             limit = limits.get(account_id) if isinstance(limits, dict) else 0
             try:
@@ -835,4 +1295,5 @@ def start(db_path, payload: Any) -> dict:
         _finish(db_path, run_id, "stopped" if stop_event.is_set() else "completed")
 
     threading.Thread(target=supervise, daemon=True, name=f"batch-run-{run_id}").start()
-    return {"ok": True, "runId": run_id, "total": len(leads), "accounts": len(queue)}
+    return {"ok": True, "runId": run_id, "total": total, "accounts": len(queue),
+            "skipped": len(pre_skipped)}

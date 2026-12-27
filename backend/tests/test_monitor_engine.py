@@ -176,3 +176,38 @@ def test_run_actions_reports_failure_without_raising(db, monkeypatch):
         "nickname": "小明", "text": "x", "videoUrl": "https://v/1",
         "commentId": "c1", "userId": "u1"}, {"follow": 0})
     assert out == {"ok": 0, "failed": 1}
+
+
+# 2026-12-25 指定视频任务 3~5 秒「正常完成」但 0 视频：分享短链展开后是图文笔记
+# /note/<id>，下游 MediaCrawler detail 模式只认 /video/<id>，被当成短链解析失败跳过。
+def test_resolve_video_url_normalizes_note_and_video_links():
+    note = "https://www.douyin.com/note/7722130804797144051"
+    assert eng.resolve_video_url(note) == "https://www.douyin.com/video/7722130804797144051"
+    assert eng.resolve_video_url("https://www.douyin.com/video/7722130804797144051?from=share") == \
+        "https://www.douyin.com/video/7722130804797144051"
+    # 直播链接保持原样（贴错栏目要让日志看得出来）
+    assert eng.resolve_video_url("https://live.douyin.com/123456") == "https://live.douyin.com/123456"
+    # 非 http 输入原样返回
+    assert eng.resolve_video_url("7722130804797144051") == "7722130804797144051"
+
+
+def test_mediacrawler_parses_note_link_as_aweme_id():
+    """MediaCrawler 侧 /note/<id> 也必须解析成 aweme_id，而不是误判 short link。"""
+    import subprocess
+    from pathlib import Path
+
+    vendor = Path(__file__).resolve().parents[3] / "_vendor" / "MediaCrawler-20261222" / "MediaCrawler"
+    py = vendor / ".venv" / "Scripts" / "python.exe"
+    if not (vendor / "media_platform" / "douyin" / "help.py").is_file() or not py.is_file():
+        pytest.skip("MediaCrawler 源码或虚拟环境不在本机")
+    code = ("from media_platform.douyin.help import parse_video_info_from_url as p;"
+            "a=p('https://www.douyin.com/note/7722130804797144051');"
+            "b=p('https://www.douyin.com/video/7722130804797144051');"
+            "c=p('https://v.douyin.com/MQZlaStkY/');"
+            "assert a.aweme_id=='7722130804797144051' and a.url_type=='normal', a;"
+            "assert b.aweme_id=='7722130804797144051', b;"
+            "assert c.url_type=='short', c;"
+            "print('OK')")
+    out = subprocess.run([str(py), "-c", code], cwd=str(vendor), capture_output=True, text=True,
+                         timeout=60)
+    assert out.returncode == 0 and "OK" in out.stdout, out.stderr or out.stdout

@@ -35,6 +35,9 @@ PERPETUAL = "ZZZ"
 
 PLAN_CODE = {"basic": "B", "standard": "S", "pro": "P", "ultimate": "U"}
 CODE_PLAN = {v: k for k, v in PLAN_CODE.items()}
+# 套餐档位 → 每平台账号上限（前端「最多同时登录」与批量跟进并行共用同一口径）。
+# 与客户端「版本权益对比」表一致：试用 2 / 专业档(S) 10 / 高级档(P) 20 / 旗舰(U) 30。
+PLAN_ACCOUNT_LIMITS = {"basic": 2, "standard": 10, "pro": 20, "ultimate": 30}
 
 SECRET_FILE = Path(os.getenv("ADMIN_SECRET_FILE", str(DATA_DIR / "admin_secret.key")))
 

@@ -241,6 +241,11 @@ def resolve_video_url(url: str, timeout: float = 8.0) -> str:
     target = str(url or "").strip()
     if not target or not target.startswith("http"):
         return target
+    # 图文笔记 /note/<id> 与视频 /video/<id> 指向同一类 aweme，下游 MediaCrawler
+    # detail 模式只认 /video/<id>（见 douyin/help.py），统一归一避免被误判为短链。
+    norm = re.search(r"douyin\.com/(?:video|note)/(\d+)", target)
+    if norm:
+        return f"https://www.douyin.com/video/{norm.group(1)}"
     if "/video/" in target or "/note/" in target or "live.douyin.com" in target:
         return target                       # 已是真实地址
     if target in _video_resolve_cache:
@@ -255,8 +260,8 @@ def resolve_video_url(url: str, timeout: float = 8.0) -> str:
             with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 用户配置的链接
                 final = resp.geturl()
             if final and final.startswith("http"):
-                match = re.search(r"douyin\.com/(video|note)/(\d+)", final)
-                resolved = (f"https://www.douyin.com/{match.group(1)}/{match.group(2)}"
+                match = re.search(r"douyin\.com/(?:video|note)/(\d+)", final)
+                resolved = (f"https://www.douyin.com/video/{match.group(1)}"
                             if match else final)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             resolved = target

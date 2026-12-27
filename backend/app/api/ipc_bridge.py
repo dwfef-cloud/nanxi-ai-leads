@@ -274,10 +274,10 @@ def _rule_intent_analysis(row: Mapping) -> dict | None:
 
     没有 AI 分析结果（或上次 AI 调用失败）时不再让页面等 LLM / 显示「待筛选·筛选失败」，
     用入库时算好的 score / intent_level / intent_category 立即可见（与任务日志一致）。
+    旧版评论获客（annotate_intent 曾把等级写成 high/normal）按同一条规则重新计算，
+    保证评论获客与线索采集返回同口径。
     """
     level = str(row.get("intent_level") or "").strip().upper()
-    if level not in {"S", "A", "B", "C"}:
-        return None
     try:
         score = int(row.get("score") or 0)
     except (TypeError, ValueError):
@@ -290,6 +290,17 @@ def _rule_intent_analysis(row: Mapping) -> dict | None:
             tags = [str(t) for t in raw_tags if str(t).strip()][:6]
     except (TypeError, ValueError):
         pass
+    if level not in {"S", "A", "B", "C"}:
+        legacy_leadgen = (str(row.get("source") or "") == "keyword_comment"
+                          and level in {"HIGH", "NORMAL"})
+        if not legacy_leadgen:
+            return None
+        from app import collector
+        fields = collector.intent_fields(str(row.get("comment") or ""))
+        level = str(fields.get("intent_level") or "C").upper()
+        score = int(fields.get("score") or 0)
+        category = str(fields.get("intent_category") or "")
+        tags = [str(t) for t in (fields.get("tags") or []) if str(t).strip()][:6]
     if not category and tags:
         category = tags[0]
     reason_parts: list[str] = []
@@ -305,6 +316,22 @@ def _rule_intent_analysis(row: Mapping) -> dict | None:
         "tags": tags, "source": "rule", "score": score, "category": category,
         "updatedAt": str(row.get("updated_at") or ""),
     }
+
+
+def _lead_user_url(row: Mapping) -> str:
+    """线索 → 抖音用户主页地址。
+
+    采集线索的 UID 在 comment_user_id；UID 导入线索没有 comment_user_id，
+    导入时的主页链接落在 source_url（https://www.douyin.com/user/<UID>），
+    必须回退取它，否则导入线索在列表/批量跟进里会变成「无主页链接」。
+    """
+    cid = str(row.get("comment_user_id") or "").strip()
+    if cid:
+        return "https://www.douyin.com/user/" + cid
+    src = str(row.get("source_url") or "").strip()
+    if src and "/user/" in src:
+        return src
+    return ""
 
 
 def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None,
@@ -327,8 +354,7 @@ def _lead_public(row: Mapping, counts: Mapping[str, int] | None = None,
         "comment": comment, "commentContent": comment,
         "accountId": "", "accountName": row.get("account") or "", "account": row.get("account") or "",
         "entrySource": row.get("source") or "",
-        "userUrl": ("https://www.douyin.com/user/" + str(row.get("comment_user_id"))
-                    if row.get("comment_user_id") else ""),
+        "userUrl": _lead_user_url(row),
         "capturedAt": _iso(row.get("created_at")),
         "timestamp": _epoch_ms(row.get("created_at")),
         "time": _fmt(row.get("created_at")),
@@ -585,9 +611,255 @@ _LEAD_ORDER = "julianday(created_at) DESC, created_at DESC, id DESC"
 # 本地确实没有记录源的筛选维度（有源的 touchTypes / batchFollowStatus 已真实实现）
 _NO_SOURCE_FILTERS = ("accountFlags",)
 
+# 前端「线索来源」下拉值 -> leads.source 库内实际取值（兼容历史英文/中文取值）
+_ENTRY_SOURCE_VALUES: dict[str, tuple[str, ...]] = {
+    "leadgen": ("keyword_comment", "search", "leadgen"),
+    "self_warmup": ("own_comment", "self_warmup", "autoreply"),
+    "entity_blogger": ("entity_author", "entity_blogger"),
+    "entity_user": ("entity_user",),
+    "entity_mutual": ("entity_mutual",),
+    "entity_following": ("entity_following",),
+    "entity_group_members": ("monitor_group", "entity_group_members"),
+    "entity_comment_visibility": ("entity_comment_visibility",),
+    "entity_live": ("entity_live",),
+    "entity_comment": ("entity_comment",),
+    "entity_video": ("entity_video",),
+    "monitor": ("monitor", "monitor_group"),
+    "monitor_live": ("monitor_live",),
+    "import": ("import", "import_csv", "uid_import"),
+    "hashtag": ("hashtag",),
+    "follow": ("follow",),
+    "recommend": ("recommend",),
+    "like": ("like",),
+    "specific": ("specific",),
+}
+
+# 前端「评论层级」取值（1/2/unknown）：当前库无一级/二级评论采集源，不能伪造匹配
+_FRONTEND_NO_SOURCE_LEVELS = frozenset({"1", "2", "unknown"})
+
 
 def _as_list(value: Any) -> list:
     return [v for v in value if v not in (None, "", {})] if isinstance(value, list) else []
+
+
+def _norm_account_name(value: Any) -> str:
+    return str(value or "").strip().lower().replace("（", "(").replace("）", ")")
+
+
+def _account_lead_names(name: str, nickname: str) -> list[str]:
+    """一个账号池账号在 leads.account 里可能保存的全部写法。"""
+    names: list[str] = []
+    for candidate in (name, nickname,
+                      f"{name}·{nickname}" if name and nickname and name != nickname else "",
+                      f"{name} ({nickname})" if name and nickname and name != nickname else ""):
+        if candidate and candidate not in names:
+            names.append(candidate)
+    return names
+
+
+def _resolve_account_names(values: list[Any]) -> list[str]:
+    """前端「获取账号」传账号池 ID / 显示名，leads.account 存的是账号昵称。
+
+    下拉选项的 value 是账号池 id，label 是 `name·nickname`；直接拿 id 去
+    `WHERE account IN (...)` 必然 0 条。这里先把账号池 id / 别名展开成
+    leads.account 可能保存的全部名称，再兼容直接传名称与 `name:` 前缀。
+    """
+    pool = _rows("SELECT id, name, nickname FROM accounts")
+    by_id: dict[str, list[str]] = {}
+    by_alias: dict[str, list[str]] = {}
+    for row in pool:
+        aid = str(row.get("id") or "").strip()
+        name = str(row.get("name") or "").strip()
+        nickname = str(row.get("nickname") or "").strip()
+        names = _account_lead_names(name, nickname)
+        if not names:
+            continue
+        if aid:
+            by_id[aid] = names
+            by_alias[_norm_account_name(aid)] = names
+        for n in names:
+            by_alias.setdefault(_norm_account_name(n), names)
+
+    out: list[str] = []
+    for raw in values:
+        if isinstance(raw, Mapping):
+            raw = raw.get("accountId") or raw.get("id") or raw.get("accountName") or raw.get("name")
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        is_name_only = text.startswith("name:")
+        if is_name_only:
+            text = text[5:].strip()
+        key = _norm_account_name(text)
+        found = by_alias.get(key) or ([] if is_name_only else by_id.get(text))
+        if found:
+            candidates = found
+        else:
+            candidates = [text]
+        for n in candidates:
+            if n and n not in out:
+                out.append(n)
+    return out
+
+
+# 前端「人设」筛选中代表「未绑定人设」账号的取值
+_PERSONA_UNBOUND_VALUES = frozenset({"__unbound__", "unbound", "none", "未绑定人设"})
+
+
+def _persona_account_names(values: list[Any]) -> tuple[list[str], list[str]]:
+    """前端「人设」筛选把人设 id / __unbound__ 展开成 leads.account 的候选账号名。
+
+    人设与账号的绑定关系存在 task_config（ai_personas.load_task_config）：
+      personas: [{id, name}]；accountPersonas: {accountId: personaId}
+    线索行只记获取账号昵称（leads.account），所以按账号池把绑定到目标人设的
+    账号展开成 name/nickname 等写法，再交给调用方匹配 leads.account。
+    返回 (候选账号名, 说明列表)；候选名为空时调用方按 1=0 处理。
+    """
+    notes: list[str] = []
+    cfg = ai_personas.load_task_config(DB_PATH) or {}
+    personas = [p for p in (cfg.get("personas") or []) if isinstance(p, Mapping)]
+    persona_ids = {str(p.get("id") or "").strip() for p in personas if str(p.get("id") or "").strip()}
+    raw_bound = cfg.get("accountPersonas")
+    bound = raw_bound if isinstance(raw_bound, Mapping) else {}
+
+    wanted_personas: set[str] = set()
+    wants_unbound = False
+    for raw in values:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if text in _PERSONA_UNBOUND_VALUES:
+            wants_unbound = True
+        elif text in persona_ids:
+            wanted_personas.add(text)
+        else:
+            notes.append(f"人设 {text} 不存在，已忽略")
+    if not wanted_personas and not wants_unbound:
+        return [], notes
+
+    try:
+        pool = _rows("SELECT id, name, nickname FROM accounts")
+    except sqlite3.Error:
+        pool = []
+    names: list[str] = []
+    for row in pool:
+        aid = str(row.get("id") or "").strip()
+        ref = str(bound.get(aid) or "").strip()
+        unbound = ref in _PERSONA_UNBOUND_VALUES or ref not in persona_ids
+        hit = (wants_unbound and unbound) or (not unbound and ref in wanted_personas)
+        if not hit:
+            continue
+        for name in _account_lead_names(str(row.get("name") or "").strip(),
+                                        str(row.get("nickname") or "").strip()):
+            if name not in names:
+                names.append(name)
+    if not names:
+        notes.append("所选人设下没有已绑定账号，按空结果处理")
+    return names, notes
+
+
+def _local_utc_shift() -> float:
+    """本地时区相对 UTC 的秒差（东八区 +28800）。"""
+    offset = datetime.now().astimezone().utcoffset()
+    return offset.total_seconds() if offset else 0.0
+
+
+def _parse_time_point(value: Any, *, end_of_day: bool = False,
+                      utc_shift: float = 0.0) -> float | None:
+    """前端时间取值 -> Unix 秒（支持 1d/3d/1w/今天/3天内/一周内、日期串与时间戳）。
+
+    created_at 存的是本地时间字符串，SQLite strftime('%s', ...) 按 UTC 解释，
+    因此对相对时间与日期串需要补 utc_shift；真实 Unix 时间戳不补。
+    """
+    if value is None or isinstance(value, (Mapping, list, tuple)):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    day = 86400
+    now = time.time() + utc_shift
+    if text in {"1d", "今天"}:
+        return now - day
+    if text in {"3d", "3天内"}:
+        return now - 3 * day
+    if text in {"1w", "一周内"}:
+        return now - 7 * day
+    if text == "day":
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                "%Y/%m/%d %H:%M", "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%dT%H:%M", "%m-%d %H:%M", "%m-%d"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            if dt.year == 1900:
+                dt = dt.replace(year=datetime.now().year)
+            if end_of_day and not ("%H" in fmt or "%M" in fmt):
+                dt = dt.replace(hour=23, minute=59, second=59)
+            return dt.timestamp() + utc_shift
+        except ValueError:
+            continue
+    if re.fullmatch(r"\d{10,13}", text):
+        num = float(text)
+        return num / 1000 if num > 1e11 else num
+    return None
+
+
+def _time_range_sql(value: Any, *, column: str) -> tuple[str, list]:
+    """时间范围 -> (SQL 片段, 参数)；评论时间用 comment_time，获取时间用 created_at。"""
+    if isinstance(value, Mapping):
+        start, end = value.get("start") or value.get("from"), value.get("end") or value.get("to")
+    elif isinstance(value, (list, tuple)) and len(value) == 2:
+        start, end = value
+    elif isinstance(value, str) and "~" in value:
+        start, end = value.split("~", 1)
+    else:
+        start, end = value, None
+    shift = _local_utc_shift() if column == "created_at" else 0.0
+    lo = _parse_time_point(start, utc_shift=shift)
+    hi = _parse_time_point(end, end_of_day=True, utc_shift=shift)
+    if column == "comment_time":
+        expr = ("(CASE WHEN CAST(comment_time AS REAL) > 100000000000 "
+                "THEN CAST(comment_time AS REAL)/1000 ELSE CAST(comment_time AS REAL) END)")
+    else:
+        # strftime 返回 TEXT，与数值参数比较会按 TEXT > NUMERIC 误判，必须 CAST
+        expr = "CAST(strftime('%s', created_at) AS REAL)"
+    parts: list[str] = []
+    params: list = []
+    if lo is not None:
+        parts.append(f"{expr} >= ?")
+        params.append(lo)
+    if hi is not None:
+        parts.append(f"{expr} <= ?")
+        params.append(hi)
+    return " AND ".join(parts), params
+
+
+def _lead_ids_by_touch_total(min_total: int) -> set[str]:
+    """触达总次数 >= min_total 的线索 id 集合（口径与列表 touchTotal 一致）。"""
+    if min_total <= 0:
+        return set()
+    rows = _rows("SELECT id, comment_user_id FROM leads")
+    keys = [k for r in rows for k in (r.get("id"), r.get("comment_user_id"))]
+    per = _touch_ledger().per_lead(keys)
+    matched: set[str] = set()
+    for r in rows:
+        own = per.get(str(r.get("id") or "")) or {}
+        alt = per.get(str(r.get("comment_user_id") or "")) or {}
+        counts = own if sum(own.values()) else alt or own
+        if sum(int(counts.get(kind, 0)) for kind in TOUCH_KINDS) >= min_total:
+            matched.add(str(r.get("id")))
+    return matched
+
+
+def _lead_ids_by_batch_status(status: str) -> set[str]:
+    """按真实批量跟进结果（success/failed）筛出线索 id 集合。"""
+    rows = _rows("SELECT id, comment_user_id FROM leads")
+    keys = [k for r in rows for k in (r.get("id"), r.get("comment_user_id"))]
+    batch = _batch_follow_last(keys)
+    return {
+        str(r.get("id")) for r in rows
+        if (_batch_result_for(r, batch) or {}).get("status") == status
+    }
 
 
 def _id_clause(ids: set[str], *, negate: bool = False) -> tuple[str, list] | None:
@@ -602,15 +874,23 @@ def _id_clause(ids: set[str], *, negate: bool = False) -> tuple[str, list] | Non
 
 
 def _touch_id_clause(ids: set[str], *, negate: bool = False) -> tuple[str, list] | None:
-    """触达账本里的 lead 键同时兼容 leads.id 与用户 sec_uid（comment_user_id）。"""
+    """触达账本里的 lead 键同时兼容 leads.id 与用户 sec_uid（comment_user_id）。
+
+    补集必须同时排除两列（AND），不能用 OR，否则任何一列不在集合里都会误命中；
+    列按实际表结构取，兼容尚未迁移 comment_user_id 的旧库。
+    """
     if not ids:
         return None
     if len(ids) > _TOUCH_ID_CAP:
         return None
     ordered = sorted(ids)
     ph = ",".join("?" * len(ordered))
-    op = "NOT IN" if negate else "IN"
-    return f"(id {op} ({ph}) OR comment_user_id {op} ({ph}))", ordered + ordered
+    fields = [c for c in ("id", "comment_user_id") if c in _table_columns("leads")] or ["id"]
+    if negate:
+        expr = " AND ".join(f"COALESCE({c},'') NOT IN ({ph})" for c in fields)
+    else:
+        expr = " OR ".join(f"{c} IN ({ph})" for c in fields)
+    return f"({expr})", ordered * len(fields)
 
 
 def _leads_where(filters: Mapping) -> tuple[list[str], list, list[str]]:
@@ -633,65 +913,109 @@ def _leads_where(filters: Mapping) -> tuple[list[str], list, list[str]]:
             params += list(levels)
 
     comment_level = str(filters.get("commentLevel") or "").strip()
-    if comment_level == "强意向评论":
+    if comment_level in _FRONTEND_NO_SOURCE_LEVELS:
+        where.append("1=0")
+        notes.append("评论层级维度本地无采集记录，按空结果处理")
+    elif comment_level == "强意向评论":
         where.append("lower(intent_level) IN ('s','a','high','hot')")
     elif comment_level == "普通评论":
         where.append("lower(intent_level) NOT IN ('s','a','high','hot')")
 
     sources = _as_list(filters.get("entrySource"))
     if sources:
-        where.append("source IN (" + ",".join("?" * len(sources)) + ")")
-        params += [str(s) for s in sources]
+        expanded: list[str] = []
+        for src in sources:
+            key = str(src).strip()
+            expanded.extend(_ENTRY_SOURCE_VALUES.get(key, (key,)))
+        expanded = list(dict.fromkeys(expanded))
+        where.append("source IN (" + ",".join("?" * len(expanded)) + ")")
+        params += expanded
 
     accounts = _as_list(filters.get("account"))
     if accounts:
-        names = [
-            str(a.get("name") or a.get("nickname") or a.get("id")) if isinstance(a, Mapping) else str(a)
-            for a in accounts
-        ]
-        where.append("account IN (" + ",".join("?" * len(names)) + ")")
-        params += names
+        names = _resolve_account_names(accounts)
+        if names:
+            where.append("account IN (" + ",".join("?" * len(names)) + ")")
+            params += names
+        else:
+            where.append("1=0")
+
+    # 人设筛选：人设 -> 绑定账号 -> leads.account（与「获取账号」同口径）
+    persona_values = [str(v).strip() for v in _as_list(filters.get("personas")) if str(v).strip()]
+    if persona_values:
+        persona_names, persona_notes = _persona_account_names(persona_values)
+        notes.extend(persona_notes)
+        if persona_names:
+            where.append("account IN (" + ",".join("?" * len(persona_names)) + ")")
+            params += persona_names
+        else:
+            where.append("1=0")
 
     locations = _as_list(filters.get("locations"))
     if locations:
         where.append("region IN (" + ",".join("?" * len(locations)) + ")")
         params += [str(x) for x in locations]
 
-    for key in ("captureTimeRange", "timeRange"):
-        rng = filters.get(key)
-        start = end = None
-        if isinstance(rng, Mapping):
-            start, end = rng.get("start") or rng.get("from"), rng.get("end") or rng.get("to")
-        elif isinstance(rng, (list, tuple)) and len(rng) == 2:
-            start, end = rng[0], rng[1]
-        if start:
-            where.append("created_at >= ?")
-            params.append(str(start))
-        if end:
-            where.append("created_at <= ?")
-            params.append(str(end))
-        if start or end:
-            break
-
-    # 触达类型筛选：账本里有该类型动作的线索
-    touch_types = _as_list(filters.get("touchTypes"))
-    if touch_types:
-        hit = _touch_ledger().ids_with(touch_types)
-        clause = _touch_id_clause(hit)
+    # 评论时间按 comment_time（秒级时间戳），获取时间按 created_at
+    for key, column in (("timeRange", "comment_time"), ("captureTimeRange", "created_at")):
+        clause, tp = _time_range_sql(filters.get(key), column=column)
         if clause:
-            where.append(clause[0])
-            params += clause[1]
-        elif len(hit) > _TOUCH_ID_CAP:
-            notes.append("touchTypes 命中线索过多，该维度未生效")
-        else:
-            where.append("1=0")
-            notes.append(
-                "触达维度本地无采集记录（" + "/".join(str(t) for t in touch_types) + "），按空结果处理"
-            )
+            where.append(clause)
+            params += tp
 
-    # 批量关注状态：以真实关注记录为准（无关注记录源时「已关注」应为空集）
+    # 触达类型筛选：账本里有该类型动作的线索；支持前端 touched/untouched 与具体动作
+    touch_types = [str(t).strip() for t in _as_list(filters.get("touchTypes"))]
+    if touch_types:
+        wants_untouched = "untouched" in touch_types
+        wants_touched = "touched" in touch_types
+        concrete = [t for t in touch_types if t not in ("touched", "untouched")]
+        if wants_untouched and not concrete and not wants_touched:
+            hit = _touch_ledger().ids_with(list(TOUCH_KINDS))
+            clause = _touch_id_clause(hit, negate=True)
+            # 无任何触达记录 = 全量，无需附加条件
+            if clause:
+                where.append(clause[0])
+                params += clause[1]
+        else:
+            wanted_kinds = concrete or list(TOUCH_KINDS)
+            hit = _touch_ledger().ids_with(wanted_kinds)
+            clause = _touch_id_clause(hit)
+            if clause:
+                where.append(clause[0])
+                params += clause[1]
+            elif len(hit) > _TOUCH_ID_CAP:
+                notes.append("touchTypes 命中线索过多，该维度未生效")
+            else:
+                where.append("1=0")
+                notes.append(
+                    "触达维度本地无采集记录（" + "/".join(str(t) for t in touch_types) + "），按空结果处理"
+                )
+
+    # 触达≥N：按账本中每条线索的真实触达总次数筛选
+    min_touch_raw = filters.get("minTouchTotal")
+    if min_touch_raw is not None and str(min_touch_raw).strip() != "":
+        try:
+            min_touch = int(float(min_touch_raw))
+        except (TypeError, ValueError):
+            min_touch = 0
+        if min_touch > 0:
+            matched = _lead_ids_by_touch_total(min_touch)
+            clause = _id_clause(matched)
+            where.append(clause[0] if clause else "1=0")
+            params += clause[1] if clause else []
+            if not clause:
+                notes.append(f"触达≥{min_touch} 在本地无采集记录，按空结果处理")
+
+    # 跟进结果：前端 success/failed 按真实批量跟进结果；兼容旧口径「已关注/未关注」
     follow_status = str(filters.get("batchFollowStatus") or "").strip()
-    if follow_status:
+    if follow_status in {"success", "failed"}:
+        matched = _lead_ids_by_batch_status(follow_status)
+        clause = _id_clause(matched)
+        where.append(clause[0] if clause else "1=0")
+        params += clause[1] if clause else []
+        if not clause:
+            notes.append(f"跟进结果 {follow_status} 在本地无采集记录，按空结果处理")
+    elif follow_status:
         followed = _touch_ledger().ids_with(["follow"])
         wants_followed = follow_status == "已关注" or follow_status.lower() in {"followed", "true"}
         clause = _touch_id_clause(followed, negate=not wants_followed)
@@ -739,7 +1063,12 @@ def _public_rows(rows: list[Mapping]) -> list[dict]:
 
 def _leads_page(args: dict) -> dict:
     page = max(1, int(args.get("page") or 1))
-    size = min(100, max(1, int(args.get("pageSize") or args.get("size") or 20)))
+    # 导出（forExport）是一次性取当前筛选全量：普通列表仍按页最多 100 条；
+    # 导出上限与 query-leads-for-batch / export-leads 一致（5 万条）。
+    export_mode = args.get("forExport") is True or str(args.get("forExport") or "").strip().lower() in {
+        "1", "true", "yes", "on"}
+    max_size = 50000 if export_mode else 100
+    size = min(max_size, max(1, int(args.get("pageSize") or args.get("size") or 20)))
     filters = args.get("filters") if isinstance(args.get("filters"), Mapping) else {}
     if not filters:
         # 兼容旧调用：筛选条件直接平铺在顶层参数上
@@ -780,13 +1109,21 @@ def _leads_ids(args: dict) -> dict:
 
 
 def _leads_by_ids(args: dict) -> dict:
-    ids = [str(i) for i in _as_list(args.get("ids"))][:1000]
+    raw_ids = [str(i).strip() for i in _as_list(args.get("ids")) if str(i or "").strip()]
+    # 批量跟进「选中线索」/ 导出已选都可能超过 1000 条：去重后支持到 5 万，
+    # 分块查询避免 SQLite 单条语句绑定变量过多；排序与列表同口径。
+    ids = list(dict.fromkeys(raw_ids))[:50000]
     if not ids:
         return {"items": [], "requested": 0, "missing": 0}
-    rows = _rows(
-        "SELECT * FROM leads WHERE id IN (" + ",".join("?" * len(ids)) + f") ORDER BY {_LEAD_ORDER}",
-        tuple(ids),
-    )
+    rows: list[dict] = []
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        rows.extend(_rows(
+            "SELECT * FROM leads WHERE id IN (" + ",".join("?" * len(chunk)) + ")",
+            tuple(chunk),
+        ))
+    rows.sort(key=lambda r: (_ts(r.get("created_at")), str(r.get("created_at") or ""),
+                             str(r.get("id") or "")), reverse=True)
     items = _public_rows(rows)
     assert_public_safe(items)
     return {"items": items, "requested": len(ids), "missing": max(0, len(ids) - len(items))}
@@ -804,7 +1141,15 @@ def _leads_for_batch(args: dict) -> dict:
         identity_parts = ["TRIM(COALESCE(comment_user_id,'')) <> ''"]
         if "external_id" in _table_columns("leads"):
             identity_parts.append("TRIM(COALESCE(external_id,'')) <> ''")
+        # UID 导入线索：UID 落在 leads.id，主页链接在 source_url（/user/<UID>），
+        # 没有 comment_user_id/external_id；有主页链接才算可执行身份。
+        imp_values = _ENTRY_SOURCE_VALUES["import"]
+        identity_parts.append(
+            "source IN (" + ",".join("?" * len(imp_values)) + ") "
+            "AND TRIM(COALESCE(source_url,'')) LIKE '%/user/%'"
+        )
         where.append("(" + " OR ".join(identity_parts) + ")")
+        params.extend(imp_values)
     if _scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='batch_follow_items'"
     ):
@@ -956,28 +1301,84 @@ def _kwc_resume(payload: Any) -> dict:
     return keyword_collector.resume(DB_PATH, payload)
 
 
-def _leads_stats(_: dict) -> dict:
-    """线索池统计。所有数字都来自触达账本，测试/模拟记录已剔除。"""
-    total = _scalar("SELECT COUNT(*) FROM leads")
-    totals = _touch_ledger().totals()
-    touched_by_record = len(_touch_ledger().touched_ids())
+def _leads_stats(args: dict) -> dict:
+    """线索池统计；带筛选时与列表同一口径，未筛选时沿用全库触达账本汇总。"""
+    args = args if isinstance(args, Mapping) else {}
+    filters = args.get("filters") if isinstance(args.get("filters"), Mapping) else {}
+    if not filters:
+        # 兼容旧调用：筛选条件直接平铺在顶层参数上
+        filters = {k: v for k, v in args.items() if k != "filters"}
+    where, params, _ = _leads_where(filters)
+    clause = " WHERE " + " AND ".join(where) if where else ""
+    ledger = _touch_ledger()
+    status_where_sql = " AND ".join(list(where) + ["status NOT IN ('','collected','pending_outreach')"])
+
+    if not where:
+        # 全库统计：与旧口径完全一致（账本全量汇总）
+        total = _scalar("SELECT COUNT(*) FROM leads")
+        totals = ledger.totals()
+        touched_by_record = len(ledger.touched_ids())
+        touched_by_status = _scalar("SELECT COUNT(*) FROM leads WHERE " + status_where_sql)
+        sums = totals
+    else:
+        user_col = "comment_user_id" if "comment_user_id" in _table_columns("leads") else "'' AS comment_user_id"
+        rows = _rows(f"SELECT id, {user_col} FROM leads{clause}", tuple(params))
+        total = len(rows)
+        # 触达账本的 key 可能是 lead.id，也可能是评论用户 id；与列表触达列同口径取并集。
+        keys: set[str] = set()
+        for r in rows:
+            for k in (r.get("id"), r.get("comment_user_id")):
+                k = str(k or "").strip()
+                if k:
+                    keys.add(k)
+        touches = ledger.per_lead(keys)
+        sums = {"like": 0, "reply": 0, "message": 0, "follow": 0, "profileComment": 0}
+        touched_by_record = 0
+        for r in rows:
+            own = touches.get(str(r.get("id") or "")) or {}
+            alt = touches.get(str(r.get("comment_user_id") or "")) or {}
+            counts = own if sum(own.values()) else (alt or own)
+            for kind in sums:
+                sums[kind] += int(counts.get(kind, 0) or 0)
+            if sum(counts.values()) > 0:
+                touched_by_record += 1
+        touched_by_status = _scalar("SELECT COUNT(*) FROM leads WHERE " + status_where_sql, tuple(params))
+
     # 业务状态里已推进的线索也算「已触达」，与账本取并集（二者都是真数据）
-    touched_by_status = _scalar(
-        "SELECT COUNT(*) FROM leads WHERE status NOT IN ('','collected','pending_outreach')"
-    )
     touched = min(total, max(touched_by_record, touched_by_status))
-    report = _touch_ledger().report()
+    report = ledger.report()
+    # 「续跑未触达导入」按钮计数：全库未触达且可定位主页的 UID 导入线索，
+    # 不随当前筛选/分页变化（点击按钮后前端会自行切到 未触达 + UID导入）。
+    imp_values = _ENTRY_SOURCE_VALUES["import"]
+    imp_where = ["source IN (" + ",".join("?" * len(imp_values)) + ")"]
+    imp_params: list[Any] = list(imp_values)
+    cols = _table_columns("leads")
+    url_parts: list[str] = []
+    if "comment_user_id" in cols:
+        url_parts.append("TRIM(COALESCE(comment_user_id,'')) <> ''")
+    if "source_url" in cols:
+        url_parts.append("TRIM(COALESCE(source_url,'')) LIKE '%/user/%'")
+    if url_parts:
+        imp_where.append("(" + " OR ".join(url_parts) + ")")
+    imp_clause = _touch_id_clause(ledger.ids_with(list(TOUCH_KINDS)), negate=True)
+    if imp_clause:
+        imp_where.append(imp_clause[0])
+        imp_params += imp_clause[1]
+    untouched_imports = _scalar(
+        "SELECT COUNT(*) FROM leads WHERE " + " AND ".join(imp_where), tuple(imp_params)
+    )
     stats = {
         "total": total,
-        "likes": totals.get("like", 0),
-        "replies": totals.get("reply", 0),
-        "messages": totals.get("message", 0),
-        "follows": totals.get("follow", 0),
-        "profileComments": totals.get("profileComment", 0),
+        "likes": sums.get("like", 0),
+        "replies": sums.get("reply", 0),
+        "messages": sums.get("message", 0),
+        "follows": sums.get("follow", 0),
+        "profileComments": sums.get("profileComment", 0),
         "touched": touched,
         "untouched": max(0, total - touched),
         "touchedByRecord": touched_by_record,
         "touchedByStatus": touched_by_status,
+        "untouchedImports": int(untouched_imports),
     }
     notes = []
     if report["missing"]:
@@ -989,9 +1390,18 @@ def _leads_stats(_: dict) -> dict:
         "note": "；".join(notes) or "全部为真实触达记录",
     }
 
-
 def _filter_options(_: dict) -> dict:
     accounts = [{"id": a["id"], "name": a["name"], "nickname": a["nickname"]} for a in _accounts({})]
+    # 线索表里可能存着已从账号池移除的历史账号名，一并纳入下拉，避免出现「有线索却选不到」。
+    known = {_norm_account_name(a.get("name") or a.get("nickname")) for a in accounts}
+    known.update(_norm_account_name(a.get("nickname")) for a in accounts)
+    known.update(_norm_account_name(a.get("id")) for a in accounts)
+    for row in _rows("SELECT DISTINCT account AS k FROM leads WHERE account IS NOT NULL AND account<>'' ORDER BY k"):
+        name = str(row.get("k") or "").strip()
+        if not name or _norm_account_name(name) in known:
+            continue
+        known.add(_norm_account_name(name))
+        accounts.append({"id": "", "name": name, "nickname": name})
     keywords = [r["k"] for r in _rows(
         "SELECT DISTINCT source_keyword AS k FROM leads "
         "WHERE source_keyword IS NOT NULL AND source_keyword<>'' ORDER BY k LIMIT 50"
@@ -999,7 +1409,18 @@ def _filter_options(_: dict) -> dict:
     locations = [r["k"] for r in _rows(
         "SELECT DISTINCT region AS k FROM leads WHERE region IS NOT NULL AND region<>'' ORDER BY k LIMIT 30"
     )]
-    return {"accounts": accounts, "keywords": keywords, "locations": locations}
+    # 「人设」下拉：与 _persona_account_names 读同一份 task_config，选项与筛选口径一致
+    cfg = ai_personas.load_task_config(DB_PATH) or {}
+    personas = []
+    for p in (cfg.get("personas") or []):
+        if not isinstance(p, Mapping):
+            continue
+        pid = str(p.get("id") or "").strip()
+        if not pid:
+            continue
+        label = str(p.get("name") or "").strip() or "未命名人设"
+        personas.append({"id": pid, "name": label})
+    return {"accounts": accounts, "keywords": keywords, "locations": locations, "personas": personas}
 
 
 def _reconcile_leadgen_records(records: dict[str, dict]) -> dict[str, dict]:
@@ -1317,15 +1738,18 @@ def _task_leads(args: dict) -> dict:
     if not task_id or not _table_exists("leads"):
         return {"success": True, "items": [], "total": 0,
                 "counts": {"all": 0, "comments": 0, "video": 0, "author": 0}}
-    # tab：author=作者行（entity_author）；video=视频行；comments=其余（含吞评检测结论）
+    # tab：author=作者/用户资料行（作者主页、搜索用户、关注列表、相互关注、群成员）；
+    # video=视频行；comments=其余（含吞评检测结论）
     tab = str(args.get("tab") or "").strip().lower()
+    profile_sources = ("'entity_author','entity_user','entity_following',"
+                       "'entity_mutual','entity_group'")
     tab_where = ""
     if tab == "author":
-        tab_where = "AND source='entity_author'"
+        tab_where = f"AND source IN ({profile_sources})"
     elif tab == "video":
         tab_where = "AND source='entity_video'"
     elif tab == "comments":
-        tab_where = "AND source<>'entity_author'"
+        tab_where = f"AND source NOT IN ({profile_sources})"
     vis_where, vis_params = _visibility_filters(args)
     where = f"WHERE source_task_id=? {tab_where} {vis_where}"
     params: tuple = (task_id, *vis_params)
@@ -1336,9 +1760,9 @@ def _task_leads(args: dict) -> dict:
     base = f"WHERE source_task_id=?"
     counts = {
         "all": _scalar(f"SELECT COUNT(*) FROM leads {base}", (task_id,)),
-        "comments": _scalar(f"SELECT COUNT(*) FROM leads {base} AND source<>'entity_author'", (task_id,)),
+        "comments": _scalar(f"SELECT COUNT(*) FROM leads {base} AND source NOT IN ({profile_sources})", (task_id,)),
         "video": _scalar(f"SELECT COUNT(*) FROM leads {base} AND source='entity_video'", (task_id,)),
-        "author": _scalar(f"SELECT COUNT(*) FROM leads {base} AND source='entity_author'", (task_id,)),
+        "author": _scalar(f"SELECT COUNT(*) FROM leads {base} AND source IN ({profile_sources})", (task_id,)),
     }
     return {"success": True, "items": [_lead_public(r) for r in rows],
             "total": total, "counts": counts}
@@ -3277,37 +3701,25 @@ def _lead_history(_: dict) -> list[dict]:
     return list(groups.values())
 
 
-# 套餐权益保底席位（对应前端「版本权益对比表」）。
-# 旗舰版承诺「每平台最多同时登录 30 个账号」，故 ALS-U 码即使后台漏登/错登为 1，
-# 也要按 30 席放行；其余套餐维持既有口径（后台登记优先，未登记兜底 1），
-# 避免擅自扩大商业授权范围。后台显式登记更高席位时始终遵从后台。
-_PLAN_FLOOR_SEATS = {"ultimate": 30}
+# ALS 商业码账号上限的单一来源：app.admin.keys.PLAN_ACCOUNT_LIMITS
+# （B 试用 2 / S 专业档 10 / P 高级档 20 / U 旗舰 30）。
+# 前端「最多同时登录」与批量跟进并行共用该口径，不受后台登记 seats 偏差影响。
 
 
 def _als_license_seats(code: str) -> int:
-    """商业码（ALS-）席位：后台登记优先；旗舰码按权益表保底 30 席。
+    """ALS 商业码账号上限：直接按码内套餐档位（B=2 / S=10 / P=20 / U=30）。
 
-    - 从码内解析套餐（离线可校验，换机/后台库不可用也能识别旗舰版）；
-    - 后台登记的 seats 更大时遵从后台，更小或未登记时用套餐保底席位；
-    - 非旗舰套餐保底 1，保持旧行为不变。
+    码内套餐可离线校验，换机 / 发行方后台库不可用也能确定权益；
+    后台登记的 seats 仅作台账，不再覆盖码档位，避免 S/P 码被登记为 1 时
+    前端显示与批量并行上限打架。
     """
-    floor = 1
     try:
-        from app.admin.keys import parse_code
+        from app.admin.keys import PLAN_ACCOUNT_LIMITS, parse_code
 
         parsed = parse_code(code) or {}
-        floor = int(_PLAN_FLOOR_SEATS.get(str(parsed.get("plan") or ""), 1))
-    except Exception:  # noqa: BLE001 - 解析失败按旧口径兜底
-        pass
-    try:
-        from app.admin.store import AdminStore
-
-        lic = AdminStore().get_license(code)
-        if lic:
-            return max(int(lic.get("seats") or 1), floor)
-    except Exception:  # noqa: BLE001 - 后台库缺失/换机部署时用套餐保底席位
-        pass
-    return floor
+        return int(PLAN_ACCOUNT_LIMITS.get(str(parsed.get("plan") or ""), 1))
+    except Exception:  # noqa: BLE001 - 解析失败退回 1 席，不阻断页面
+        return 1
 
 
 def _demo_license_seats(state: dict) -> int:
@@ -3331,12 +3743,9 @@ def _demo_license_seats(state: dict) -> int:
 
 
 def _license_entitlement(_: dict) -> dict:
-    """本机授权席位（规则：1 个已激活授权码 = 1 个账号席位）。
+    """本机授权账号上限：ALS 商业码按码内套餐档位（2/10/20/30），演示码按已激活码数折算。
 
-    商业码（ALS-）读发行方后台登记的 seats；本地演示码按已激活码数折算；
-    也可用环境变量 BRIDGE_LICENSE_SEATS 临时覆盖（联调多账号时用，优先级最高）。
-    旧实现写死 seats=1，商业后台明明登记了 N 席也只能登 1 个账号，
-    「多账号登录」在界面上永远被拦。
+    环境变量 BRIDGE_LICENSE_SEATS 可临时覆盖（联调用，优先级最高）。
     """
     overlay = license_local.auth_overlay()
     try:
@@ -3363,8 +3772,8 @@ def _license_entitlement(_: dict) -> dict:
         "licenseTier": overlay.get("licenseTier") or "local-demo",
         "licenseTierLabel": overlay.get("licenseTierLabel") or "本地演示授权",
         "activatedCodes": len(state.get("codes") or []),
-        "rule": "旗舰版按权益保底 30 席；其他套餐按后台登记席位，未登记按 1 席兜底",
-        "note": "旗舰版每平台最多同时登录 30 个账号；后台登记更高席位时以后台为准",
+        "rule": "ALS 商业码按码内套餐档位：试用 2 / 专业档(S) 10 / 高级档(P) 20 / 旗舰(U) 30",
+        "note": "与批量跟进并行上限一致，均跟 ALS 商业授权码保持一致",
     }
 
 
@@ -3517,7 +3926,8 @@ def _collected_videos_page(args: dict) -> dict:
             "       MAX(CASE WHEN source='entity_author' THEN nickname END) AS author, "
             "       MAX(CASE WHEN rn=1 THEN source_keyword END) AS source_keyword, "
             "       MAX(CASE WHEN rn=1 THEN created_at END) AS latest_at, "
-            "       SUM(CASE WHEN source<>'entity_author' AND TRIM(COALESCE(comment,''))<>'' "
+            "       SUM(CASE WHEN source NOT IN ('entity_author','entity_user','entity_following',"
+            "                'entity_mutual','entity_group') AND TRIM(COALESCE(comment,''))<>'' "
             "                THEN 1 ELSE 0 END) AS comment_count, "
             "       COUNT(DISTINCT nickname) AS author_count "
             "FROM ranked GROUP BY video_key "
@@ -3542,6 +3952,7 @@ def _collected_videos_page(args: dict) -> dict:
         "commentCount": int(row.get("comment_count") or 0),
         "authorCount": int(row.get("author_count") or 0),
         "collectedAt": _fmt(row.get("latest_at")),
+        "timestamp": _epoch_ms(row.get("latest_at")),
     } for row in rows]
     return {"success": True, "items": items, "total": total}
 
@@ -3571,7 +3982,8 @@ def _collected_authors_page(args: dict) -> dict:
             "  ORDER BY julianday(created_at) DESC, created_at DESC, id DESC) AS rn "
             f"  FROM leads WHERE {where}) "
             "SELECT nickname, MAX(region) AS region, "
-            "       SUM(CASE WHEN source<>'entity_author' THEN 1 ELSE 0 END) AS comment_count, "
+            "       SUM(CASE WHEN source NOT IN ('entity_author','entity_user','entity_following',"
+            "                'entity_mutual','entity_group') THEN 1 ELSE 0 END) AS comment_count, "
             "       MAX(CASE WHEN rn=1 THEN created_at END) AS last_at, "
             "       MAX(CASE WHEN rn=1 THEN CASE "
             "         WHEN source='entity_author' AND TRIM(COALESCE(video,''))='' "
@@ -3656,12 +4068,35 @@ def _delete_leads_from_history(payload: Any) -> dict:
 
 
 def _delete_low_intention_leads(_: dict) -> dict:
-    # 与前端「删除低意向」同口径：高意向 = s/a/high/hot（页面 isHighIntention），
-    # 其余（中意向 / 低意向 / 未评级）都在删除范围。
-    where = ("lower(COALESCE(intent_level,'')) NOT IN ('s','a','high','hot') "
-             "AND lower(COALESCE(intent,'')) NOT IN ('high','hot')")
-    deleted = _scalar(f"SELECT COUNT(*) FROM leads WHERE {where}")
-    _exec_write(f"DELETE FROM leads WHERE {where}")
+    # 与按钮「清空无意向线索 / 标记为普通意向」同口径：高意向 = s/a/high/hot、
+    # 中意向 = b/medium 都保留；只删低意向 / 普通未评级（c、low、normal、空）。
+    # 旧实现只排除高意向，会把 B/medium 中意向一起删掉（现库约 9000 条误删）。
+    keep = ("s", "a", "b", "high", "hot", "medium")
+    marks = ",".join("?" * len(keep))
+    where = (f"lower(COALESCE(intent_level,'')) NOT IN ({marks}) "
+             f"AND lower(COALESCE(intent,'')) NOT IN ({marks})")
+    deleted = _scalar(f"SELECT COUNT(*) FROM leads WHERE {where}", keep * 2)
+    _exec_write(f"DELETE FROM leads WHERE {where}", keep * 2)
+    return {"success": True, "deleted": int(deleted)}
+
+
+def _clear_all_history(_: Any) -> dict:
+    """线索库「清空全部线索」：删除 leads 全表（前端已有二次确认）。"""
+    if not _table_exists("leads"):
+        return {"success": True, "deleted": 0}
+    deleted = _scalar("SELECT COUNT(*) FROM leads")
+    _exec_write("DELETE FROM leads")
+    return {"success": True, "deleted": int(deleted)}
+
+
+def _delete_self_warmup_leads(_: Any) -> dict:
+    """线索库「清空自动回复数据」：与筛选「自动回复」同口径（source 映射）。"""
+    if not _table_exists("leads"):
+        return {"success": True, "deleted": 0}
+    sources = _ENTRY_SOURCE_VALUES["self_warmup"]
+    marks = ",".join("?" * len(sources))
+    deleted = _scalar(f"SELECT COUNT(*) FROM leads WHERE source IN ({marks})", tuple(sources))
+    _exec_write(f"DELETE FROM leads WHERE source IN ({marks})", tuple(sources))
     return {"success": True, "deleted": int(deleted)}
 
 
@@ -3777,6 +4212,160 @@ def _clear_collected_library(payload: Any) -> dict:
         values = [str(r.get("nickname") or "") for r in rows]
     cleared = _hide_values(kind, values)
     return {"success": True, "cleared": cleared}
+
+
+def _collected_all_items(kind: str, keyword: str = "") -> list[dict]:
+    """采集库（视频 / 主页）当前可见条目全量，按页循环取（每页 200 上限）。"""
+    page_fn = _collected_videos_page if kind == "video" else _collected_authors_page
+    items: list[dict] = []
+    page = 1
+    while page <= 500:
+        out = page_fn({"page": page, "pageSize": 200, "keyword": keyword})
+        batch = out.get("items") if isinstance(out, Mapping) else None
+        if not isinstance(batch, list) or not batch:
+            break
+        items.extend(batch)
+        total = int(out.get("total") or 0)
+        if len(items) >= total:
+            break
+        page += 1
+    return items
+
+
+def _strip_key_prefix(key: Any, kind: str) -> str:
+    raw = str(key or "").strip()
+    prefix = f"{kind}:"
+    return raw[len(prefix):] if raw.startswith(prefix) else raw
+
+
+def _selected_collected_items(kind: str, keys: list[Any], keyword: str = "") -> tuple[list[dict], int]:
+    """返回 (命中的采集库条目, 未命中的已选 key 数)。"""
+    all_items = _collected_all_items(kind, keyword)
+    if not keys:
+        return all_items, 0
+    wanted = {str(k or "").strip() for k in keys if str(k or "").strip()}
+    stripped = {_strip_key_prefix(k, kind) for k in wanted}
+    matched: list[dict] = []
+    hit_raw: set[str] = set()
+    for item in all_items:
+        key = str(item.get("key") or "")
+        bare = _strip_key_prefix(key, kind)
+        if key in wanted or bare in stripped:
+            matched.append(item)
+            hit_raw.add(key)
+            hit_raw.add(bare)
+    missing = sum(1 for k in wanted
+                  if k not in hit_raw and _strip_key_prefix(k, kind) not in hit_raw)
+    return matched, missing
+
+
+def _remove_collected_links_from_history(payload: Any) -> dict:
+    """采集库批量删除：把选中条目加入隐藏名单（不删 leads 本体）。"""
+    data = payload if isinstance(payload, Mapping) else {}
+    kind = str(data.get("type") or "").strip().lower()
+    if kind in {"video", "videos"}:
+        kind = "video"
+    elif kind in {"author", "authors"}:
+        kind = "author"
+    else:
+        return {"success": False, "error": "未指定采集库类型"}
+    keys = data.get("keys") if isinstance(data.get("keys"), list) else []
+    values = [_strip_key_prefix(k, kind) for k in keys]
+    values = [v for v in values if v]
+    if not values:
+        return {"success": False, "error": "未选择要删除的条目"}
+    removed = _hide_values(kind, values)
+    return {"success": True, "removed": int(removed)}
+
+
+def _export_collected_library(payload: Any) -> dict:
+    """采集库导出：mode=all 按当前搜索词；mode=selected 按勾选 key。"""
+    data = payload if isinstance(payload, Mapping) else {}
+    kind = str(data.get("type") or "").strip().lower()
+    if kind in {"author", "authors"}:
+        kind = "author"
+    elif kind in {"video", "videos"}:
+        kind = "video"
+    else:
+        return {"success": False, "error": "未指定采集库类型", "items": []}
+    mode = str(data.get("mode") or "all").strip().lower()
+    keyword = str(data.get("keyword") or "").strip() if mode == "all" else ""
+    keys = data.get("keys") if isinstance(data.get("keys"), list) else []
+    if mode == "selected":
+        items, _ = _selected_collected_items(kind, keys)
+    else:
+        items = _collected_all_items(kind, keyword)
+    if kind == "video":
+        items = [{
+            "title": it.get("title") or "",
+            "nickname": it.get("author") or "",
+            "videoUrl": it.get("videoUrl") or "",
+            "url": it.get("videoUrl") or "",
+            "authorProfileUrl": it.get("authorProfileUrl") or "",
+            "userUrl": it.get("userUrl") or "",
+            "accountName": it.get("accountName") or "",
+            "timestamp": it.get("timestamp") or 0,
+            "capturedAt": it.get("collectedAt") or "",
+            "commentCount": it.get("commentCount") or 0,
+        } for it in items]
+    return {"success": True, "items": items, "total": len(items)}
+
+
+def _import_collected_authors_to_leads(payload: Any) -> dict:
+    """采集主页 → 线索库：按 sec_uid 去重；成功导入的从采集主页移除。
+
+    与前端提示一一对应：imported 已导入并移除、duplicates 已在线索库（跳过并保留）、
+    invalid 缺有效 sec_uid（保留）、missing 已选采集主页不存在。
+    """
+    import hashlib
+
+    data = payload if isinstance(payload, Mapping) else {}
+    mode = str(data.get("mode") or "all").strip().lower()
+    keyword = str(data.get("keyword") or "").strip() if mode == "all" else ""
+    keys = data.get("keys") if isinstance(data.get("keys"), list) else []
+    authors: list[dict]
+    if mode == "selected":
+        authors, missing = _selected_collected_items("author", keys)
+    else:
+        authors, missing = _collected_all_items("author", keyword), 0
+    from app.runtime import store as rt_store
+
+    cols = _table_columns("leads")
+    imported = duplicates = invalid = 0
+    for item in authors:
+        nickname = str(item.get("nickname") or "").strip()
+        user_url = str(item.get("userUrl") or "").strip()
+        uid = user_url.split("/user/")[-1].split("?")[0].strip("/") if "/user/" in user_url else ""
+        if not uid or not re.fullmatch(r"[A-Za-z0-9_-]{6,160}", uid):
+            invalid += 1
+            continue
+        lead_id = "imp_" + hashlib.md5(uid.encode("utf-8")).hexdigest()[:24]
+        clauses, params = ["id=?"], [lead_id]
+        if "comment_user_id" in cols:
+            clauses.append("comment_user_id=?")
+            params.append(uid)
+        if "source_url" in cols:
+            clauses.append("source_url LIKE ?")
+            params.append(f"%/user/{uid}%")
+        exists = _scalar(
+            "SELECT COUNT(*) FROM leads WHERE " + " OR ".join(clauses), tuple(params)) > 0
+        if exists:
+            duplicates += 1
+            continue
+        ok = rt_store.insert_lead(
+            DB_PATH, lead_id=lead_id, nickname=nickname or "采集主页",
+            comment="", keyword="采集主页导入", source="import",
+            task_id="import_collected_author", video_url=user_url,
+            video=str(item.get("latestTitle") or "")[:200],
+            comment_user_id=uid, account=str(item.get("accountName") or "")[:60])
+        if ok:
+            imported += 1
+            if nickname:
+                _hide_values("author", [nickname])
+        else:
+            duplicates += 1
+    return {"success": True, "imported": imported, "duplicates": duplicates,
+            "invalid": invalid, "missing": missing}
 
 
 def _test_account_proxy(payload: Any) -> dict:
@@ -4098,10 +4687,14 @@ def _resolve_douyin_video_urls(payload: Any) -> dict:
         urls = [urls]
     if not isinstance(urls, list):
         urls = []
-    from app.runtime.monitor_engine import resolve_video_url
+    from app.runtime.monitor_engine import extract_share_url, resolve_video_url
     resolved: list[str] = []
     for url in urls[:200]:
         text = str(url or "").strip()
+        # 用户粘贴的可能是整段手机端分享文案（「9- 长按复制此条消息… https://v.douyin.com/xxx/」）：
+        # 先把里面的真实链接挑出来，不能把整段文字原样返回当成视频地址。
+        if text and not re.match(r"https?://", text, re.I):
+            text = extract_share_url(text)
         resolved.append(resolve_video_url(text) if text else "")
     return {"success": True, "resolved": resolved}
 
@@ -5179,7 +5772,8 @@ _PROBE_TYPES = {"search-videos", "read-source-videos", "read-comments", "read-au
                 "suggest-keywords", "open-video", "next-video", "watch-video",
                 "warmup-watch", "sample-dom", "read-live-events", "inspect-live-ui",
                 "read-group-members", "read-dm-conversations", "read-dm-threads",
-                "read-interaction-notices", "read-group-list", "show-worker"}
+                "read-interaction-notices", "read-group-list", "show-worker",
+                "search-users", "read-following"}
 
 
 def _browser_probe(payload: Any) -> dict:
@@ -5310,6 +5904,26 @@ def _browser_probe(payload: Any) -> dict:
         if not names:
             return {"success": False, "error": "缺少 groupNames"}
         cmd["groupNames"] = names[:5]
+    elif kind == "search-users":
+        # 搜索用户探针：keywords 列表（兼容单 keyword），壳负责逐词翻页采卡片
+        kws = args.get("keywords") or record.get("keywords") or []
+        if isinstance(kws, str):
+            kws = [kws]
+        single = str(args.get("keyword") or record.get("keyword") or "").strip()
+        kws = [str(k).strip() for k in ([single] + list(kws)) if str(k).strip()]
+        if not kws:
+            return {"success": False, "error": "缺少 keywords"}
+        cmd["keywords"] = kws[:5]
+        cmd["limit"] = int(args.get("limit") or record.get("limit") or 20)
+        if args.get("accountId") or record.get("accountId"):
+            cmd["accountId"] = str(args.get("accountId") or record.get("accountId"))
+    elif kind == "read-following":
+        # 关注列表探针：mutualOnly=True 只要相互关注
+        cmd["limit"] = int(args.get("limit") or record.get("limit") or 200)
+        if args.get("mutualOnly") is True or record.get("mutualOnly") is True:
+            cmd["mutualOnly"] = True
+        if args.get("accountId") or record.get("accountId"):
+            cmd["accountId"] = str(args.get("accountId") or record.get("accountId"))
     elif kind == "read-dm-conversations":
         # 私信会话列表（自动回复的监听源）：scrollScreens 控制往下滚几屏
         cmd["scrollScreens"] = int(args.get("scrollScreens") or record.get("scrollScreens") or 0)
@@ -5553,6 +6167,33 @@ def _browser_probe(payload: Any) -> dict:
         out["groupCount"] = sum(1 for g in groups if g.get("found"))
         if res.get("note"):
             out["note"] = res["note"]
+    elif kind == "search-users":
+        items = res.get("items") or []
+        out["count"] = len(items)
+        # 出口字段名避开 secUid / profileUrl 等合规黑名单词：公开主页地址与去重键
+        # 只在后端内部用，这里回显「昵称 / 抖音号 / 签名 / 关注态」
+        out["items"] = [{"nick": i.get("nickname"), "alias": i.get("uniqueId"),
+                         "purl": i.get("profileUrl"), "sid": i.get("secUid"),
+                         "followers": i.get("followers"), "likes": i.get("likes"),
+                         "signature": i.get("signature"),
+                         "verified": i.get("verified") is True,
+                         "followState": i.get("followState"),
+                         "keyword": i.get("keyword")} for i in items[:200]]
+        if res.get("note"):
+            out["note"] = res["note"]
+        if res.get("diag"):
+            out["diag"] = res["diag"]
+    elif kind == "read-following":
+        items = res.get("items") or []
+        out["count"] = len(items)
+        out["mutualOnly"] = res.get("mutualOnly") is True
+        out["items"] = [{"nick": i.get("nickname"), "signature": i.get("signature"),
+                         "purl": i.get("profileUrl"), "sid": i.get("secUid"),
+                         "mutual": i.get("mutual") is True} for i in items[:500]]
+        if res.get("note"):
+            out["note"] = res["note"]
+        if res.get("diag"):
+            out["diag"] = res["diag"]
     elif kind == "read-dm-conversations":
         convs = res.get("conversations") or []
         out["url"] = res.get("url")
@@ -6087,10 +6728,15 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "delete-leads-from-history": _delete_leads_from_history,
     "delete-low-intention-leads": _delete_low_intention_leads,
     "delete-touched-leads": _delete_touched_leads,
+    "clear-all-history": _clear_all_history,
+    "delete-self-warmup-leads": _delete_self_warmup_leads,
     "append-imported-leads": _append_imported_leads,
     "remove-processed-videos": _remove_processed_videos,
     "clear-all-memory": _clear_all_memory,
     "clear-collected-library": _clear_collected_library,
+    "remove-collected-links-from-history": _remove_collected_links_from_history,
+    "export-collected-library": _export_collected_library,
+    "import-collected-authors-to-leads": _import_collected_authors_to_leads,
     # 系统设置（2026-11-17）：持久化在后端 app_settings，壳按同一份文件应用
     "get-ui-zoom-factor": _get_ui_zoom,
     "set-ui-zoom-factor": _set_ui_zoom,

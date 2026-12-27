@@ -203,15 +203,73 @@ def ingest_comments(db_path, comments: list[dict], keyword: str,
 
 
 def annotate_intent(db_path, comment):
-    """Preserve user-managed leads; annotate only freshly collected records."""
+    """把逐条 AI 研判结论回写意向字段与「AI意向」展示口径。
+
+    2026-12-27 修复口径分裂：先前只写 insight_json.leadgenIntent 和触达状态，
+    列表「AI意向」走 _rule_intent_analysis 展示入库时的规则分，导致任务日志判
+    「未命中（疑似同行）」而线索列表仍是「A 级 · 75 分」。现在同步回写：
+      - insight_json.aiIntentAnalysis（ipc_bridge._lead_public 优先展示）
+      - leads.intent_level / score（列表「意向」列与筛选同口径）
+      - leads.customer_need（模型给出时）
+    规则层的 tags / intent_category 保留，便于后续按需求标签复盘。
+    """
     matched = comment.get("intentMatched") is True
     reason = str(comment.get("intentReason") or "")[:300]
+    lid = _lead_id(comment)
+    stamp = _now()
     with sqlite3.connect(str(db_path), timeout=15) as con:
-        con.execute("UPDATE leads SET intent_level=?,score=?,tags=?,note=CASE WHEN note='' THEN ? ELSE note END, "
-                    "status=?,updated_at=? WHERE id=? AND status='collected'",
-                    ("high" if matched else "normal", 80 if matched else 0,
-                     json.dumps([reason], ensure_ascii=False), reason,
-                     "pending_outreach" if matched else "collected", _now(), _lead_id(comment)))
+        cols = {r[1] for r in con.execute("PRAGMA table_info(leads)")}
+        row = con.execute(
+            "SELECT insight_json, score, intent_level, intent_category, customer_need "
+            "FROM leads WHERE id=? AND status='collected'", (lid,)).fetchone()
+        if not row:
+            return
+        try:
+            insight = json.loads(row[0] or "{}")
+        except (TypeError, ValueError):
+            insight = {}
+        if not isinstance(insight, dict):
+            insight = {}
+        try:
+            old_score = int(row[1] or 0)
+        except (TypeError, ValueError):
+            old_score = 0
+        ai_level = str(comment.get("intentLevel") or "").strip().upper()
+        if ai_level not in {"S", "A", "B", "C"}:
+            ai_level = "A" if matched else "C"
+        if matched:
+            score = max(old_score, {"S": 90, "A": 80, "B": 60, "C": 50}.get(ai_level, 80))
+        else:
+            score = min(old_score, 20)
+        customer_need = str(comment.get("customerNeed") or "").strip()[:200]
+        if not customer_need:
+            customer_need = str(row[4] or "").strip()
+        insight["leadgenIntent"] = {
+            "matched": matched, "reason": reason, "intentLevel": ai_level,
+            "score": score, "updatedAt": stamp,
+        }
+        insight["aiIntentAnalysis"] = {
+            "status": "completed", "intentLevel": ai_level,
+            "reason": ("命中意向：" if matched else "未命中意向：") + reason,
+            "customerNeed": customer_need,
+            "tags": [], "source": "leadgen_ai", "score": score,
+            "updatedAt": stamp,
+        }
+        sets = ["status=?", "insight_json=?",
+                "note=CASE WHEN note='' THEN ? ELSE note END", "updated_at=?"]
+        args: list[Any] = ["pending_outreach" if matched else "collected",
+                           json.dumps(insight, ensure_ascii=False), reason, stamp]
+        if "intent_level" in cols:
+            sets.append("intent_level=?")
+            args.append(ai_level)
+        if "score" in cols:
+            sets.append("score=?")
+            args.append(score)
+        if "customer_need" in cols and customer_need:
+            sets.append("customer_need=?")
+            args.append(customer_need)
+        args.append(lid)
+        con.execute(f"UPDATE leads SET {', '.join(sets)} WHERE id=? AND status='collected'", args)
 
 
 def new_task_id() -> str:

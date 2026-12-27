@@ -64,14 +64,14 @@ def test_demo_license_expired_or_revoked_do_not_count(license_state):
     assert out["seats"] == 0 or out["maxConcurrentAccounts"] == 1  # 无有效激活 → 保底 1
 
 
-def test_commercial_license_reads_admin_seats(license_state, monkeypatch, tmp_path):
-    """商业码：席位按发行方后台登记的 seats 折算，不再写死 1。"""
+def test_commercial_license_follows_als_code_plan(license_state, monkeypatch):
+    """ALS 商业码：席位按码内套餐档位（S=10 / P=20 / U=30），不受后台登记 seats 影响。"""
     code = "ALS-S2PB-9LQ2S67C-H4X6"
     _activate(license_state, code, plan="standard")
 
     class FakeStore:
         def get_license(self, c):
-            return {"code": c, "seats": 10, "status": "active"} if c == code else None
+            return {"code": c, "seats": 1, "status": "active"} if c == code else None
 
     import app.admin.store as admin_store
     monkeypatch.setattr(admin_store, "AdminStore", FakeStore)
@@ -89,8 +89,8 @@ def test_env_override_can_raise_seats(license_state, monkeypatch):
     assert out["seats"] == 5
 
 
-def test_missing_admin_store_falls_back_to_one_seat(license_state, monkeypatch):
-    """后台库不可用（换机部署）时按 1 席兜底，不抛异常阻断账号页。"""
+def test_missing_admin_store_still_uses_code_plan(license_state, monkeypatch):
+    """后台库不可用（换机部署）时仍按 ALS 码档位离线确定，不抛异常阻断账号页。"""
     code = "ALS-S2PB-9LQ2S67C-H4X6"
     _activate(license_state, code, plan="standard")
 
@@ -101,7 +101,7 @@ def test_missing_admin_store_falls_back_to_one_seat(license_state, monkeypatch):
     import app.admin.store as admin_store
     monkeypatch.setattr(admin_store, "AdminStore", BrokenStore)
     out = ipc_bridge._license_entitlement({})
-    assert out["success"] and out["seats"] == 1
+    assert out["success"] and out["seats"] == 10
 
 
 def test_ultimate_license_floor_30_even_if_admin_misregisters(license_state, monkeypatch):
@@ -136,8 +136,8 @@ def test_ultimate_license_floor_30_when_admin_store_unavailable(license_state, m
     assert out["success"] and out["seats"] == 30
 
 
-def test_ultimate_license_honours_higher_admin_seats(license_state, monkeypatch):
-    """后台显式登记更高席位（如 50）时遵从后台，不被保底 30 压制。"""
+def test_admin_seats_do_not_override_als_code_plan(license_state, monkeypatch):
+    """后台登记的 seats 不覆盖 ALS 码档位（旗舰固定 30，后台 50 也不放大）。"""
     code = "ALS-UZZZ-WX74UU5J-PFJR"
     _activate(license_state, code, plan="ultimate")
 
@@ -148,4 +148,21 @@ def test_ultimate_license_honours_higher_admin_seats(license_state, monkeypatch)
     import app.admin.store as admin_store
     monkeypatch.setattr(admin_store, "AdminStore", HighSeatStore)
     out = ipc_bridge._license_entitlement({})
-    assert out["seats"] == 50
+    assert out["seats"] == 30
+
+
+@pytest.mark.parametrize("code,expected", [
+    ("ALS-B2PB-9KWXTPTD-P739", 2),
+    ("ALS-S2PB-9LQ2S67C-H4X6", 10),
+    ("ALS-PZZZ-CGN4A8Q8-NYLA", 20),
+    ("ALS-UZZZ-WX74UU5J-PFJR", 30),
+])
+def test_frontend_limit_and_batch_parallel_share_als_code_plan(license_state, code, expected):
+    """前端账号上限与批量并行上限共用同一份 ALS 码档位口径。"""
+    from app.runtime import batch_runner
+
+    _activate(license_state, code)
+    out = ipc_bridge._license_entitlement({})
+    assert out["seats"] == expected
+    assert out["maxConcurrentAccounts"] == expected
+    assert batch_runner.license_parallel_limit() == expected

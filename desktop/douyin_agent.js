@@ -2056,6 +2056,11 @@ function evaluate(view, code, timeoutMs = 45000) {
 }
 
 async function loadPage(view, url, waitMs, reload = false) {
+  // 非 http(s) 地址直接忽略：导航到「9-」这类文字只会 ERR_INVALID_URL，页面停在空白页。
+  if (!/^https?:\/\/[^\s]+$/i.test(String(url || "").trim())) {
+    trace("跳过无效地址:", String(url || "").slice(0, 80));
+    return false;
+  }
   trace("加载页面:", url);
   return new Promise((resolve) => {
     let done = false;
@@ -4139,6 +4144,255 @@ const RECOMMEND_SCAN_JS = `(async () => {
   } catch (e) { return { ok: false, items: [], error: String((e && e.message) || e) }; }
 })()`;
 
+/* ------------------------------------------------- 搜索用户 / 关注列表（只读） */
+/**
+ * 用户搜索结果页（/search/<关键词>?type=user）→ 用户卡片清单。
+ *
+ * 真机 2026-12-25 采样（账号 1797608253172）：
+ *   卡片容器 div.search-result-card
+ *   主页链接 a[href*="/user/MS4w..."]（卡片本身常是 <a> 包着外层）
+ *   昵称在卡片文本第一行（或 [class*="Yyd3Q8Ck"]）
+ *   元信息 span：`抖音号: xxx`、`N万获赞`、`N万粉丝`（父容器把三项拼在一起，必须按 span 精确匹配）
+ *   简介 p、认证徽章 [data-e2e="badge-role-name"] / 文本「认证徽章」
+ */
+const SEARCH_USERS_JS = `(async () => {
+  try {
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const limit = __LIMIT__;
+    const deadline = Date.now() + 32000;
+    const collect = () => {
+      const out = [];
+      const seen = {};
+      for (const card of Array.from(document.querySelectorAll('div.search-result-card, div[class*="search-result-card"]'))) {
+        const link = card.matches('a[href*="/user/"]') ? card : card.querySelector('a[href*="/user/"]');
+        const href = link ? String(link.getAttribute('href') || '') : '';
+        const m = /\\/user\\/([A-Za-z0-9_-]{6,})/.exec(href);
+        if (!m || seen[m[1]]) continue;
+        const lines = String(card.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
+        if (!lines.length) continue;
+        let nickname = lines[0] || '';
+        if (/^认证徽章$/.test(nickname) && lines[1]) nickname = lines[1];
+        let uniqueId = '', followers = '', likes = '', signature = '';
+        for (const sp of Array.from(card.querySelectorAll('span'))) {
+          const t = String(sp.innerText || '').trim();
+          if (!t || t.length > 60) continue;
+          if (!uniqueId && /^抖音号[:：]?\\s*\\S+$/.test(t)) uniqueId = t.replace(/^抖音号[:：]?\\s*/, '');
+          else if (!followers && /^[\\d.]+\\s*[万亿wW]?\\s*粉丝$/.test(t)) followers = t;
+          else if (!likes && /^[\\d.]+\\s*[万亿wW]?\\s*获赞$/.test(t)) likes = t;
+        }
+        const pTexts = Array.from(card.querySelectorAll('p')).map(p => String(p.innerText || '').replace(/\\s+/g, ' ').trim())
+          .filter(t => t && !/抖音号|获赞|粉丝/.test(t));
+        signature = pTexts.sort((a, b) => b.length - a.length)[0] || '';
+        const verified = lines.includes('认证徽章') || !!card.querySelector('[data-e2e="badge-role-name"]');
+        const btn = Array.from(card.querySelectorAll('button')).find(b => /关注/.test(b.innerText || ''));
+        const followState = btn ? String(btn.innerText || '').trim() : '';
+        if (!nickname || /^认证徽章$/.test(nickname)) continue;
+        seen[m[1]] = 1;
+        out.push({ secUid: m[1], profileUrl: 'https://www.douyin.com/user/' + m[1],
+                   nickname: nickname.slice(0, 60), uniqueId: uniqueId.slice(0, 40),
+                   followers: followers.slice(0, 20), likes: likes.slice(0, 20),
+                   signature: signature.slice(0, 200), verified, followState });
+        if (out.length >= limit) break;
+      }
+      return out;
+    };
+    let items = [];
+    for (let round = 0; round < 8 && Date.now() < deadline; round++) {
+      items = collect();
+      if (items.length >= limit) break;
+      window.scrollBy(0, 1200);
+      await sleep(900);
+    }
+    const body = String((document.body && document.body.innerText) || '');
+    return { items: items.slice(0, limit),
+             loginWall: /扫码登录|登录后查看|请先登录/.test(body.slice(0, 3000)),
+             verifyHint: ${VISIBLE_VERIFICATION_JS},
+             diag: { items: items.length, cards: document.querySelectorAll('div.search-result-card').length,
+                     href: location.href } };
+  } catch (e) { return { items: [], error: String((e && e.message) || e) }; }
+})()`;
+
+function searchUsersJs(limit) {
+  return SEARCH_USERS_JS.replace("__LIMIT__", String(limit));
+}
+
+async function searchUsers(cmd) {
+  const keywords = (Array.isArray(cmd.keywords) ? cmd.keywords : [cmd.keyword || ""])
+    .map(k => String(k || "").trim()).filter(Boolean).slice(0, 8);
+  const limit = Math.max(1, Math.min(parseInt(cmd.limit, 10) || 20, 100));
+  if (!keywords.length) return { ok: false, error: "指令缺少搜索关键词" };
+  return withView(3500, async (view) => {
+    const watchable = typeof view.isShown === "function" ? !!view.isShown() : false;
+    const shown = !watchable && typeof view.showQuiet === "function" ? !!view.showQuiet() : false;
+    if (shown) await new Promise((r) => setTimeout(r, 350));
+    try {
+      const all = [];
+      const notes = [];
+      const seen = {};
+      for (const kw of keywords) {
+        if (!liveViews.has(view)) break;
+        const url = `https://www.douyin.com/search/${encodeURIComponent(kw)}?type=user`;
+        await loadPage(view, url, 3400);
+        let page = null;
+        for (let i = 0; i < 18; i++) {
+          page = await evaluate(view, searchUsersJs(limit), 40000).catch(() => null);
+          if (page && (page.verifyHint || page.loginWall || (page.items || []).length)) break;
+          await new Promise((r) => setTimeout(r, 700));
+        }
+        if (page && page.verifyHint) return { ok: false, needVerify: true, error: "搜索用户页需要人工验证" };
+        if (page && page.loginWall) return { ok: false, loginWall: true, error: "抖音账号未登录（检测到登录墙）" };
+        if (!page || page.error) {
+          notes.push(`关键词「${kw}」搜索用户失败：${(page && page.error) || "页面未返回结果"}`);
+          continue;
+        }
+        let added = 0;
+        for (const it of page.items || []) {
+          if (!it || !it.secUid || seen[it.secUid]) continue;
+          seen[it.secUid] = 1;
+          all.push({ ...it, keyword: kw });
+          added += 1;
+        }
+        notes.push(`关键词「${kw}」读到 ${added} 个用户`);
+        if (all.length >= limit * keywords.length) break;
+      }
+      return { ok: true, items: all, note: notes.join("；") };
+    } finally {
+      if (shown && typeof view.hideQuiet === "function") {
+        await new Promise((r) => setTimeout(r, 180));
+        view.hideQuiet();
+      }
+    }
+  }, cmd.accountId);
+}
+
+/**
+ * 当前账号关注列表（个人主页 → 点「关注」数字 → 弹层）。
+ *
+ * 真机 2026-12-25 采样：
+ *   入口 [data-e2e="user-info-follow"]（点击走真实输入事件才打开弹层）
+ *   弹层：tab「关注 (N)」，条目列表是虚拟滚动，滚动容器 scrollHeight>clientHeight
+ *   每条：头像/昵称链接 a[href*="/user/MS4w"]，按钮文案「已关注」/「相互关注」/「关注」
+ *   「相互关注」在真机上就是按钮文案（不是额外标签）
+ */
+const FOLLOWING_LIST_JS = `(async () => {
+  try {
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const limit = __LIMIT__;
+    const mutualOnly = __MUTUAL__;
+    let root = null;
+    for (let i = 0; i < 34; i++) {
+      const all = Array.from(document.querySelectorAll('*'));
+      const leaf = all.find(el => el.children.length === 0 && /^关注\\s*\\(\\d+\\)/.test(String(el.innerText || '').trim()));
+      if (leaf) {
+        for (let p = leaf, step = 0; p && step < 9; p = p.parentElement, step++) {
+          if (p.querySelectorAll('a[href*="/user/"]').length >= 2) { root = p; break; }
+        }
+      }
+      if (root) break;
+      await sleep(350);
+    }
+    if (!root) return { items: [], error: '关注列表弹层未打开', diag: { href: location.href } };
+    const btnTexts = new Set(['已关注','相互关注','互相关注','移除','确认移除','取消','关注','回关']);
+    const items = [];
+    const seen = {};
+    const itemRoots = () => {
+      const set = new Set();
+      for (const a of Array.from(root.querySelectorAll('a[href*="/user/"]'))) {
+        let p = a;
+        for (let i = 0; i < 8 && p && p !== root; i++, p = p.parentElement) {
+          if (p.querySelector('button') && String(p.innerText || '').length < 300) { set.add(p); break; }
+        }
+      }
+      return Array.from(set);
+    };
+    const read = () => {
+      for (const card of itemRoots()) {
+        const link = card.querySelector('a[href*="/user/"]');
+        const href = link ? String(link.getAttribute('href') || '') : '';
+        const m = /\\/user\\/([A-Za-z0-9_-]{6,})/.exec(href);
+        if (!m || seen[m[1]]) continue;
+        const anchors = Array.from(card.querySelectorAll('a[href*="/user/"]'))
+          .map(a => String(a.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+        let nickname = anchors.slice().sort((a, b) => b.length - a.length)[0] || '';
+        if (nickname.length > 60) nickname = nickname.slice(0, 60);
+        const lines = String(card.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
+        if (!nickname && lines.length) nickname = lines.find(t => !btnTexts.has(t)) || '';
+        const sigLines = lines.filter(t => t !== nickname && !btnTexts.has(t) && t.length <= 120);
+        const signature = sigLines.join(' ').slice(0, 200);
+        const mutual = /相互关注|互相关注/.test(String(card.innerText || ''));
+        seen[m[1]] = 1;
+        if (!nickname) continue;
+        if (mutualOnly && !mutual) continue;
+        items.push({ secUid: m[1], profileUrl: 'https://www.douyin.com/user/' + m[1],
+                     nickname: nickname.slice(0, 60), signature, mutual });
+        if (items.length >= limit) break;
+      }
+    };
+    read();
+    let scroller = null;
+    let best = 0;
+    for (const el of Array.from(root.querySelectorAll('*'))) {
+      const diff = (el.scrollHeight || 0) - (el.clientHeight || 0);
+      if (diff > 40 && el.querySelectorAll('a[href*="/user/"]').length >= 2 && diff > best) {
+        scroller = el; best = diff;
+      }
+    }
+    for (let round = 0; round < 60 && items.length < limit && scroller; round++) {
+      const beforeCount = Object.keys(seen).length;
+      const beforeTop = scroller.scrollTop;
+      scroller.scrollTop = scroller.scrollHeight;
+      await sleep(850);
+      read();
+      if (Object.keys(seen).length === beforeCount && scroller.scrollTop === beforeTop) break;
+    }
+    return { items: items.slice(0, limit),
+             diag: { items: items.length, scanned: Object.keys(seen).length, scroller: !!scroller } };
+  } catch (e) { return { items: [], error: String((e && e.message) || e) }; }
+})()`;
+
+async function readFollowing(cmd) {
+  const limit = Math.max(1, Math.min(parseInt(cmd.limit, 10) || 200, 500));
+  const mutualOnly = cmd.mutualOnly === true;
+  return withView(3500, async (view) => {
+    const watchable = typeof view.isShown === "function" ? !!view.isShown() : false;
+    const shown = !watchable && typeof view.showQuiet === "function" ? !!view.showQuiet() : false;
+    if (shown) await new Promise((r) => setTimeout(r, 350));
+    try {
+      await loadPage(view, "https://www.douyin.com/user/self", 3600);
+      const login = await evaluate(view, LOGIN_STATE_JS, 10000).catch(() => null);
+      if (login && login.loginWall && !login.loggedIn) {
+        return { ok: false, loginWall: true, error: "抖音账号未登录（检测到登录墙）" };
+      }
+      let rect = null;
+      for (let i = 0; i < 14 && !rect; i++) {
+        rect = await evaluate(view, `(() => {
+          const el = document.querySelector('[data-e2e="user-info-follow"]');
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          if (r.width < 8 || r.height < 8 || r.top < 0 || r.left < 0) return null;
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        })()`, 8000).catch(() => null);
+        if (!rect) await new Promise((r) => setTimeout(r, 700));
+      }
+      if (!rect) return { ok: false, error: "页面上没有找到「关注」入口（可能未登录或主页未渲染）" };
+      await clickPoint(view, rect.x, rect.y, { wait: 2200 });
+      const page = await evaluate(view, FOLLOWING_LIST_JS
+        .replace("__LIMIT__", String(limit))
+        .replace("__MUTUAL__", JSON.stringify(mutualOnly)), 120000);
+      if (!page || typeof page !== "object") return { ok: false, error: "关注列表读取脚本无返回" };
+      if (page.error) return { ok: false, error: page.error, diag: page.diag || {} };
+      const items = page.items || [];
+      return { ok: true, items, mutualOnly, diag: page.diag || {},
+               note: items.length ? "" : (mutualOnly ? "关注列表里没有读到相互关注的用户" : "关注列表为空或未渲染") };
+    } finally {
+      if (shown && typeof view.hideQuiet === "function") {
+        await new Promise((r) => setTimeout(r, 180));
+        view.hideQuiet();
+      }
+    }
+  }, cmd.accountId);
+}
+
 /** 推荐页扫描：收集评论数少于上限的候选视频（吞评检测「推荐页随机评论」） */
 async function recommendScan(cmd) {
   const want = Math.max(1, Math.min(parseInt(cmd.count, 10) || 5, 100));
@@ -4182,6 +4436,17 @@ async function readComments(cmd) {
   const pickOwnWorkStay = () => stayHi <= 0 ? 0
     : Math.round(stayLo + Math.random() * Math.max(0, stayHi - stayLo));
   if (!urls.length) return { ok: false, error: "指令缺少视频地址" };
+  // 每个地址先校验：非 http(s) 链接（例如把分享文案文字片段「9-」误当地址）直接报错。
+  // 以前会把它交给 loadPage：ERR_INVALID_URL 后页面停在空白页（嵌入画面黑屏），
+  // 还要等到 90 秒脚本超时才失败。
+  for (const item of urls) {
+    const text = String(item || "").trim();
+    if (!/^https?:\/\/[^\s]+$/i.test(text)) {
+      const sample = text.slice(0, 60);
+      trace("read-comments 地址无效:", sample);
+      return { ok: false, error: `视频地址无效：${sample}（请粘贴视频链接或分享文案里的 https 链接）` };
+    }
+  }
   return withView(3200, async (view) => {
     const out = [];
     const diag = {};
@@ -4212,18 +4477,31 @@ async function readComments(cmd) {
           here = await evaluate(view, VIDEO_STATE_JS, 8000).catch(() => null);
           if (here && (here.verify || here.loginWall)) break;
         }
-        const currentId = String((here && here.id) || "");
-        const immersiveFeed = !!(here && here.immersiveFeed);
+        let currentId = String((here && here.id) || "");
+        let immersiveFeed = !!(here && here.immersiveFeed);
         if (here && here.verify) return { ok: false, error: "当前页需要人工验证", needVerify: true };
         if (here && here.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
         // 浮层关掉后视频节点还留在 DOM 里（宽高为 0），只比 id 会误判「已经在这条
         // 视频上」→ 不去重新打开 → 评论图标点不到 → 读到 0 条。必须同时要求画面可见。
-        const reusedCurrentPage = !!targetId && targetId === currentId && here.stageShown !== false;
+        let reusedCurrentPage = !!targetId && targetId === currentId && here.stageShown !== false;
         if (immersiveFeed && !reusedCurrentPage) {
-          return { ok: false, code: "video_identity_unconfirmed", comments: out, diag,
-            error: "沉浸式视频流中的当前视频与目标视频无法核对；为保持浏览界面，未跳转到视频详情页",
-            navigation: "preserved-immersive-feed",
-            currentVideoId: currentId || null, targetVideoId: targetId || null };
+          // 停留期间目标视频播完后，抖音搜索浮层会自动播下一条，画面身份随之变成别的视频
+          // （真机 2026-12-27：停留比视频长就整条被判「无法核验」跳过）。这里不放弃：
+          // 按目标地址重新打开单条视频页——详情页不会自动切走，评论照常读。
+          await loadPage(view, url, 2800);
+          here = await evaluate(view, VIDEO_STATE_JS, 8000).catch(() => null);
+          if (here && here.verify) return { ok: false, error: "当前页需要人工验证", needVerify: true };
+          if (here && here.loginWall) return { ok: false, error: "抖音账号未登录（检测到登录墙）", loginWall: true };
+          currentId = String((here && here.id) || "");
+          if (targetId && currentId === targetId && here.stageShown !== false) {
+            reusedCurrentPage = true; // 已加载到目标视频详情页，不再重复 loadPage
+            immersiveFeed = false;    // 现已是单条详情页，按详情页流程读评论
+          } else {
+            return { ok: false, code: "video_identity_unconfirmed", comments: out, diag,
+              error: "沉浸式视频流中的当前视频与目标视频无法核对；按地址重开目标视频后仍未确认",
+              navigation: "reopened-target-video",
+              currentVideoId: currentId || null, targetVideoId: targetId || null };
+          }
         }
         if (!reusedCurrentPage) await loadPage(view, url, 2800);
         // 浮层里评论面板是收起的：点开再读，否则永远是 0 条。
@@ -4234,11 +4512,13 @@ async function readComments(cmd) {
         // 这里最多点两次，每次点完重新取坐标；仍打不开就按 0 条如实返回。
         await new Promise((r) => setTimeout(r, 600));
         let panelState = await readPanel();
-        // 独立视频页的评论区在视频下方，列表可能还在渲染（首帧读到 list=null，
-        // 会被当成「面板没开、图标也不可见」→ 白跑一次整页重载）。等最多 2s 再判。
-        for (let w = 0; w < 4 && (!panelState || (!panelState.open && !panelState.click)); w++) {
+        // 视频详情页是客户端渲染：did-finish-load 时评论区/评论图标可能还没挂上。
+        // 以前只等 2 秒（4×500ms）就判「面板没开」→ 走下面的重载兜底，同一条视频整页
+        // 加载两遍：用户看到同一窗口反复黑一下再出来（一直在闪），单条视频耗时也翻倍
+        // （真机 2026-12-25：3 账号×10 视频每条都加载了 2 次）。这里改成耐心等水合。
+        for (let w = 0; w < 25 && (!panelState || (!panelState.open && !panelState.click)); w++) {
           if (!liveViews.has(view)) return { ok: false, stopped: true, error: "已停止读取评论" };
-          await new Promise((r) => setTimeout(r, 500));
+          await new Promise((r) => setTimeout(r, 400));
           panelState = await readPanel();
         }
         for (let attempt = 0; attempt < 2 && panelState && !panelState.open; attempt++) {
@@ -4874,6 +5154,8 @@ async function readAuthorWorks(cmd) {
         author = author || page.author || "";
         for (const it of page.items || []) {
           control.check();
+          // 「排除置顶」：AUTHOR_WORKS_JS 已给每条打 pinned 标记，这里按设置过滤
+          if (cmd.excludePinned && it.pinned) continue;
           out.push({ ...it, author, authorUrl: url });
           if (out.length >= limit) return { ok: true, items: out, author };
         }
@@ -5788,6 +6070,8 @@ async function runCommand(cmd) {
     if (cmd.type === "search-videos") return await searchVideos(cmd);
     if (cmd.type === "suggest-keywords") return await suggestKeywords(cmd);
     if (cmd.type === "read-source-videos") return await readSourceVideos(cmd);
+    if (cmd.type === "search-users") return await searchUsers(cmd);
+    if (cmd.type === "read-following") return await readFollowing(cmd);
     if (cmd.type === "read-comments") return await readComments(cmd);
     if (cmd.type === "open-video") return await openVideo(cmd);
     if (cmd.type === "next-video") return await nextVideo(cmd);

@@ -26,6 +26,10 @@ ASSET_VERSION = "2026-12-08.2"
 _DATA_DIR = Path(__file__).resolve().parent / "playbook_data"
 _LIBRARY_FILE = Path(os.getenv("PLAYBOOK_LIBRARY_FILE", str(_DATA_DIR / "playbook.json")))
 _PRESETS_FILE = Path(os.getenv("PLAYBOOK_PRESETS_FILE", str(_DATA_DIR / "presets.json")))
+# 2026-12-27：从 D:/workbuddy/34、获客截流 三份笔记提炼的合规优秀话术，
+# 独立随包分发，供 AI 评论/回复生成直接参考或采用。
+_NOTES_SCRIPTS_FILE = Path(
+    os.getenv("NOTES_SCRIPTS_FILE", str(_DATA_DIR / "jieliu_notes_scripts.json")))
 
 # 开发环境若数据文件尚未生成，回退到 UI 目录下的副本（随包同样分发）。
 _UI_FALLBACK = (Path(__file__).resolve().parents[2] / "ui" / "industry-playbook"
@@ -34,6 +38,7 @@ _UI_FALLBACK = (Path(__file__).resolve().parents[2] / "ui" / "industry-playbook"
 _LIBRARY_CACHE: dict | None = None
 _PRESETS_CACHE: dict | None = None
 _SEED_CACHE: dict | None = None
+_NOTES_CACHE: dict | None = None
 
 _SCRIPT_SOURCE = "playbook"
 _PRESET_SOURCE = "playbook_preset"
@@ -87,12 +92,24 @@ def load_presets() -> dict:
     return _PRESETS_CACHE
 
 
+def load_notes_scripts() -> dict:
+    """加载从截流笔记提炼的合规优秀话术与质量红线（带进程内缓存）。"""
+    global _NOTES_CACHE
+    if _NOTES_CACHE is None:
+        try:
+            _NOTES_CACHE = json.loads(_NOTES_SCRIPTS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _NOTES_CACHE = {"scripts": [], "principles": [], "excluded": []}
+    return _NOTES_CACHE
+
+
 def reset_cache() -> None:
     """测试或重建资产后清缓存。"""
-    global _LIBRARY_CACHE, _PRESETS_CACHE, _SEED_CACHE
+    global _LIBRARY_CACHE, _PRESETS_CACHE, _SEED_CACHE, _NOTES_CACHE
     _LIBRARY_CACHE = None
     _PRESETS_CACHE = None
     _SEED_CACHE = None
+    _NOTES_CACHE = None
 
 
 # --------------------------------------------------------------------------
@@ -933,11 +950,48 @@ def fewshot_for_comment(text: str, industry: str = "", limit: int = 3) -> list[d
     return rows[:max(1, int(limit))]
 
 
-def fewshot_block(text: str, industry: str = "", limit: int = 3) -> str:
-    """拼成可直接注入 prompt 的参考块；明确要求只学视角/结构，不照抄。"""
+def notes_fewshot_block(text: str, limit: int = 3, replying: bool = False) -> str:
+    """截流笔记优秀话术参考块：观点性/价值型，已剔除 2026 违规导流句。
+
+    与系统话术库并列注入生成 prompt；语义高度契合时允许直接采用或微调
+    （directUse 标注），其余学习视角与信息结构。
+    """
+    data = load_notes_scripts()
+    scripts = [s for s in (data.get("scripts") or []) if isinstance(s, dict) and s.get("text")]
+    if not scripts:
+        return ""
+    kind = infer_kind(text)
+    want = "观点输出" if kind == "轻引导" else kind
+    rows = [s for s in scripts if s.get("kind") == want]
+    if not rows:
+        rows = [s for s in scripts if s.get("kind") in ("观点输出", "知识补充", "痛点共鸣")]
+    picked = rows[:max(1, min(int(limit or 3), 4))]
+    lines = ["截流笔记优秀话术参考（观点性/价值型，已按 2026 红线筛除导流句；"
+             "优先学视角与信息结构，语义高度契合时可直接采用或微调，仍须口语化、5-60 字、"
+             "禁止联系方式/引流暗示/编造经历/夸大效果）："]
+    for row in picked:
+        tag = "可直用" if row.get("directUse") else "参考"
+        lines.append(f"- [{row.get('kind', '')}|{tag}] {row['text']}")
+    if replying:
+        sop = [s["text"] for s in scripts if s.get("kind") == "私信承接"][:1]
+        if sop:
+            lines.append("回复承接结构参考：" + sop[0])
+    red = [s["text"] for s in scripts if s.get("kind") == "质量红线"]
+    if red:
+        lines.append("质量红线：" + "；".join(red))
+    return "\n".join(lines)
+
+
+def fewshot_block(text: str, industry: str = "", limit: int = 3,
+                  replying: bool = False) -> str:
+    """拼成可直接注入 prompt 的参考块：系统话术库 + 截流笔记优秀话术。"""
     rows = fewshot_for_comment(text, industry, limit)
     lines = ["系统话术库同类场景参考（只学习行业视角、信息结构和语气，"
              "禁止照抄原文或复用整句，必须结合当前视频与原评论写出新内容）："]
     for row in rows:
         lines.append(f"- [{row.get('话术类型', '')}] {row.get('评论内容', '')}")
+    notes = notes_fewshot_block(text, limit, replying=replying)
+    if notes:
+        lines.append("")
+        lines.append(notes)
     return "\n".join(lines)

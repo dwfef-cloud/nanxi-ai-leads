@@ -89,6 +89,7 @@
           "!.tmp/**",
           "!tools/**/__pycache__/**",
           "!tools/_tmp*/**",
+          "!tools/_patch_build/**",
           "!tools/*.json",
           "!tools/acceptance_*.py",
           "!tools/bridge_check.py",

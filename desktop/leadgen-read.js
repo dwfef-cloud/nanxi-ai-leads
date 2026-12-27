@@ -90,6 +90,10 @@ const STAGE_JS = `
 
 const VIDEO_METADATA_JS = `(() => {
 ${STAGE_JS}
+  // 2026-12-27：搜索结果浮层的播放器一旦播完会自动播下一条（页面身份随即变成别的视频），
+  // 停留/读评论中途核对就判「未能核对目标视频」并整条跳过。给当前画面里这条视频上循环，
+  // 让它播完从头重播而不是自动切走。
+  if(stage){try{stage.loop=true;}catch(_){}}
   const video = stage || document.querySelector('video');
   const scope = panel || document;
   const text=s=>scope.querySelector(s)?.textContent?.trim()||'';
@@ -312,16 +316,23 @@ function playVideoScript(url) {
 ${STAGE_JS}
     if(document.querySelector('#captcha_container,[data-e2e="verify-dialog"],#login-pannel,[data-e2e="login-guide"],.login-mask'))return {ok:false};
     if(!stage || !${JSON.stringify(target)} || (panelId||feedId||urlId)!==${JSON.stringify(target)})return {ok:false};
+    try { stage.loop = true; } catch (_) {}
     try { await stage.play(); return {ok:true}; } catch (_) { return {ok:false}; }
   })()`;
 }
 
 async function watchVideoPlayback(io,url,seconds) {
   let item=await io.evaluate(VIDEO_METADATA_JS),watchedMs=0,recoveries=0,stalled=0;
+  let lastGood=verifiedPage(item,url)?item:null,misses=0;
   const targetMs=seconds*1000;
   const failure=()=>({ok:false,code:'video_playback_unconfirmed',error:'未确认目标视频正在播放（已尝试恢复当前视频）',
     diag:{recoveries,watchedSeconds:Math.floor(watchedMs/1000),playing:!!item?.playing,
       readyState:item?.readyState||0,ended:!!item?.ended,mediaError:item?.mediaError||null}});
+  // 目标视频播完那一刻，抖音搜索结果浮层会自动播下一条，画面身份随即变成别的视频。
+  // 只要失去身份前最后确认的仍是目标、且已经播到片尾，就视为停留完成，不再误判
+  // 「未能核对目标视频」把整条视频跳过（2026-12-27 真机：短于停留时长的视频几乎必挂）。
+  const targetFinished=it=>!!it&&(it.ended===true||(Number(it.duration)>0&&
+    Number(it.currentTime)>=Number(it.duration)-1));
   while(true){
     if(io.stopped())return {ok:false,stopped:true,error:'视频停留已停止'};
     if(item?.verify){
@@ -333,7 +344,16 @@ async function watchVideoPlayback(io,url,seconds) {
       continue;
     }
     if(item?.loginWall)return {ok:false,code:'login_required',error:'账号未登录'};
-    if(!verifiedPage(item,url))return {ok:false,error:'未能核对目标视频'};
+    if(!verifiedPage(item,url)){
+      if(targetFinished(lastGood))
+        return {ok:true,item:lastGood,diag:{recoveries,
+          watchedSeconds:Math.max(Math.floor(watchedMs/1000),Math.floor(Number(lastGood.duration)||0)),
+          autoAdvanced:true}};
+      // 身份抖动（浮层重排、自动切到下一条前的过渡帧）先重读几次，确认真的不是目标才判失败
+      if(++misses<=3){await io.sleep(300);item=await io.evaluate(VIDEO_METADATA_JS);continue;}
+      return {ok:false,error:'未能核对目标视频'};
+    }
+    lastGood=item;misses=0;
     if(watchedMs>=targetMs && (item.playing||item.ended))
       return {ok:true,item,diag:{recoveries,watchedSeconds:Math.floor(watchedMs/1000)}};
     if(!item.playing || stalled>=2){

@@ -160,8 +160,39 @@ def test_query_leads_for_batch_shares_filter_scope(tmp_db):
 
 
 def test_unregistered_write_channel_is_not_fake_success():
-    # delete-leads-from-history / export-leads 已注册（2026-11-17），不再属于死通道
-    for ch in ("clear-all-history", "toggle-intention"):
-        data = bridge.dispatch(ch, [{}])
-        assert data["success"] is False, ch
-        assert data["msg"] == "功能未开通", ch
+    # clear-all-history 已注册（2026-12-27），toggle-intention 仍未接后端写通道
+    data = bridge.dispatch("toggle-intention", [{}])
+    assert data["success"] is False
+    assert data["msg"] == "功能未开通"
+
+
+def test_for_export_returns_all_rows_beyond_page_cap(tmp_db):
+    conn = sqlite3.connect(tmp_db)
+    for i in range(120):
+        conn.execute(
+            "INSERT INTO leads (id, nickname, source_keyword, intent_level, source, region,"
+            " comment, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,'collected',?,?)",
+            (f"E{i}", f"导出{i}", "装修", "C", "own_comment", "深圳", "hi",
+             "2026-11-02T10:00:00", "2026-11-02T10:00:00"))
+    conn.commit()
+    conn.close()
+    normal = bridge.dispatch("get-leads-page", [{"page": 1, "pageSize": 100000, "filters": {}}])
+    assert len(normal["items"]) == 100  # 普通分页仍夹 100
+    exported = bridge.dispatch("get-leads-page", [
+        {"page": 1, "pageSize": 100000, "forExport": True, "filters": {}}])
+    assert len(exported["items"]) == 123 and exported["total"] == 123
+
+
+def test_leads_by_ids_beyond_1000(tmp_db):
+    conn = sqlite3.connect(tmp_db)
+    for i in range(1200):
+        conn.execute(
+            "INSERT INTO leads (id, nickname, source_keyword, intent_level, source, region,"
+            " comment, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,'collected',?,?)",
+            (f"B{i}", f"批量{i}", "装修", "C", "own_comment", "深圳", "hi",
+             "2026-11-02T10:00:00", "2026-11-02T10:00:00"))
+    conn.commit()
+    conn.close()
+    ids = [f"B{i}" for i in range(1200)]
+    out = bridge.dispatch("get-leads-by-ids", [{"ids": ids}])
+    assert out["requested"] == 1200 and len(out["items"]) == 1200 and out["missing"] == 0

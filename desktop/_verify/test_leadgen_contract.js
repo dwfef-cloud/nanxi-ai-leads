@@ -175,6 +175,38 @@ test('playback recovers a paused or ended target with bounded attempts and verif
   }
 });
 
+test('target video that ends mid-stay counts as watched even when the search feed auto-advances',async()=>{
+  const reader=require('../leadgen-read');
+  // 2026-12-27 真机：停留时长比视频长时，视频播完抖音搜索浮层自动播下一条，
+  // 之前立刻判「未能核对目标视频」并把整条视频跳过。现在已播到片尾即视为停留完成。
+  let now=0,clock=0,advanced=false;
+  const io={now:()=>now,stopped:()=>false,
+    sleep:async ms=>{now+=ms;if(!advanced)clock+=ms/1000;if(clock>=1)advanced=true;},
+    evaluate:async script=>{
+      if(script!==reader.VIDEO_METADATA_JS)return {ok:true};
+      return advanced
+        ? {url:'https://www.douyin.com/search/x?type=video',videoId:'7400000000000000009',
+           title:'下一条推荐',playing:true,currentTime:0.2,duration:30,ended:false}
+        : {url:'https://www.douyin.com/search/x?type=video',videoId:'7400000000000000001',
+           title:'目标视频',playing:true,currentTime:clock,duration:1,ended:false};
+    }};
+  const result=await reader.watchVideoPlayback(io,video,3);
+  assert.equal(result.ok,true);
+  assert.equal(result.diag.autoAdvanced,true);
+  assert.ok(result.diag.watchedSeconds>=1);
+});
+
+test('metadata probe pins the visible target video to loop so it cannot auto-advance mid-stay',()=>{
+  const {VIDEO_METADATA_JS}=require('../leadgen-read');
+  const panel={className:'video_7400000000000000001',getAttribute:()=>null,querySelector:()=>null,querySelectorAll:()=>[]};
+  const stage={parentElement:panel,loop:false,paused:false,readyState:4,currentTime:1,duration:20,
+    getBoundingClientRect:()=>({left:0,top:0,width:1000,height:850})};
+  const document={title:'抖音',querySelectorAll:s=>s==='video'?[stage]:[],querySelector:()=>null};
+  vm.runInNewContext(VIDEO_METADATA_JS,{document,window:{innerHeight:900,innerWidth:1280},
+    location:{href:video,pathname:'/video/7400000000000000001'},URL,Number,Array,Math,String});
+  assert.equal(stage.loop,true);
+});
+
 test('video playback waits in place for manual verification and resumes the remaining watch',async()=>{
   const reader=require('../leadgen-read');
   let now=0,clock=0,reads=0,verificationWaits=0;

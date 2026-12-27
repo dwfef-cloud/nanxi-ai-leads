@@ -107,18 +107,21 @@ def test_delete_leads_requires_ids(tmp_db):
     assert not out["success"]
 
 
-def test_delete_low_intention_keeps_high(tmp_db):
+def test_delete_low_intention_keeps_high_and_medium(tmp_db):
     _seed_leads(tmp_db, [
         ("L1", "阿杰", "AI智能体", "A", "own_comment", "深圳", "怎么搭", "", ""),
         ("L2", "李姐", "AI副业", "high", "own_comment", "广州", "想做副业", "", ""),
         ("L3", "阿强", "装修", "C", "own_comment", "深圳", "多少钱", "", ""),
         ("L4", "阿明", "获客", "B", "own_comment", "上海", "聊聊", "", ""),
+        ("L5", "阿伟", "获客", "normal", "own_comment", "上海", "顶一下", "", ""),
+        ("L6", "小红", "获客", "medium", "own_comment", "上海", "同问", "", ""),
     ])
     out = bridge.dispatch("delete-low-intention-leads", [{}])
-    assert out["success"] and out["deleted"] == 2  # C + B
+    # 只删低意向 / 未评级（C、normal）；A/high 与 B/medium 都保留
+    assert out["success"] and out["deleted"] == 2
     remain = {i["leadId"] for i in bridge.dispatch(
         "get-leads-page", [{"page": 1, "pageSize": 10}])["items"]}
-    assert remain == {"L1", "L2"}
+    assert remain == {"L1", "L2", "L4", "L6"}
 
 
 def test_delete_touched_leads_uses_touch_ledger(tmp_db):
@@ -155,6 +158,38 @@ def test_append_imported_leads_and_dedup(tmp_db):
     out2 = bridge.dispatch("append-imported-leads", [items])
     assert out2["success"] and out2["inserted"] == 0
     assert bridge.dispatch("get-leads-page", [{"page": 1, "pageSize": 10}])["total"] == 2
+
+
+def test_imported_leads_resume_count_and_batch_candidates(tmp_db):
+    """UID 导入线索要能被「续跑未触达导入」计数、批量跟进和未触达筛选命中。"""
+    items = [
+        {"leadId": "imp-1", "userUrl": "https://www.douyin.com/user/100", "nickname": "小张"},
+        {"leadId": "imp-2", "userUrl": "https://www.douyin.com/user/200", "nickname": "小王"},
+    ]
+    bridge.dispatch("append-imported-leads", [items])
+
+    # 计数是全库口径（不看当前筛选/分页）
+    assert bridge.dispatch("get-leads-pool-stats", [{}])["stats"]["untouchedImports"] == 2
+    filtered = bridge.dispatch("get-leads-pool-stats", [
+        {"filters": {"keyword": "不可能命中的关键词"}}])["stats"]
+    assert filtered["total"] == 0 and filtered["untouchedImports"] == 2
+
+    # 未触达 + UID 导入 的筛选与批量跟进候选都命中，且带主页链接
+    filters = {"entrySource": ["import"], "touchTypes": ["untouched"]}
+    page = bridge.dispatch("get-leads-page", [{"page": 1, "pageSize": 10, "filters": filters}])
+    assert page["total"] == 2 and all(i["userUrl"] for i in page["items"])
+    batch = bridge.dispatch("query-leads-for-batch", [{"filters": filters}])
+    assert {i["leadId"] for i in batch["items"]} == {"imp-1", "imp-2"}
+    assert all(i["userUrl"].startswith("https://www.douyin.com/user/")
+               for i in batch["items"])
+
+    # 触达其中一条后，可续跑计数随之减少
+    conn = sqlite3.connect(tmp_db)
+    conn.execute("CREATE TABLE comment_tasks (id TEXT PRIMARY KEY, lead_id TEXT, status TEXT)")
+    conn.execute("INSERT INTO comment_tasks (id, lead_id, status) VALUES ('t1', 'imp-1', 'replied')")
+    conn.commit()
+    conn.close()
+    assert bridge.dispatch("get-leads-pool-stats", [{}])["stats"]["untouchedImports"] == 1
 
 
 # ── 采集库隐藏 ───────────────────────────────────────────────
@@ -555,3 +590,111 @@ def test_work_publish_generate_count_mismatch_raises(tmp_db, monkeypatch):
     with pytest.raises(ValueError):
         bridge.dispatch("work-publish-generate", [
             {"seedTitle": "主题", "seedDesc": "要求", "mediaType": "video", "count": 3}])
+
+
+def test_clear_all_history_deletes_every_lead(tmp_db):
+    _seed_leads(tmp_db, [
+        ("L1", "阿杰", "AI智能体", "A", "own_comment", "深圳", "怎么搭", "", ""),
+        ("L2", "李姐", "AI副业", "C", "keyword_comment", "广州", "想做副业", "", ""),
+    ])
+    out = bridge.dispatch("clear-all-history", [{}])
+    assert out["success"] and out["deleted"] == 2
+    assert bridge.dispatch("get-leads-page", [{"page": 1, "pageSize": 10}])["total"] == 0
+
+
+def test_delete_self_warmup_leads_matches_auto_reply_source(tmp_db):
+    _seed_leads(tmp_db, [
+        ("L1", "阿杰", "AI智能体", "A", "own_comment", "深圳", "怎么搭", "", ""),
+        ("L2", "李姐", "AI副业", "C", "keyword_comment", "广州", "想做副业", "", ""),
+        ("L3", "小美", "AI副业", "C", "autoreply", "广州", "回复", "", ""),
+    ])
+    out = bridge.dispatch("delete-self-warmup-leads", [{}])
+    assert out["success"] and out["deleted"] == 2
+    items = bridge.dispatch("get-leads-page", [{"page": 1, "pageSize": 10}])["items"]
+    assert [i["leadId"] for i in items] == ["L2"]
+
+
+def test_delete_failed_batch_follow_leads_uses_items(tmp_db):
+    from app.runtime import batch_follow
+
+    _seed_leads(tmp_db, [
+        ("L1", "失败线索", "装修", "C", "keyword_comment", "深圳", "hi", "", ""),
+        ("L2", "成功线索", "装修", "C", "keyword_comment", "深圳", "hi", "", ""),
+    ])
+    batch_follow.ensure_tables(tmp_db)
+    con = sqlite3.connect(tmp_db)
+    con.execute("INSERT INTO batch_follow_items(run_id,lead_id,nickname,account_id,action,status,reason,created_ms) "
+                "VALUES('r1','L1','失败线索','a','follow-user','failed','x',1)")
+    con.execute("INSERT INTO batch_follow_items(run_id,lead_id,nickname,account_id,action,status,reason,created_ms) "
+                "VALUES('r1','L2','成功线索','a','follow-user','success','ok',1)")
+    con.commit()
+    con.close()
+    out = bridge.dispatch("delete-failed-batch-follow-leads", [{}])
+    assert out["success"] and out["deleted"] == 1
+    remain = {i["leadId"] for i in bridge.dispatch(
+        "get-leads-page", [{"page": 1, "pageSize": 10}])["items"]}
+    assert remain == {"L2"}
+
+
+def _seed_collected(tmp_db):
+    _seed_leads(tmp_db, [
+        ("L1", "作者A", "关键词", "C", "keyword_comment", "深圳", "评论A", "", ""),
+        ("L2", "作者B", "关键词", "C", "keyword_comment", "上海", "评论B", "", ""),
+    ])
+    con = sqlite3.connect(tmp_db)
+    con.execute("UPDATE leads SET video_id='v1', video='视频一', source_url='https://www.douyin.com/video/v1',"
+                " comment_user_id='MS4wLjABAAAAuidA', account='AI小马' WHERE id='L1'")
+    con.execute("UPDATE leads SET video_id='v2', video='视频二', source_url='https://www.douyin.com/video/v2',"
+                " comment_user_id='MS4wLjABAAAAuidB', account='AI小马' WHERE id='L2'")
+    con.commit()
+    con.close()
+
+
+def test_collected_library_export_selected_and_remove(tmp_db):
+    _seed_collected(tmp_db)
+    page = bridge.dispatch("get-collected-videos-page", [{"page": 1, "pageSize": 10}])
+    assert page["total"] == 2
+    keys = [i["key"] for i in page["items"]]
+    exported = bridge.dispatch("export-collected-library", [
+        {"type": "video", "mode": "selected", "keys": keys[:1]}])
+    assert exported["success"] and len(exported["items"]) == 1
+    assert exported["items"][0]["title"] and exported["items"][0]["videoUrl"]
+
+    removed = bridge.dispatch("remove-collected-links-from-history", [
+        {"type": "video", "keys": keys[:1]}])
+    assert removed["success"] and removed["removed"] == 1
+    assert bridge.dispatch("get-collected-videos-page", [{"page": 1, "pageSize": 10}])["total"] == 1
+
+
+def test_collected_authors_import_dedup_invalid_missing(tmp_db, monkeypatch):
+    _seed_collected(tmp_db)
+    page = bridge.dispatch("get-collected-authors-page", [{"page": 1, "pageSize": 10}])
+    key_a = next(i["key"] for i in page["items"] if i["nickname"] == "作者A")
+    # 作者A 的原线索仍在 leads（同 sec_uid）→ 已在线索库中：计 duplicates 且采集主页保留
+    dup = bridge.dispatch("import-collected-authors-to-leads", [
+        {"mode": "selected", "keys": [key_a]}])
+    assert dup["success"] and dup["duplicates"] == 1 and dup["imported"] == 0
+    assert bridge.dispatch("get-collected-authors-page", [{"page": 1, "pageSize": 10}])["total"] == 2
+
+    synth = {"key": "author:新作者", "nickname": "新作者",
+             "userUrl": "https://www.douyin.com/user/MS4wLjABAAAAuidNew"}
+    monkeypatch.setattr(bridge, "_selected_collected_items",
+                        lambda kind, keys, keyword="": ([synth], 0))
+    out = bridge.dispatch("import-collected-authors-to-leads", [
+        {"mode": "selected", "keys": ["author:新作者"]}])
+    assert out["success"] and out["imported"] == 1 and out["missing"] == 0
+    imported = bridge.dispatch("get-leads-page", [{"page": 1, "pageSize": 10, "filters": {"entrySource": ["import"]}}])
+    assert imported["total"] == 1
+    assert "MS4wLjABAAAAuidNew" in imported["items"][0]["userUrl"]
+
+    monkeypatch.setattr(bridge, "_selected_collected_items",
+                        lambda kind, keys, keyword="": ([{"key": "author:无ID", "nickname": "无ID", "userUrl": ""}], 0))
+    invalid = bridge.dispatch("import-collected-authors-to-leads", [
+        {"mode": "selected", "keys": ["author:无ID"]}])
+    assert invalid["invalid"] == 1 and invalid["imported"] == 0
+
+    monkeypatch.setattr(bridge, "_selected_collected_items",
+                        lambda kind, keys, keyword="": ([], 1))
+    missing = bridge.dispatch("import-collected-authors-to-leads", [
+        {"mode": "selected", "keys": ["author:不存在"]}])
+    assert missing["missing"] == 1 and missing["imported"] == 0

@@ -468,15 +468,17 @@ def test_filtered_leads_are_saved_without_overwriting_manual_followup(isolated):
     with sqlite3.connect(db) as con:
         con.execute("CREATE TABLE leads (id TEXT PRIMARY KEY,nickname TEXT,comment TEXT,source_keyword TEXT,source TEXT,"
                     "source_task_id TEXT,source_url TEXT,video TEXT,video_id TEXT,comment_id TEXT,comment_user_id TEXT,"
-                    "account TEXT,note TEXT,region TEXT,status TEXT,created_at TEXT,updated_at TEXT,"
-                    "intent_level TEXT,score INTEGER,tags TEXT)")
+                    "comment_time TEXT,account TEXT,note TEXT,region TEXT,status TEXT,created_at TEXT,updated_at TEXT,"
+                    "intent_level TEXT,intent TEXT,score INTEGER,tags TEXT,matched_keywords TEXT,intent_category TEXT,"
+                    "sentiment TEXT,risk_level TEXT,customer_need TEXT,insight_json TEXT NOT NULL DEFAULT '{}')")
     comments[0]["text"] = "抽奖工作流怎么搭建"
     flow.preview(db, {**payload, "enableComment": True, "excludeCommentKeywords": "抽奖"})
     with sqlite3.connect(db) as con:
         rows = con.execute("SELECT comment_id,status,intent_level FROM leads").fetchall()
         assert len(rows) == len(comments)
-        assert (comments[0]["commentId"], "collected", "normal") in rows
-        assert all(r[1:] == ("pending_outreach", "high") for r in rows if r[0] != comments[0]["commentId"])
+        # 2026-12-25 起评论获客保留入库规则字段（与线索采集同口径 S/A/B/C），不再写 high/normal
+        assert (comments[0]["commentId"], "collected", "C") in rows
+        assert all(r[1:] == ("pending_outreach", "C") for r in rows if r[0] != comments[0]["commentId"])
         con.execute("UPDATE leads SET status='contacted',note='人工跟进',score=99")
     collector.annotate_intent(db, {**comments[1], "intentMatched": False, "intentReason": "后续判断"})
     with sqlite3.connect(db) as con:

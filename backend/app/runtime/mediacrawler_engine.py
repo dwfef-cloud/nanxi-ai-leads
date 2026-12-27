@@ -497,12 +497,15 @@ class _LiveProgress:
     def __init__(self, log: Callable[[str, str], None], cfg: dict | None = None,
                  on_ready: Callable[[list[dict]], None] | None = None,
                  on_counts: Callable[[int, int], None] | None = None,
-                 on_videos: Callable[[list[dict]], None] | None = None):
+                 on_videos: Callable[[list[dict]], None] | None = None,
+                 video_filter: bool = True):
         self.log = log
         self.cfg = cfg or {}
         self.on_ready = on_ready
         self.on_counts = on_counts
         self.on_videos = on_videos
+        # 指定视频/指定博主是用户明确点的目标：不做关键词那套「视频本地过滤」
+        self.video_filter = video_filter
         self.videos: dict[str, dict] = {}
         self.video_order: list[str] = []
         self.comment_ids: set[str] = set()
@@ -597,9 +600,12 @@ class _LiveProgress:
 
     def _flush_ready(self, video_rows: list[dict], comment_rows: list[dict]) -> None:
         """按任务筛选条件算当前已合格的评论，新增的立刻交给回调（入库 + 更新计数）。"""
-        if not self.cfg or not (self.on_ready or self.on_counts):
+        if self.cfg and not (self.on_ready or self.on_counts) and not self.on_videos:
             return
-        videos = filter_videos(video_rows, self.cfg, None)
+        if self.video_filter:
+            videos = filter_videos(video_rows, self.cfg, None)
+        else:
+            videos = list(video_rows)
         if self.on_videos:
             try:
                 self.on_videos(videos)
@@ -646,12 +652,19 @@ class _LiveProgress:
         self.log(line)
 
 
-def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict,
-                log: Callable[[str, str], None],
-                stop_check: Callable[[], bool] | None = None,
-                on_live_ingest: Callable[[list[dict]], None] | None = None,
-                on_live_counts: Callable[[int, int], None] | None = None) -> dict:
-    """通过 MediaCrawler 源码跑一次关键词搜索 + 评论采集，返回已过滤的视频与评论。"""
+def _run_mc(ctx, *, payload: dict, start_log: str, video_max: int, comment_limit: int,
+            cfg: dict, log: Callable[[str, str], None],
+            stop_check: Callable[[], bool] | None = None,
+            on_live_ingest: Callable[[list[dict]], None] | None = None,
+            on_live_counts: Callable[[int, int], None] | None = None,
+            history_keyword: str = "", use_history_exclude: bool = True,
+            record_history_rows: bool = True, filter_video_rows: bool = True) -> dict:
+    """通用执行器：把一次 MediaCrawler（search / detail / creator）采集跑完并映射产出。
+
+    - search（关键词）：按任务搜索筛选下发，历史视频去重库命中直接划过（use_history_exclude）。
+    - detail（指定视频）/ creator（指定博主）：用户明确给的目标，不做「视频本地过滤」，
+      也不拿历史库把目标划掉；评论区筛选照常生效。
+    """
     if not ensure_service(log):
         return {"ok": False, "error": "采集服务未就绪"}
 
@@ -667,32 +680,10 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
     attach_url = shell_cdp_url()
     if not attach_url:
         log("桌面壳联调端口不可用，采集将使用独立浏览器（实况大屏不显示采集画面）", "warning")
-    # 搜索筛选：进搜索页/第一次请求就带上排序与发布时间，不再等采完整轮才在本地筛掉旧视频
-    publish_map = {"1": 1, "2": 7, "3": 180}
-    publish_time = publish_map.get(str(cfg.get("searchPublishTime") or "0").strip(), 0)
-    # 界面 searchSort：0 综合排序、1 最新发布、2 最多点赞；抖音接口 sort_type：0 综合、2 最新、1 最多点赞
-    sort_map = {"0": 0, "1": 2, "2": 1}
-    sort_type = sort_map.get(str(cfg.get("searchSort") or "0").strip(), 0)
-    sort_label = {0: "综合排序", 2: "最新发布", 1: "最多点赞"}.get(sort_type, "综合排序")
-    publish_label = {1: "一天内", 7: "一周内", 180: "半年内"}.get(publish_time, "不限")
-    cond = [f"排序 {sort_label}", f"发布时间 {publish_label}"]
-    dur = str(cfg.get("searchDuration") or cfg.get("localVideoDuration") or "0").strip()
-    if dur in ("1", "2", "3"):
-        cond.append("视频时长 " + {"1": "1分钟以内", "2": "1-5分钟", "3": "5分钟以上"}[dur])
-    for key, label in (("minVideoLike", "点赞"), ("minVideoComment", "评论"),
-                       ("minVideoCollect", "收藏"), ("minVideoShare", "转发")):
-        if _int(cfg.get(key)):
-            cond.append(f"{label}≥{_int(cfg.get(key))}")
-    scope_label = {1: "关注的人", 2: "最近看过", 3: "还未看过"}.get(_int(cfg.get("searchScope")))
-    if scope_label:
-        cond.append(f"搜索范围 {scope_label}")
-    if _int(cfg.get("maxCommentsPerVideo")):
-        cond.append(f"每条视频评论最多 {_int(cfg.get('maxCommentsPerVideo'))} 条")
-    log("开始筛选：" + " · ".join(cond) + "（进入搜索即生效，采到符合条件的新线索实时入库）")
-
+    keyword = history_keyword
     # 历史视频去重库（跨任务）：搜到的历史视频让采集子进程直接划过，不下载、不读评论、不写任何记录
-    history = video_history.load(ctx.db_path)
-    excluded_ids = set(history.history_ids_for_crawler())
+    history = video_history.load(ctx.db_path) if (use_history_exclude or record_history_rows) else None
+    excluded_ids = set(history.history_ids_for_crawler()) if (history is not None and use_history_exclude) else set()
     recorded_history: set[str] = set()
 
     def _history_rows(videos_now: list[dict]) -> list[dict]:
@@ -725,6 +716,8 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
         return out_rows
 
     def _record_history(videos_now: list[dict]) -> None:
+        if not record_history_rows:
+            return
         rows = _history_rows(videos_now)
         if rows:
             video_history.record_history(ctx.db_path, rows, account_id=str(ctx.account_id or ""),
@@ -733,38 +726,27 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
                                          keyword=keyword)
 
     if excluded_ids:
-        log(f"历史视频去重库：已载入 {len(excluded_ids)} 条历史视频，搜索遇到会自动划过"
+        log(f"历史视频去重库：已载入 {len(excluded_ids)} 条历史视频，遇到会自动划过"
             "（不采集评论、不做任何操作）")
 
-    before = _snapshot_outputs(mc_task_id)
-    payload = {
+    payload = dict(payload)
+    payload.update({
         "platform": "dy",
         "login_type": login_type,
-        "crawler_type": "search",
-        "keywords": keyword,
-        "start_page": 1,
-        "enable_comments": True,
-        "enable_sub_comments": cfg.get("expandSubComments") is True,
-        "save_option": "json",
-        "headless": False,
-        "max_notes_count": min(max(video_max, 1), 60),
-        "max_comments_count": comment_limit,
-        "sort_type": sort_type,
-        "publish_time": publish_time,
-        "video_duration": _int(cfg.get("searchDuration")),
-        "search_scope": _int(cfg.get("searchScope")),
         "task_id": mc_task_id,
         "account_id": str(ctx.account_id or ""),
-        "exclude_note_ids": ",".join(sorted(excluded_ids)),
-    }
+        "save_option": "json",
+        "headless": False,
+    })
+    if excluded_ids:
+        payload["exclude_note_ids"] = ",".join(sorted(excluded_ids))
     if attach_url:
         payload["attach_cdp_url"] = attach_url
     if cookie_str:
         payload["cookies"] = cookie_str
 
-    limit_text = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
-    log(f"下发搜索：关键词「{keyword}」，最多 {payload['max_notes_count']} 条视频，"
-        f"每条视频评论最多 {limit_text}{'（含二级评论）' if payload['enable_sub_comments'] else ''}")
+    before = _snapshot_outputs(mc_task_id)
+    log(start_log)
     try:
         _request("POST", "/api/crawler/start", payload, timeout=10)
     except Exception as exc:
@@ -772,7 +754,9 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
 
     deadline = time.time() + 25 * 60
     progress = _LiveProgress(log, cfg=cfg, on_ready=on_live_ingest,
-                             on_counts=on_live_counts, on_videos=_record_history)
+                             on_counts=on_live_counts,
+                             on_videos=_record_history if record_history_rows else None,
+                             video_filter=filter_video_rows)
     while True:
         if time.time() >= deadline:
             # 别浪费已经采到的数据：先停子进程，再按已落盘的部分结果继续过滤入库
@@ -805,7 +789,7 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
 
     progress.poll(mc_task_id)
     raw_videos, raw_comments = _read_outputs(before, mc_task_id)
-    videos = filter_videos(raw_videos, cfg, log)
+    videos = filter_videos(raw_videos, cfg, log) if filter_video_rows else list(raw_videos)
     if excluded_ids:
         kept_videos = [v for v in videos if str(v.get("aweme_id") or "") not in excluded_ids]
         if len(kept_videos) != len(videos):
@@ -853,3 +837,122 @@ def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict
     mapped_comments = [_map_comment_row(c, video_by_id) for c in comments]
     return {"ok": True, "items": items, "comments": mapped_comments,
             "raw_videos": len(raw_videos), "raw_comments": len(raw_comments)}
+
+
+def run_keyword(ctx, keyword: str, video_max: int, comment_limit: int, cfg: dict,
+                log: Callable[[str, str], None],
+                stop_check: Callable[[], bool] | None = None,
+                on_live_ingest: Callable[[list[dict]], None] | None = None,
+                on_live_counts: Callable[[int, int], None] | None = None) -> dict:
+    """通过 MediaCrawler 源码跑一次关键词搜索 + 评论采集，返回已过滤的视频与评论。"""
+    # 搜索筛选：进搜索页/第一次请求就带上排序与发布时间，不再等采完整轮才在本地筛掉旧视频
+    publish_map = {"1": 1, "2": 7, "3": 180}
+    publish_time = publish_map.get(str(cfg.get("searchPublishTime") or "0").strip(), 0)
+    # 界面 searchSort：0 综合排序、1 最新发布、2 最多点赞；抖音接口 sort_type：0 综合、2 最新、1 最多点赞
+    sort_map = {"0": 0, "1": 2, "2": 1}
+    sort_type = sort_map.get(str(cfg.get("searchSort") or "0").strip(), 0)
+    sort_label = {0: "综合排序", 2: "最新发布", 1: "最多点赞"}.get(sort_type, "综合排序")
+    publish_label = {1: "一天内", 7: "一周内", 180: "半年内"}.get(publish_time, "不限")
+    cond = [f"排序 {sort_label}", f"发布时间 {publish_label}"]
+    dur = str(cfg.get("searchDuration") or cfg.get("localVideoDuration") or "0").strip()
+    if dur in ("1", "2", "3"):
+        cond.append("视频时长 " + {"1": "1分钟以内", "2": "1-5分钟", "3": "5分钟以上"}[dur])
+    for key, label in (("minVideoLike", "点赞"), ("minVideoComment", "评论"),
+                       ("minVideoCollect", "收藏"), ("minVideoShare", "转发")):
+        if _int(cfg.get(key)):
+            cond.append(f"{label}≥{_int(cfg.get(key))}")
+    scope_label = {1: "关注的人", 2: "最近看过", 3: "还未看过"}.get(_int(cfg.get("searchScope")))
+    if scope_label:
+        cond.append(f"搜索范围 {scope_label}")
+    if _int(cfg.get("maxCommentsPerVideo")):
+        cond.append(f"每条视频评论最多 {_int(cfg.get('maxCommentsPerVideo'))} 条")
+    log("开始筛选：" + " · ".join(cond) + "（进入搜索即生效，采到符合条件的新线索实时入库）")
+
+    max_notes = min(max(video_max, 1), 60)
+    limit_text = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
+    payload = {
+        "crawler_type": "search",
+        "keywords": keyword,
+        "start_page": 1,
+        "enable_comments": True,
+        "enable_sub_comments": cfg.get("expandSubComments") is True,
+        "max_notes_count": max_notes,
+        "max_comments_count": comment_limit,
+        "sort_type": sort_type,
+        "publish_time": publish_time,
+        "video_duration": _int(cfg.get("searchDuration")),
+        "search_scope": _int(cfg.get("searchScope")),
+    }
+    start_log = (f"下发搜索：关键词「{keyword}」，最多 {max_notes} 条视频，"
+                 f"每条视频评论最多 {limit_text}"
+                 f"{'（含二级评论）' if payload['enable_sub_comments'] else ''}")
+    return _run_mc(ctx, payload=payload, start_log=start_log, video_max=video_max,
+                   comment_limit=comment_limit, cfg=cfg, log=log, stop_check=stop_check,
+                   on_live_ingest=on_live_ingest, on_live_counts=on_live_counts,
+                   history_keyword=keyword)
+
+
+def run_detail(ctx, urls: list[str], comment_limit: int, cfg: dict,
+               log: Callable[[str, str], None],
+               stop_check: Callable[[], bool] | None = None,
+               on_live_ingest: Callable[[list[dict]], None] | None = None,
+               on_live_counts: Callable[[int, int], None] | None = None) -> dict:
+    """指定视频：MediaCrawler detail 模式按视频链接/ID 取详情 + 评论。
+
+    用户明确指定了要看哪几条视频：不做「视频本地过滤」，也不拿历史视频库把目标划掉；
+    评论区筛选照常生效；产出同时记进历史视频库。
+    """
+    cleaned = [str(u).strip() for u in (urls or []) if str(u).strip()]
+    if not cleaned:
+        return {"ok": False, "error": "没有可读取的指定视频链接"}
+    max_notes = min(max(len(cleaned), 1), 200)
+    limit_text = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
+    payload = {
+        "crawler_type": "detail",
+        "specified_ids": ",".join(cleaned),
+        "start_page": 1,
+        "enable_comments": True,
+        "enable_sub_comments": cfg.get("expandSubComments") is True,
+        "max_notes_count": max_notes,
+        "max_comments_count": comment_limit,
+    }
+    start_log = (f"下发指定视频采集：{len(cleaned)} 条视频，每条视频评论最多 {limit_text}"
+                 f"{'（含二级评论）' if payload['enable_sub_comments'] else ''}")
+    return _run_mc(ctx, payload=payload, start_log=start_log, video_max=max_notes,
+                   comment_limit=comment_limit, cfg=cfg, log=log, stop_check=stop_check,
+                   on_live_ingest=on_live_ingest, on_live_counts=on_live_counts,
+                   history_keyword="", use_history_exclude=False,
+                   filter_video_rows=False)
+
+
+def run_creator(ctx, author_urls: list[str], video_max: int, comment_limit: int, cfg: dict,
+                log: Callable[[str, str], None],
+                stop_check: Callable[[], bool] | None = None,
+                on_live_ingest: Callable[[list[dict]], None] | None = None,
+                on_live_counts: Callable[[int, int], None] | None = None,
+                exclude_pinned: bool = True) -> dict:
+    """指定博主：MediaCrawler creator 模式取主页最近 N 条作品 + 评论。"""
+    cleaned = [str(u).strip() for u in (author_urls or []) if str(u).strip()]
+    if not cleaned:
+        return {"ok": False, "error": "没有可读取的博主主页链接"}
+    max_notes = min(max(int(video_max or 1), 1), 200)
+    limit_text = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
+    payload = {
+        "crawler_type": "creator",
+        "creator_ids": ",".join(cleaned),
+        "start_page": 1,
+        "enable_comments": True,
+        "enable_sub_comments": cfg.get("expandSubComments") is True,
+        "max_notes_count": max_notes,
+        "max_comments_count": comment_limit,
+        "exclude_pinned": bool(exclude_pinned),
+    }
+    start_log = (f"下发博主作品采集：{len(cleaned)} 个博主，最多 {max_notes} 条作品，"
+                 f"每条视频评论最多 {limit_text}"
+                 f"{'（含二级评论）' if payload['enable_sub_comments'] else ''}"
+                 f"{'，排除置顶' if exclude_pinned else ''}")
+    return _run_mc(ctx, payload=payload, start_log=start_log, video_max=max_notes,
+                   comment_limit=comment_limit, cfg=cfg, log=log, stop_check=stop_check,
+                   on_live_ingest=on_live_ingest, on_live_counts=on_live_counts,
+                   history_keyword="", use_history_exclude=False,
+                   filter_video_rows=False)

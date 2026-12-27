@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 
 import pytest
 
@@ -304,3 +305,70 @@ def test_test_batch_follow_proxy_rejects_incomplete(db):
     assert out["success"] is False and "不完整" in out["message"]
     socks = _post("test-batch-follow-proxy", {"host": "127.0.0.1", "port": 1080, "type": "socks5"})
     assert socks["success"] is False and "SOCKS5" in socks["message"]
+
+
+def test_control_enable_disable_aliases(db):
+    task_id = _post("save-batch-follow-task", _save())["id"]
+    off = _post("control-batch-follow-task", {"id": task_id, "action": "disable"})
+    assert off["success"] is True and off["enabled"] is False
+    on = _post("control-batch-follow-task", {"id": task_id, "action": "enable"})
+    assert on["success"] is True and on["enabled"] is True
+
+
+def test_control_run_starts_saved_task(db, monkeypatch):
+    task_id = _post("save-batch-follow-task", _save(maxLeads=10))["id"]
+    monkeypatch.setattr(bf, "_start_block_reason", lambda *_: "")
+    seen = {}
+
+    def fake_start(dbp, payload):
+        seen.update(payload)
+        return {"ok": True, "runId": "bfr_task", "total": len(payload["leads"]),
+                "accounts": 1}
+
+    monkeypatch.setattr(bf, "start_batch", fake_start)
+    out = _post("control-batch-follow-task", {"id": task_id, "action": "run"})
+    assert out["success"] is True and out["runId"] == "bfr_task"
+    assert seen["taskId"] == task_id and len(seen["leads"]) == 2
+    assert seen["config"]["batchAccountIds"] == ["acc-1"]
+    item = _post("get-batch-follow-tasks")["items"][0]
+    assert item["lastRun"]["id"] if item.get("lastRun") else True
+    with sqlite3.connect(db) as con:
+        row = con.execute("SELECT last_status,last_run_id,next_run_ms FROM batch_follow_tasks WHERE id=?",
+                          (task_id,)).fetchone()
+    assert row == ("running", "bfr_task", 0)
+
+
+def test_due_batch_follow_triggers_and_reschedules(db, monkeypatch):
+    from app import scheduler
+
+    task_id = _post("save-batch-follow-task", _save(
+        schedule={"type": "after_finish", "intervalHours": 1, "intervalMinutes": 0,
+                  "enabled": True}))["id"]
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE batch_follow_tasks SET next_run_ms=1000 WHERE id=?", (task_id,))
+        con.commit()
+    monkeypatch.setattr(bf, "_start_block_reason", lambda *_: "")
+    monkeypatch.setattr(bf, "start_batch", lambda dbp, payload: {
+        "ok": True, "runId": "bfr_due", "total": len(payload["leads"]), "accounts": 1})
+    res = scheduler._due_batch_follow(db, 2000)
+    assert len(res["fired"]) == 1 and res["fired"][0]["taskId"] == task_id
+    assert not res["skipped"]
+    # run 结束（1 小时后）才排下一轮；on_run_finished 负责重排
+    bf.on_run_finished(db, task_id, "bfr_due", 5000, "completed")
+    with sqlite3.connect(db) as con:
+        row = con.execute("SELECT next_run_ms,last_ended_ms,last_status FROM batch_follow_tasks WHERE id=?",
+                          (task_id,)).fetchone()
+    assert row == (5000 + 3600_000, 5000, "scheduled")
+
+
+def test_run_saved_task_injects_daily_deadline(db, monkeypatch):
+    task_id = _post("save-batch-follow-task", _save())["id"]
+    seen = {}
+    fixed_end = int(time.time() * 1000) + 3600_000
+    monkeypatch.setattr(bf, "daily_end_ms", lambda *a, **kw: fixed_end)
+    monkeypatch.setattr(bf, "_start_block_reason", lambda *_: "")
+    monkeypatch.setattr(bf, "start_batch", lambda dbp, payload: (
+        seen.update(payload) or {"ok": True, "runId": "bfr_daily", "total": len(payload["leads"])}))
+    out = bf.run_saved_task(db, task_id)
+    assert out["ok"] is True
+    assert seen["config"].get("_dailyEndAt") == fixed_end

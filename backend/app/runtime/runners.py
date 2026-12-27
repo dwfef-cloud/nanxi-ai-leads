@@ -175,6 +175,77 @@ def _str_list(value: Any, limit: int = 12) -> list[str]:
     return out[:limit]
 
 
+_URL_IN_TEXT = re.compile(r"https?://[^\s<>\"']+")
+_URL_TRAIL = ".,;:!?)]}，。；：！？）】」』》、"
+
+
+def _video_url_list(value: Any, limit: int = 20) -> list[str]:
+    """「指定视频」输入归一：只保留真正的链接，文字碎片直接丢掉。
+
+    用户经常直接粘贴手机端分享文案：
+      「9- 长按复制此条消息，打开抖音搜索，查看TA的更多作品。 https://v.douyin.com/xxxx/ 5@2.com :0pm」
+    以前按空白/逗号切开后，「9-」「长按复制此条消息」被当成视频地址下发，
+    壳里 loadPage 导航报 ERR_INVALID_URL，嵌入画面一直停在空白页（黑屏）+ 等 90s 超时。
+    这里从整段文案里只取 http(s) 链接（必须是抖音域名），并把 v.douyin.com 短链
+    解析成真实视频页地址。
+    """
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[str] = []
+    for item in items:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        found = [m.group(0).rstrip(_URL_TRAIL) for m in _URL_IN_TEXT.finditer(text)]
+        if not found and re.match(r"(?:www\.|v\.)?douyin\.com/", text, re.I):
+            found = ["https://" + text]
+        for url in found:
+            if "douyin.com" not in url.lower():
+                continue
+            try:
+                resolved = monitor_engine.resolve_video_url(url) or url
+            except Exception:
+                resolved = url
+            if resolved not in out:
+                out.append(resolved)
+    return out[:limit]
+
+
+def _author_url_list(value: Any, limit: int = 8) -> list[str]:
+    """「指定博主」输入归一成 https://www.douyin.com/user/<sec_uid>。
+
+    与「指定视频」同样的问题：用户会直接粘贴手机端分享文案或 v.douyin.com 短链。
+    以前按空白/逗号切开后文字碎片被当成主页地址；这里只取链接，并把短链解析成
+    真实主页地址（iesdouyin share/user → www.douyin.com/user/<sec_uid>）。
+    """
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[str] = []
+    for item in items:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        found = [m.group(0).rstrip(_URL_TRAIL) for m in _URL_IN_TEXT.finditer(text)]
+        if not found and re.match(r"(?:www\.|v\.)?douyin\.com/|(?:www\.)?iesdouyin\.com/", text, re.I):
+            found = ["https://" + text]
+        for url in found:
+            low = url.lower()
+            if "douyin.com" not in low and "iesdouyin.com" not in low:
+                continue
+            resolved = url
+            if "v.douyin.com" in low:
+                try:
+                    resolved = monitor_engine.resolve_video_url(url) or url
+                except Exception:
+                    resolved = url
+            match = (re.search(r"iesdouyin\.com/share/user/([A-Za-z0-9_-]{6,160})", resolved)
+                     or re.search(r"douyin\.com/user/([A-Za-z0-9_-]{6,160})", resolved))
+            if not match:
+                continue                       # 链接不是博主主页（例如贴成了视频分享链）
+            canonical = "https://www.douyin.com/user/" + match.group(1)
+            if canonical not in out:
+                out.append(canonical)
+    return out[:limit]
+
+
 def _int(value: Any, default: int, lo: int, hi: int) -> int:
     try:
         num = int(float(value))
@@ -429,9 +500,266 @@ def _lead_key(video_id: str, nickname: str, text: str) -> str:
         f"{video_id}|{nickname}|{text}".encode("utf-8")).hexdigest()[:16]
 
 
+def _entity_profile_lead(ctx: Ctx, acct_label: str, *, nick: str, sec_uid: str = "",
+                         comment: str, keyword: str, source: str, key: str = "") -> bool:
+    """把「人」写成一条线索（搜索用户 / 关注列表 / 相互关注 / 群成员）。
+
+    - comment_user_id 存平台用户标识（搜索用户/关注列表有），线索库「采集主页」
+      用它拼 https://www.douyin.com/user/<id>；
+    - 不写 video_url / video_id：资料行不是视频，写进去会污染「采集视频」库；
+    - lead_id 按来源 + 平台标识（或群名:昵称）做全库去重，同一人重复采到算库内已有。
+    """
+    nick = str(nick or "").strip()
+    if not nick:
+        return False
+    ident = str(key or sec_uid or "").strip() or nick
+    return store.insert_lead(
+        ctx.db_path, lead_id=_lead_key(f"profile:{source}", ident, ""),
+        nickname=nick, comment=str(comment or "")[:300],
+        keyword=str(keyword or "")[:80], source=source, task_id=ctx.task_id,
+        comment_user_id=str(sec_uid or ""), account=acct_label, status="collected")
+
+
+def _entity_live_urls(cfg: dict) -> list[str]:
+    """直播间输入归一：支持纯链接、分享文案、{url} 对象；短链解析成真实房间地址。"""
+    raw = _pick(cfg, "liveUrls", "liveUrl")
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    out: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            item = item.get("url") or item.get("link") or item.get("value") or ""
+        text = str(item or "").strip()
+        if not text:
+            continue
+        found = [m.group(0).rstrip(_URL_TRAIL) for m in _URL_IN_TEXT.finditer(text)]
+        if not found and re.match(r"(?:www\.|live\.)?(?:douyin|iesdouyin)\.com/", text, re.I):
+            found = ["https://" + text]
+        for url in found:
+            if "douyin.com" not in url.lower():
+                continue
+            try:
+                resolved = monitor_engine.resolve_live_url(url) or url
+            except Exception:  # noqa: BLE001 解析失败保留原样，壳会跟随跳转
+                resolved = url
+            if resolved not in out:
+                out.append(resolved)
+    return out[:8]
+
+
+def _sleep_stop(ctx: Ctx, seconds: float) -> bool:
+    """可被手动停止打断的等待；返回 True=继续，False=已停止。"""
+    end = time.time() + max(0.0, seconds)
+    while time.time() < end:
+        if ctx.stop.is_set():
+            return False
+        time.sleep(min(0.5, max(0.0, end - time.time())))
+    return not ctx.stop.is_set()
+
+
+_ENTITY_LIVE_KINDS = ("enter", "like", "follow", "comment", "gift", "interaction")
+
+
+def _entity_live_pass(ctx: Ctx, cfg: dict, live_urls: list[str], acct_label: str) -> dict:
+    """线索采集 · 直播间：读聊天区事件，弹幕文本落成线索（source=entity_live）。
+
+    与监控的 _live_pass 分开：采集只采集、不做任何写动作（点赞/关注/抽奖），
+    且按 liveDurationSeconds 监听（0=持续到全部下播或手动停止）。
+    """
+    out = {"leads": 0, "live": 0, "events": 0}
+    wanted = {str(x).strip() for x in (cfg.get("liveEventTypes") or []) if str(x).strip()}
+    if not wanted:
+        wanted = set(_ENTITY_LIVE_KINDS)
+    wanted.add("comment")
+    concurrency = _int(cfg.get("liveConcurrency"), 4, 1, 50)
+    duration = _int(cfg.get("liveDurationSeconds"), 0, 0, 24 * 3600)
+    deadline = (time.time() + duration) if duration > 0 else 0.0
+    gate_active = (str(cfg.get("userTypeFilter") or "0").strip() not in ("", "0")
+                   or str(cfg.get("userFanCount") or "0").strip() not in ("", "0"))
+    gate_cache: dict[str, bool] = {}
+    seen_memory: set[str] = set()
+    reported = 0
+    log(ctx, f"直播采集：{len(live_urls)} 个直播间，监听事件 {'、'.join(sorted(wanted))}，"
+             + ("持续监听（全部下播或手动停止结束）" if duration <= 0 else f"最多监听 {duration}s"))
+    round_no = 0
+    dead_rounds = 0
+    while not ctx.stop.is_set():
+        round_no += 1
+        if deadline and time.time() >= deadline:
+            log(ctx, f"直播采集到达设定监听时长（{duration}s），结束", "normal")
+            break
+        if len(live_urls) > concurrency:
+            start = ((round_no - 1) * concurrency) % len(live_urls)
+            batch = [live_urls[(start + i) % len(live_urls)] for i in range(concurrency)]
+        else:
+            batch = list(live_urls)
+        res = browser.execute({"type": "read-live-events", "liveUrls": batch},
+                              db_path=ctx.db_path,
+                              log=lambda m, l="normal": log(ctx, m, l),
+                              stop_check=ctx.stop.is_set,
+                              account_id=ctx.account_id, engine=ctx.engine)
+        if not res.get("ok"):
+            _fail(ctx, f"第 {round_no} 轮直播读取失败：{res.get('error') or '未知原因'}")
+            if deadline and time.time() >= deadline:
+                break
+            if not _sleep_stop(ctx, 15):
+                break
+            continue
+        any_alive = False
+        round_leads = 0
+        for room in res.get("rooms") or []:
+            if ctx.stop.is_set():
+                break
+            url = str(room.get("finalUrl") or room.get("url") or "")
+            status = str(room.get("status") or "")
+            label = monitor_engine.room_label(url)
+            if status in ("live", "unknown"):
+                any_alive = True
+            if status in ("ended", "not_live"):
+                continue
+            if status == "login_required":
+                log(ctx, f"{label} 需要登录才能看聊天，本轮跳过", "warning")
+                continue
+            if status and status not in ("live", "unknown"):
+                log(ctx, f"{label} 状态未知（{status}），本轮跳过", "warning")
+                continue
+            for ev in room.get("events") or []:
+                if ctx.stop.is_set():
+                    break
+                kind = str(ev.get("kind") or "comment")
+                if kind not in wanted:
+                    continue
+                nick = str(ev.get("nickname") or "").strip()
+                text = str(ev.get("content") or ev.get("text") or "").strip()
+                key = str(ev.get("key") or "") or f"{kind}|{nick}|{text}"
+                dedupe = f"{url}|{key}"
+                if dedupe in seen_memory:
+                    continue
+                seen_memory.add(dedupe)
+                out["events"] += 1
+                if kind != "comment" or not text:
+                    continue
+                if gate_active:
+                    try:
+                        verdict = _live_user_gate(ctx, cfg, ctx.account_id, gate_cache,
+                                                  str(ev.get("uid") or ""), nick, acct_label)
+                    except Exception:  # noqa: BLE001 核对失败不悄悄丢人
+                        verdict = None
+                    if verdict is False:
+                        ctx.bump(filtered=1)
+                        continue
+                created = store.insert_lead(
+                    ctx.db_path, lead_id=_lead_key(url, nick or "直播间观众", text),
+                    nickname=nick or "直播间观众", comment=text, keyword="直播",
+                    source="entity_live", task_id=ctx.task_id,
+                    comment_id=key[:120],
+                    comment_user_id=str(ev.get("uid") or ""),
+                    comment_time=str(ev.get("at") or ""),
+                    account=acct_label, status="collected")
+                if created:
+                    round_leads += 1
+        if round_leads:
+            out["leads"] += round_leads
+            out["live"] += round_leads
+            ctx.bump(leads=round_leads, live=round_leads, collected=round_leads)
+            _notify_leads_changed(ctx, round_leads, acct_label)
+            reported += round_leads
+        if any_alive:
+            dead_rounds = 0
+        else:
+            dead_rounds += 1
+            if dead_rounds >= 2:
+                log(ctx, "全部直播间已下播或未开播，直播采集结束", "normal")
+                break
+        # 轮间节流：直播弹幕是持续流，不需要无缝重开
+        if not _sleep_stop(ctx, 6):
+            break
+    if reported:
+        log(ctx, f"直播采集新增线索 {reported} 条")
+    return out
+
+
 # --------------------------------------------------------------------------
 # 线索采集
 # --------------------------------------------------------------------------
+def _entity_intent_config(db_path, cfg: dict | None) -> dict | None:
+    """取当前生效的意向研判配置（任务级优先，回落用户全局人设/意向设置）。
+
+    2026-12-27 修复：线索采集的关键词评论原先只做包含/排除词过滤，入库时走
+    collector.intent_fields 的固定通用词典，完全无视用户在评论获客里设置的
+    aiGoal / intentionKeywords / commentIntentMatchMode。这里把同一套判据接进
+    采集链路；用户没有设置任何意向条件时返回 None，保持原全量采集行为。
+    """
+    from app import ai_personas
+
+    base = ai_personas.load_task_config(db_path) or {}
+    merged = dict(base)
+    merged.update({k: v for k, v in (cfg or {}).items() if v not in (None, "")})
+    raw_kw = merged.get("intentionKeywords") or []
+    if isinstance(raw_kw, str):
+        kws = [x.strip() for x in re.split(r"[,，、\n]+", raw_kw) if x.strip()]
+    elif isinstance(raw_kw, (list, tuple, set)):
+        kws = [str(x).strip() for x in raw_kw if str(x).strip()]
+    else:
+        kws = []
+    mode = str(merged.get("commentIntentMatchMode") or "").strip().lower()
+    has_ai = bool(merged.get("aiReplyMode")) or bool(str(merged.get("aiGoal") or "").strip())
+    if not kws and mode not in {"ai", "all"} and not has_ai:
+        return None
+    if mode == "all":
+        mode = "keyword"
+    return {"mode": mode or ("ai" if has_ai else "keyword"),
+            "keywords": kws, "config": merged,
+            "aiEnabled": mode == "ai" and has_ai}
+
+
+def _judge_entity_comment(db_path, intent_cfg: dict | None, comment: dict) -> dict | None:
+    """对单条评论执行用户意向研判，返回可直接写入 leads 的判据字典。"""
+    if intent_cfg is None:
+        return None
+    from app.execution import live_leadgen
+
+    text = str(comment.get("text") or "")
+    candidate = {**comment, "title": str(comment.get("title") or comment.get("caption") or "")}
+    blocked = live_leadgen.peer_block_reason(candidate)
+    if blocked:
+        return {"intentMatched": False, "intentReason": blocked,
+                "intentLevel": "C", "customerNeed": ""}
+    hit = next((w for w in intent_cfg["keywords"] if w in text), None)
+    if hit:
+        return {"intentMatched": True, "intentReason": f"命中用户意向词「{hit}」",
+                "intentLevel": "A", "customerNeed": text[:80]}
+    if intent_cfg["aiEnabled"]:
+        try:
+            verdict = live_leadgen.classify_intent(
+                db_path, intent_cfg["config"], candidate, quick=True)
+            return {"intentMatched": bool(verdict.get("matched")),
+                    "intentReason": str(verdict.get("reason") or ""),
+                    "intentLevel": str(verdict.get("intentLevel") or
+                                       ("A" if verdict.get("matched") else "C")),
+                    "customerNeed": str(verdict.get("customerNeed") or "")}
+        except Exception as exc:  # noqa: BLE001 模型不可用时不能中断采集
+            return {"intentMatched": False,
+                    "intentReason": f"AI 研判不可用，按意向词兜底未命中（{str(exc)[:60]}）",
+                    "intentLevel": "C", "customerNeed": ""}
+    return {"intentMatched": False, "intentReason": "未命中用户意向词",
+            "intentLevel": "C", "customerNeed": ""}
+
+
+def _log_entity_intent(ctx: Ctx, comment: dict, verdict: dict) -> None:
+    """把逐条研判结论像评论获客一样打进任务日志，便于回看调词/调人设。"""
+    text = str(comment.get("text") or "").strip()
+    if not text:
+        return
+    nick = str(comment.get("nickname") or "未知用户")
+    shown = text if len(text) <= 44 else text[:44] + "…"
+    level = str(verdict.get("intentLevel") or "C")
+    score = {"S": 90, "A": 80, "B": 60, "C": 20}.get(level, 20)
+    log(ctx, f"评论 @{nick}（意向度 {score} 分 · {level} 级）：{shown} → "
+             f"{'命中' if verdict.get('intentMatched') else '未命中'}"
+             f"（{verdict.get('intentReason') or '无依据'}）",
+        "success" if verdict.get("intentMatched") else "normal")
+
+
 def run_entity(db_path, rec: dict, ctx: Ctx) -> None:
     cfg = task_config(rec)
     # 吞评检测（常规互检）也是 entity 任务：分流给专属引擎，避免落进
@@ -443,13 +771,33 @@ def run_entity(db_path, rec: dict, ctx: Ctx) -> None:
         return
     keywords = _str_list(_pick(cfg, "keywords", "keywordList", "keyword",
                                default=rec.get("keywords")), limit=8)
-    video_urls = _str_list(_pick(cfg, "specifiedUrls", "videoUrls", "specificVideos", "videos"), limit=20)
-    author_urls = _str_list(_pick(cfg, "bloggerProfileUrls", "authorUrls", "bloggers", "bloggerUrls"), limit=8)
+    raw_video_input = _pick(cfg, "specifiedUrls", "videoUrls", "specificVideos", "videos")
+    video_urls = _video_url_list(raw_video_input, limit=20)
+    raw_author_input = _pick(cfg, "bloggerProfileUrls", "authorUrls", "bloggers", "bloggerUrls")
+    author_urls = _author_url_list(raw_author_input, limit=8)
     sources = _str_list(cfg.get("sourceTypes"))
+    uses_author = not sources or any(s in sources for s in ("blogger", "author_specific", "author_profile"))
+    # 六类来源开关（2026-12-25 补齐）：推荐页 / 喜欢列表 / 搜索用户 / 关注列表 / 相互关注 /
+    # 群成员 / 直播间。前端 sourceTypes 是多选，任一被勾选即生成对应可执行目标。
+    want_keyword = not sources or "video_search" in sources
+    want_recommend = "video_recommend" in sources
+    want_like = "video_like" in sources
+    want_user = "user" in sources
+    want_following = "following" in sources
+    want_mutual = "mutual" in sources
+    want_groups = "group_members" in sources
+    want_live = "live" in sources
     if sources:
-        keywords = keywords if "video_search" in sources else []
+        # 搜索用户也吃 keywords：只勾「搜索用户」时不能把关键词清空（否则没有目标）
+        keywords = keywords if (want_keyword or want_user) else []
         video_urls = video_urls if "video_specific" in sources else []
-        author_urls = author_urls if "blogger" in sources or "author_specific" in sources else []
+        author_urls = author_urls if uses_author else []
+    if raw_video_input and not video_urls and ("video_specific" in sources if sources else True):
+        log(ctx, "「指定视频」里没有识别到有效的抖音链接：请粘贴视频链接（如 https://www.douyin.com/video/… "
+                 "或 https://v.douyin.com/… ），只复制分享文案里的链接即可", "warning")
+    if raw_author_input and not author_urls and uses_author:
+        log(ctx, "「指定博主」里没有识别到有效的博主主页链接：请粘贴 https://www.douyin.com/user/… "
+                 "或分享文案里的链接（视频分享链不能当博主主页）", "warning")
     # 上限必须和设置页/配置层同口径（leadgen_config.MAX_VIDEOS=200）。
     # 2026-11-19 之前这里硬写 20：页面能填 200、壳侧按 200 抓，到了执行器被静默砍成 20，
     # 用户看到的就是「填了 60 只跑 20，日志也不说为什么」。
@@ -464,19 +812,63 @@ def run_entity(db_path, rec: dict, ctx: Ctx) -> None:
     comment_limit_label = "滚到底" if raw_comment_limit <= 0 else f"{comment_limit} 条"
     threshold = _threshold()
 
-    if not (keywords or video_urls or author_urls):
-        log(ctx, "线索采集没有可执行目标：请在任务里填关键词、视频链接或博主主页", "warning")
+    if want_user and not keywords:
+        log(ctx, "「搜索用户」需要填写搜索关键词（与「搜索视频关键词」共用关键词输入框）", "warning")
+
+    targets: list[dict] = []
+    if want_keyword:
+        targets += [{"type": "keyword", "value": kw} for kw in keywords]
+    targets += [{"type": "video", "value": u} for u in video_urls]
+    targets += [{"type": "author", "value": u} for u in author_urls]
+    if want_recommend:
+        targets.append({"type": "recommend", "value": "推荐页"})
+    if want_like:
+        targets.append({"type": "like", "value": "喜欢列表"})
+    if want_user:
+        targets += [{"type": "user", "value": kw} for kw in keywords]
+    if want_following:
+        targets.append({"type": "following", "value": "关注列表"})
+    if want_mutual:
+        targets.append({"type": "mutual", "value": "相互关注"})
+    if want_groups:
+        targets.append({"type": "group_members", "value": "群成员"})
+    if want_live:
+        targets.append({"type": "live", "value": "直播间"})
+
+    if not targets:
+        log(ctx, "线索采集没有可执行目标：请在任务里填关键词、视频链接或博主主页，"
+                 "或勾选要采集的来源（推荐页/喜欢列表/搜索用户/关注列表/相互关注/群成员/直播间）", "warning")
         ctx.stats["reason"] = "no-targets"
         _finish(ctx, "entity")
         return
 
-    log(ctx, f"开始线索采集：关键词 {('、'.join(keywords) or '无')}，"
-             f"指定视频 {len(video_urls)} 条，博主 {len(author_urls)} 个，"
-             f"每个关键词最多 {video_max} 条视频、每条视频最多 {comment_limit_label}评论", "normal")
-
-    targets: list[dict] = [{"type": "keyword", "value": kw} for kw in keywords]
-    targets += [{"type": "video", "value": u} for u in video_urls]
-    targets += [{"type": "author", "value": u} for u in author_urls]
+    # 启动日志按「实际勾选的来源」写，不能一律印「关键词 无，指定视频 0 条」——
+    # 只勾了指定博主时那样写会让人以为在跑关键词采集（2026-12-25 用户反馈）。
+    source_parts: list[str] = []
+    kw_text = "、".join(keywords[:4]) + (f" 等 {len(keywords)} 个" if len(keywords) > 4 else "")
+    if want_keyword and keywords:
+        source_parts.append(f"搜索视频关键词「{kw_text}」")
+    if video_urls:
+        source_parts.append(f"指定视频 {len(video_urls)} 条")
+    if author_urls:
+        source_parts.append(f"指定博主 {len(author_urls)} 个")
+    if want_recommend:
+        source_parts.append("推荐页")
+    if want_like:
+        source_parts.append("喜欢列表")
+    if want_user and keywords:
+        source_parts.append(f"搜索用户「{kw_text}」")
+    if want_following:
+        source_parts.append("关注列表")
+    if want_mutual:
+        source_parts.append("相互关注")
+    if want_groups:
+        source_parts.append("群成员")
+    if want_live:
+        source_parts.append("直播间")
+    limit_phrase = "滚到底" if raw_comment_limit <= 0 else f"{comment_limit} 条"
+    log(ctx, f"开始线索采集：{'、'.join(source_parts) or '无目标'}；"
+             f"每个目标最多 {video_max} 条视频，每条视频评论最多 {limit_phrase}", "normal")
 
     for idx, target in enumerate(targets, 1):
         if ctx.stop.is_set():
@@ -490,7 +882,8 @@ def run_entity(db_path, rec: dict, ctx: Ctx) -> None:
         if max_collect and remaining <= 0:
             break
         cycle_stats = _entity_target(ctx, target, video_max, comment_limit, threshold, cfg, remaining)
-        status = "ok" if cycle_stats["videos"] or cycle_stats["comments"] else "empty"
+        status = ("ok" if (cycle_stats.get("videos") or cycle_stats.get("comments")
+                           or cycle_stats.get("leads")) else "empty")
         store.cycle_end(db_path, cycle_id, status,
                         f"{target['type']}:{target['value'][:60]}", cycle_stats)
         _evt(ctx, "stats", stats=dict(ctx.stats))
@@ -508,9 +901,79 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     live_ingested = 0
     # 线索库「获取账号」列/按账号筛选都用账号昵称；写账号 id 会让这批线索按账号查不到
     acct_label = ctx.account_name or account_display_name(ctx.db_path, ctx.account_id)
+    intent_cfg = _entity_intent_config(ctx.db_path, filters)
+    if intent_cfg:
+        log(ctx, f"逐条意向研判已启用：模式={intent_cfg['mode']}，"
+                 f"意向词={'、'.join(intent_cfg['keywords']) or '未设'}，"
+                 f"AI 语义研判={'开' if intent_cfg['aiEnabled'] else '关'}")
+
+    def _judge_batch(rows: list[dict]) -> None:
+        """按用户设置的意向条件逐条研判；已判过的跳过，结论写回评论字典。"""
+        if intent_cfg is None:
+            return
+        for c in rows:
+            if c.get("intentMatched") is not None:
+                continue
+            verdict = _judge_entity_comment(ctx.db_path, intent_cfg, c)
+            if verdict:
+                c.update(verdict)
+
+    def _annotate_batch(rows: list[dict]) -> None:
+        if intent_cfg is None:
+            return
+        for c in rows:
+            if c.get("intentMatched") is not None:
+                try:
+                    collector.annotate_intent(ctx.db_path, c)
+                except sqlite3.Error:
+                    pass
+
     # 关键词线索采集统一走 MediaCrawler 源码引擎：搜索 + 评论一次完成，
     # 不再向桌面壳下发 search-videos / read-comments 浏览器指令。
     mc_comments: list[dict] | None = None
+
+    def _mc_live_ingest(rows: list[dict]) -> None:
+        """采集过程中把新合格的评论实时写入线索库，大屏「已采集」即时增长。"""
+        nonlocal live_ingested
+        if remaining:
+            rows = rows[: max(0, remaining - live_ingested)]
+        if not rows:
+            return
+        _judge_batch(rows)
+        ing = collector.ingest_comments(ctx.db_path, rows, keyword or "线索采集",
+                                        task_id=ctx.task_id, account=acct_label)
+        _annotate_batch(rows)
+        if ing.get("inserted"):
+            live_ingested += int(ing["inserted"])
+            stats["leads"] += int(ing["inserted"])
+            ctx.bump(leads=int(ing["inserted"]))
+            _evt(ctx, "stats", stats=dict(ctx.stats))
+            _notify_leads_changed(ctx, int(ing["inserted"]), acct_label)
+
+    def _mc_live_counts(videos_n: int, comments_n: int) -> None:
+        ctx.stats["videos"] = base_videos + int(videos_n)
+        ctx.stats["comments"] = base_comments + int(comments_n)
+        _evt(ctx, "stats", stats=dict(ctx.stats))
+
+    def _record_mc_authors(items: list[dict]) -> None:
+        """作者本身也是线索：先把「谁在发」记下来（来源 entity_author）。"""
+        for item in items or []:
+            author = str(item.get("author") or "").strip()
+            if not author:
+                continue
+            lid = _lead_key(str(item.get("videoId") or ""), author, str(item.get("title") or ""))
+            created = store.insert_lead(
+                ctx.db_path, lead_id=lid, nickname=author,
+                comment=str(item.get("title") or "")[:300],
+                keyword=keyword or "线索采集", source="entity_author", task_id=ctx.task_id,
+                video_url=str(item.get("url") or ""), video=str(item.get("title") or ""),
+                video_id=str(item.get("videoId") or ""),
+                comment_user_id=str(item.get("authorId") or ""),
+                account=acct_label, status="collected")
+            if created:
+                stats["leads"] += 1
+                _notify_leads_changed(ctx, 1, acct_label)
+
     if target["type"] == "keyword":
         keyword = target["value"]
         from app.runtime import mediacrawler_engine as mc
@@ -519,32 +982,11 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
         log(ctx, f"搜索关键词「{keyword}」（采集引擎，最多采 {video_max} 条视频，"
                  f"每条视频评论最多{limit_label}）")
 
-        def _live_ingest(rows: list[dict]) -> None:
-            """采集过程中把新合格的评论实时写入线索库，大屏「已采集」即时增长。"""
-            nonlocal live_ingested
-            if remaining:
-                rows = rows[: max(0, remaining - live_ingested)]
-            if not rows:
-                return
-            ing = collector.ingest_comments(ctx.db_path, rows, keyword or "线索采集",
-                                            task_id=ctx.task_id, account=acct_label)
-            if ing.get("inserted"):
-                live_ingested += int(ing["inserted"])
-                stats["leads"] += int(ing["inserted"])
-                ctx.bump(leads=int(ing["inserted"]))
-                _evt(ctx, "stats", stats=dict(ctx.stats))
-                _notify_leads_changed(ctx, int(ing["inserted"]), acct_label)
-
-        def _live_counts(videos_n: int, comments_n: int) -> None:
-            ctx.stats["videos"] = base_videos + int(videos_n)
-            ctx.stats["comments"] = base_comments + int(comments_n)
-            _evt(ctx, "stats", stats=dict(ctx.stats))
-
         mc_res = mc.run_keyword(ctx, keyword, video_max, comment_limit, filters or {},
                                 log=lambda m, l="normal": log(ctx, m, l),
                                 stop_check=ctx.stop.is_set,
-                                on_live_ingest=_live_ingest,
-                                on_live_counts=_live_counts)
+                                on_live_ingest=_mc_live_ingest,
+                                on_live_counts=_mc_live_counts)
         if not mc_res.get("ok"):
             _fail(ctx, f"关键词「{keyword}」采集失败：{mc_res.get('error') or '未知原因'}")
             return stats
@@ -583,39 +1025,320 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
                      f"没有新的可采视频；请换关键词或调整搜索筛选后再试", "warning")
             return stats
         # 作者本身也是线索：先把「谁在发」记下来
-        for item in items:
-            author = str(item.get("author") or "").strip()
-            if not author:
-                continue
-            lid = _lead_key(str(item.get("videoId") or ""), author, str(item.get("title") or ""))
-            created = store.insert_lead(
-                ctx.db_path, lead_id=lid, nickname=author,
-                comment=str(item.get("title") or "")[:300],
-                keyword=keyword, source="entity_author", task_id=ctx.task_id,
-                video_url=str(item.get("url") or ""), video=str(item.get("title") or ""),
-                video_id=str(item.get("videoId") or ""),
-                comment_user_id=str(item.get("authorId") or ""),
-                account=acct_label, status="collected")
-            if created:
-                stats["leads"] += 1
-                _notify_leads_changed(ctx, 1, acct_label)
+        _record_mc_authors(items)
     elif target["type"] == "author":
-        log(ctx, f"读取博主主页作品：{target['value'][:80]}")
-        res = browser.execute({"type": "read-author-works", "authorUrls": [target["value"]],
-                               "limit": video_max},
+        # 指定博主：MediaCrawler creator 模式（主页作品 + 评论一次完成），不再让壳打开主页逐条读。
+        # 博主主页作品筛选：页面「前 N 条」存 bloggerWorkCount；「N 天内」存
+        # bloggerWorkSelectMode=days + bloggerPublishWithinDays。目前只按条数读，
+        # N 天内先用 videoMax 作为读取上限，不假装能精确按天过滤。
+        from app.runtime import mediacrawler_engine as mc
+
+        work_settings = filters or {}
+        work_mode = str(_pick(work_settings, "bloggerWorkSelectMode") or "count").strip().lower()
+        work_count = _pos_int(_pick(work_settings, "bloggerWorkCount"), 10, 1, 200)
+        author_limit = min(200, max(work_count, video_max)) if work_mode == "days" else work_count
+        exclude_pinned = work_settings.get("bloggerExcludePinned") is not False
+        limit_label = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
+        log(ctx, f"读取博主主页作品：{target['value'][:80]}（最多 {author_limit} 条"
+                 + ("，排除置顶" if exclude_pinned else "")
+                 + f"，每条视频评论最多 {limit_label}）")
+        mc_res = mc.run_creator(ctx, [target["value"]], author_limit, comment_limit,
+                                work_settings,
+                                log=lambda m, l="normal": log(ctx, m, l),
+                                stop_check=ctx.stop.is_set,
+                                on_live_ingest=_mc_live_ingest,
+                                on_live_counts=_mc_live_counts,
+                                exclude_pinned=exclude_pinned)
+        if not mc_res.get("ok"):
+            _fail(ctx, f"博主主页采集失败：{mc_res.get('error') or '未知原因'}")
+            return stats
+        items = mc_res.get("items") or []
+        mc_comments = mc_res.get("comments")
+        stats["videos"] = len(items)
+        if mc_comments is not None:
+            ctx.stats["videos"] = base_videos + len(items)
+        log(ctx, f"博主主页找到 {len(items)} 条作品")
+        # 博主本身也是线索：把「谁在发」记下来
+        _record_mc_authors(items)
+        urls = [str(i.get("url") or "") for i in items if i.get("url")][:author_limit]
+        # 视频列表一拿到就推一次统计：实况大屏「已采视频」立即显示，不用等整轮结束
+        _evt(ctx, "stats", stats=dict(ctx.stats))
+        if not urls:
+            log(ctx, "博主主页没有读到作品", "warning")
+            return stats
+    elif target["type"] in ("recommend", "like"):
+        # 推荐页 / 喜欢列表：壳按入口读完视频列表，后面复用评论采集链路逐批读评论。
+        is_like = target["type"] == "like"
+        label = "喜欢列表" if is_like else "推荐页"
+        keyword = label
+        fsettings = filters or {}
+        log(ctx, f"读取{label}视频（最多 {video_max} 条）")
+        res = browser.execute({"type": "read-source-videos",
+                               "source": "like" if is_like else "recommend",
+                               "keyword": "", "limit": video_max},
                               db_path=ctx.db_path,
                               log=lambda m, l="normal": log(ctx, m, l),
                               stop_check=ctx.stop.is_set,
                               account_id=ctx.account_id, engine=ctx.engine)
         if not res.get("ok"):
-            _fail(ctx, f"博主主页读取失败：{res.get('error') or '未知原因'}")
+            _fail(ctx, f"{label}读取失败：{res.get('error') or '未知原因'}")
             return stats
-        items = res.get("items") or []
+        raw_items = [i for i in (res.get("items") or []) if isinstance(i, dict)
+                     and re.match(r"^https://www\.douyin\.com/video/\d{6,}",
+                                  str(i.get("url") or ""))]
+        if not is_like and str(fsettings.get("recommendFilterMode") or "").lower() == "persona" \
+                and raw_items:
+            # 「根据人设」：逐条视频交 AI 判断是否符合账号绑定人设（只筛视频，不判评论）
+            from app.execution import live_leadgen as _ll
+            payload = monitor_engine.persona_payload(ctx.db_path, fsettings, ctx.account_id)
+            kept_items: list[dict] = []
+            ai_down = False
+            for it in raw_items:
+                try:
+                    verdict = _ll.classify_intent(
+                        ctx.db_path, payload,
+                        {"nickname": "", "title": str(it.get("title") or ""),
+                         "description": str(it.get("description") or ""), "text": ""},
+                        video_only=True)
+                    matched = bool(verdict.get("matched"))
+                except Exception as exc:  # noqa: BLE001 研判不可用时不悄悄丢视频
+                    log(ctx, f"推荐视频人设筛选暂不可用（{type(exc).__name__}）：本轮保留全部视频", "warning")
+                    ai_down = True
+                    break
+                if matched:
+                    kept_items.append(it)
+                else:
+                    ctx.bump(filtered=1)
+            if ai_down:
+                kept_items = raw_items
+            skipped_persona = len(raw_items) - len(kept_items)
+            if skipped_persona:
+                log(ctx, f"推荐视频按人设筛掉 {skipped_persona} 条，保留 {len(kept_items)} 条")
+            raw_items = kept_items
+        items: list[dict] = []
+        for it in raw_items:
+            if it.get("isAd") is True:
+                ctx.bump(filtered=1)
+                continue
+            items.append(it)
+        if not items:
+            log(ctx, f"{label}没有读到可用视频"
+                     + (f"：{res.get('note')}" if res.get("note") else ""), "warning")
+            return stats
+        seen_ids = store.entity_seen_ids(ctx.db_path, ctx.task_id)
+        seen_urls: set[str] = set()
+        urls: list[str] = []
+        skipped_seen = 0
+        for it in items:
+            url = str(it.get("url") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            vid = _video_id_of(it, url)
+            if vid and vid in seen_ids:
+                skipped_seen += 1
+                continue
+            seen_urls.add(url)
+            urls.append(url)
+            if len(urls) >= video_max:
+                break
         stats["videos"] = len(items)
-        ctx.bump(videos=len(items))
-        urls = [str(i.get("url") or "") for i in items if i.get("url")][:video_max]
-        log(ctx, f"博主 {res.get('author') or target['value'][:40]} 最近 {len(items)} 条作品")
-    else:
+        ctx.bump(videos=len(items), video=len(urls))
+        _evt(ctx, "stats", stats=dict(ctx.stats))
+        for it in items:
+            author = str(it.get("author") or "").strip()
+            if not author:
+                continue
+            m_uid = re.search(r"/user/([A-Za-z0-9_-]{6,})", str(it.get("authorUrl") or ""))
+            lid = _lead_key(str(it.get("videoId") or ""), author, str(it.get("title") or ""))
+            created = store.insert_lead(
+                ctx.db_path, lead_id=lid, nickname=author,
+                comment=str(it.get("title") or "")[:300], keyword=keyword,
+                source="entity_author", task_id=ctx.task_id,
+                video_url=str(it.get("url") or ""), video=str(it.get("title") or ""),
+                video_id=str(it.get("videoId") or ""),
+                comment_user_id=m_uid.group(1) if m_uid else "",
+                account=acct_label, status="collected")
+            if created:
+                stats["leads"] += 1
+                ctx.bump(leads=1, author=1, collected=1)
+                _notify_leads_changed(ctx, 1, acct_label)
+        log(ctx, f"{label}读到 {len(items)} 条视频"
+                 + (f"，跳过已采过评论 {skipped_seen} 条" if skipped_seen else "")
+                 + (f"，本轮读评论 {len(urls)} 条" if urls else ""))
+        if not urls:
+            return stats
+    elif target["type"] == "user":
+        # 搜索用户：按关键词切用户 Tab 采用户卡片，结果作为「人」线索入库
+        keyword = target["value"]
+        fsettings = filters or {}
+        limit = _pos_int(_pick(fsettings, "userSearchLimit", "userLimit", "videoMax"),
+                         20, 1, 100)
+        log(ctx, f"搜索用户「{keyword}」（最多 {limit} 个）")
+        res = browser.execute({"type": "search-users", "keywords": [keyword], "limit": limit},
+                              db_path=ctx.db_path,
+                              log=lambda m, l="normal": log(ctx, m, l),
+                              stop_check=ctx.stop.is_set,
+                              account_id=ctx.account_id, engine=ctx.engine)
+        if not res.get("ok"):
+            _fail(ctx, f"搜索用户「{keyword}」失败：{res.get('error') or '未知原因'}")
+            return stats
+        items = [i for i in (res.get("items") or []) if isinstance(i, dict) and i.get("nickname")]
+        fan_want = str(_pick(fsettings, "userFanCount") or "0").strip()
+        inserted = 0
+        for it in items[:limit]:
+            if fan_want not in ("", "0"):
+                tier = _fan_tier(_parse_fans(it.get("followers")))
+                if tier is not None and tier != fan_want:
+                    ctx.bump(filtered=1)
+                    continue
+            created = _entity_profile_lead(
+                ctx, acct_label, nick=str(it.get("nickname") or ""),
+                sec_uid=str(it.get("secUid") or ""),
+                comment=str(it.get("signature") or it.get("uniqueId") or ""),
+                keyword=keyword, source="entity_user")
+            if created:
+                inserted += 1
+        stats["leads"] += inserted
+        ctx.bump(user=inserted, leads=inserted, collected=inserted)
+        if inserted:
+            _notify_leads_changed(ctx, inserted, acct_label)
+        log(ctx, f"搜索用户「{keyword}」读到 {len(items)} 个用户，新增线索 {inserted} 条"
+                 + (f"（{res.get('note')}）" if res.get("note") else ""))
+        return stats
+    elif target["type"] in ("following", "mutual"):
+        # 关注列表 / 相互关注：读当前账号关注弹层，结果写入线索库「采集主页」
+        mutual_only = target["type"] == "mutual"
+        label = "相互关注" if mutual_only else "关注列表"
+        fsettings = filters or {}
+        limit = _pos_int(_pick(fsettings, "followingLimit", "followLimit"), 200, 1, 500)
+        log(ctx, f"读取当前账号{label}（最多 {limit} 个）")
+        res = browser.execute({"type": "read-following", "limit": limit,
+                               "mutualOnly": mutual_only},
+                              db_path=ctx.db_path,
+                              log=lambda m, l="normal": log(ctx, m, l),
+                              stop_check=ctx.stop.is_set,
+                              account_id=ctx.account_id, engine=ctx.engine)
+        if not res.get("ok"):
+            _fail(ctx, f"{label}读取失败：{res.get('error') or '未知原因'}")
+            return stats
+        items = [i for i in (res.get("items") or []) if isinstance(i, dict) and i.get("nickname")]
+        if mutual_only:
+            items = [i for i in items if i.get("mutual") is True]
+        items = items[:limit]
+        source = "entity_mutual" if mutual_only else "entity_following"
+        inserted = 0
+        for it in items:
+            created = _entity_profile_lead(
+                ctx, acct_label, nick=str(it.get("nickname") or ""),
+                sec_uid=str(it.get("secUid") or ""),
+                comment=str(it.get("signature") or ""),
+                keyword=label, source=source,
+                key=(str(it.get("secUid") or "") if mutual_only else ""))
+            if created:
+                inserted += 1
+        stats["leads"] += inserted
+        ctx.bump(**({"mutual": inserted} if mutual_only else {"following": inserted}),
+                 leads=inserted, collected=inserted)
+        if inserted:
+            _notify_leads_changed(ctx, inserted, acct_label)
+        log(ctx, f"{label}读到 {len(items)} 个用户，新增线索 {inserted} 条"
+                 + (f"（{res.get('note')}）" if res.get("note") else ""))
+        return stats
+    elif target["type"] == "group_members":
+        # 群成员：指定群名，或自动读会话列表找前 N 个/全部群聊
+        fsettings = filters or {}
+        mode = str(_pick(fsettings, "groupSelectionMode") or "names").strip().lower()
+        names = monitor_engine.group_targets(fsettings)
+        if mode == "auto":
+            log(ctx, "自动查找群聊：读取消息页会话列表…")
+            gl = browser.execute({"type": "read-group-list", "scrollScreens": 8},
+                                 db_path=ctx.db_path,
+                                 log=lambda m, l="normal": log(ctx, m, l),
+                                 stop_check=ctx.stop.is_set,
+                                 account_id=ctx.account_id, engine=ctx.engine)
+            if not gl.get("ok"):
+                _fail(ctx, f"读取群聊列表失败：{gl.get('error') or '未知原因'}")
+                return stats
+            found = [str(g.get("name") or "").strip() for g in (gl.get("groups") or [])
+                     if isinstance(g, dict)]
+            found = [n for n in dict.fromkeys(found) if n]
+            try:
+                from app.runtime import group_list as _group_list
+                _group_list.save(ctx.db_path, ctx.account_id, found)
+            except Exception:  # noqa: BLE001 缓存写失败不影响本次采集
+                pass
+            count = _int(_pick(fsettings, "groupCount"), 0, 0, 1000)
+            names = found if count <= 0 else found[:count]
+            if not names:
+                log(ctx, "没有在消息页找到群聊：确认账号已加入群聊且会话列表已渲染", "warning")
+                return stats
+            log(ctx, f"会话列表共找到 {len(found)} 个群聊"
+                     + (f"，按配置取前 {len(names)} 个" if count > 0 else "，采集全部")
+                     + "：" + "、".join(names[:6]) + ("…" if len(names) > 6 else ""))
+        elif not names:
+            log(ctx, "群成员采集未配置群聊名称：请填写群聊名称，或把群聊范围切到「自动查找群聊」", "warning")
+            return stats
+        names = names[:20]
+        if mode != "auto":
+            log(ctx, f"读取 {len(names)} 个群的成员：{'、'.join(names[:6])}")
+        res = browser.execute({"type": "read-group-members", "groupNames": names},
+                              db_path=ctx.db_path,
+                              log=lambda m, l="normal": log(ctx, m, l),
+                              stop_check=ctx.stop.is_set,
+                              account_id=ctx.account_id, engine=ctx.engine)
+        if not res.get("ok"):
+            _fail(ctx, f"群成员读取失败：{res.get('error') or '未知原因'}")
+            return stats
+        exclude_owner = fsettings.get("excludeGroupOwner") is True
+        exclude_admins = fsettings.get("excludeGroupAdmins") is True
+        inserted = 0
+        read_members = 0
+        for g in res.get("groups") or []:
+            gname = str(g.get("name") or "")
+            if not g.get("found"):
+                log(ctx, f"群「{gname}」未找到：请确认账号已加入该群（群名需与消息页一致）", "warning")
+                continue
+            members = g.get("members") or []
+            kept = 0
+            for m in members:
+                role = str(m.get("role") or "member")
+                if exclude_owner and role == "owner":
+                    continue
+                if exclude_admins and role in ("owner", "admin"):
+                    continue
+                nick = str(m.get("nickname") or "").strip()
+                if not nick:
+                    continue
+                kept += 1
+                role_label = {"owner": "群主", "admin": "管理员"}.get(role, "成员")
+                created = _entity_profile_lead(
+                    ctx, acct_label, nick=nick,
+                    comment=f"群成员（{gname}·{role_label}）", keyword=gname,
+                    source="entity_group", key=f"{gname}:{nick}")
+                if created:
+                    inserted += 1
+            read_members += kept
+            log(ctx, f"群「{gname}」：{len(members)} 名成员，过滤后 {kept} 名"
+                     + ("（已排除群主/管理员）" if (exclude_owner or exclude_admins) else ""))
+        stats["leads"] += inserted
+        ctx.bump(group_members=inserted, leads=inserted, collected=inserted)
+        if inserted:
+            _notify_leads_changed(ctx, inserted, acct_label)
+        log(ctx, f"群成员共读到 {read_members} 人，新增线索 {inserted} 条")
+        return stats
+    elif target["type"] == "live":
+        live_urls = _entity_live_urls(filters or {})
+        if not live_urls:
+            log(ctx, "直播间采集没有可解析的直播链接：请粘贴直播间链接或分享文案", "warning")
+            return stats
+        part = _entity_live_pass(ctx, filters or {}, live_urls, acct_label)
+        stats["leads"] += int(part.get("leads") or 0)
+        return stats
+    elif target["type"] == "video":
+        # 指定视频：MediaCrawler detail 模式（按视频链接/ID 读详情 + 评论），
+        # 不再让壳逐条打开视频页读评论。
+        from app.runtime import mediacrawler_engine as mc
+
         urls = [target["value"]]
         # A video selected from a previous keyword search retains that proven
         # origin. Hidden keyword fields in the new form are never provenance.
@@ -628,6 +1351,29 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
                 keyword = origins[0][0]
         except sqlite3.Error:
             pass
+        limit_label = "滚到底" if comment_limit >= 10000 else f"{comment_limit} 条"
+        log(ctx, f"读取指定视频：{target['value'][:80]}（每条视频评论最多 {limit_label}）")
+        mc_res = mc.run_detail(ctx, urls, comment_limit, filters or {},
+                               log=lambda m, l="normal": log(ctx, m, l),
+                               stop_check=ctx.stop.is_set,
+                               on_live_ingest=_mc_live_ingest,
+                               on_live_counts=_mc_live_counts)
+        if not mc_res.get("ok"):
+            _fail(ctx, f"指定视频采集失败：{mc_res.get('error') or '未知原因'}")
+            return stats
+        items = mc_res.get("items") or []
+        mc_comments = mc_res.get("comments")
+        stats["videos"] = len(items)
+        if mc_comments is not None:
+            ctx.stats["videos"] = base_videos + len(items)
+        log(ctx, f"指定视频读取到 {len(items)} 条视频信息")
+        # 视频详情为 0 但评论已采到（如图文笔记详情接口不返回）不算空跑；
+        # 只有视频和评论都为空，才说明链接没解析出任何目标，不能当「正常完成」。
+        if not items and not mc_comments:
+            _fail(ctx, "指定视频未解析出有效视频信息（链接可能无效、格式不受支持或作品已下架），"
+                       "请改用视频直链 /video/<id> 或纯视频 ID")
+        _record_mc_authors(items)
+        _evt(ctx, "stats", stats=dict(ctx.stats))
 
     if not urls:
         return stats
@@ -638,6 +1384,7 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
     # 现在按视频逐条下发：perVideoLimit 控制每条视频的评论上限，总量按视频数放大；
     # 壳端按 12 条一批处理，这里每批 6 条分批下发，单批失败不影响其余视频。
     expand_sub = (filters or {}).get("expandSubComments") is True
+    filters = filters or {}
     comments: list[dict] = list(mc_comments or [])
     read_urls: list[str] = list(urls) if mc_comments is not None else []
     if mc_comments is not None and read_urls:
@@ -645,9 +1392,108 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
         # 下次同任务搜索时「还未看过」才能跳过这些已采过评论的视频。
         seen_now = [_video_id_of(None, u) for u in read_urls]
         store.entity_seen_mark(ctx.db_path, ctx.task_id, [v for v in seen_now if v])
+
+    def accepted(c):
+        text, name = str(c.get("text") or ""), str(c.get("nickname") or "")
+        include = _str_list(filters.get("commentIncludeKeywords"))
+        exclude = _str_list(filters.get("commentExcludeKeywords"))
+        names = _str_list(filters.get("commentIncludeNicknames"))
+        excluded_names = _str_list(filters.get("commentExcludeNicknames"))
+        return ((not include or any(x in text for x in include)) and
+                not any(x in text for x in exclude) and
+                (not names or any(fnmatch.fnmatchcase(name, x) for x in names)) and
+                not any(fnmatch.fnmatchcase(name, x) for x in excluded_names))
+
+    # 浏览器链路（指定视频/博主/推荐/喜欢列表）不再等全部视频读完才入库：
+    # 以前一条 read-comments 要吞下 4 条视频（约 80-90s）才回传，期间日志只有
+    # 「已下发指令…等待壳回传」，读完才蹦一行「入库：新增 N 条」，大屏「已采集」
+    # 也不动 —— 用户看到的就是「不像关键词采集那样实时」。现在逐条视频下发，
+    # 每读完一条就把评论实时写库、推计数，并像关键词采集那样逐条打评论日志。
+    # 注意：live_ingested 已在前面初始化，关键词链路（MediaCrawler）会往里累计。
+    live_dupe = 0
+    announced: set[str] = set()
+    high_n = 0
+    milestone = 0
+    videos_with_comments: set[str] = set()
+
+    def _announce_comment(c: dict) -> None:
+        """把读到的评论逐条写进任务日志；启用意向研判时按研判结论输出。"""
+        nonlocal high_n, milestone
+        text = str(c.get("text") or "").strip()
+        if not text:
+            return
+        key = str(c.get("commentId") or "") or f"{c.get('nickname') or ''}|{text}"
+        if key in announced:
+            return
+        announced.add(key)
+        judged = c.get("intentMatched") is not None
+        if judged:
+            level = str(c.get("intentLevel") or "C")
+            score = ({"S": 90, "A": 80, "B": 60, "C": 20}.get(level, 20)
+                     if c.get("intentMatched") else 20)
+            detail = f"{score} 分 · {level} 级"
+            matched = bool(c.get("intentMatched"))
+            reason = str(c.get("intentReason") or "")
+        else:
+            score, level, category = 0, "C", ""
+            try:
+                fields = collector.intent_fields(text)
+                score = int(fields.get("score") or 0)
+                level = str(fields.get("intent_level") or "C")
+                category = str(fields.get("intent_category") or "")
+            except Exception:  # noqa: BLE001 意向度算不出不影响日志
+                pass
+            detail = f"{score} 分 · {level} 级" + (f" · {category}" if category else "")
+            matched = score >= 75
+            reason = ""
+        if score >= 75:
+            high_n += 1
+        shown = text if len(text) <= 44 else text[:44] + "…"
+        nick = str(c.get("nickname") or "未知用户")
+        suffix = (f" → {'命中' if matched else '未命中'}（{reason}）" if judged else "")
+        log(ctx, f"评论 @{nick}（意向度 {detail}）：{shown}{suffix}",
+            "success" if matched else "normal")
+        if len(announced) >= milestone + 10:
+            milestone = (len(announced) // 10) * 10
+            log(ctx, f"采集进度：已采评论 {len(announced)} 条（高意向 {high_n} 条，"
+                     f"覆盖视频 {len(videos_with_comments)} 条）")
+
+    def _live_ingest_batch(batch: list[dict]) -> None:
+        """一条视频的评论到手就立即入库/更新计数（线索库与实况大屏即时刷新）。"""
+        nonlocal live_ingested, live_dupe
+        if not batch:
+            return
+        eligible = [c for c in batch if accepted(c)]
+        dropped = len(batch) - len(eligible)
+        if dropped:
+            ctx.bump(filtered=dropped)
+        _judge_batch(eligible)
+        for c in batch:
+            seen_vid = str(c.get("videoId") or c.get("videoUrl") or "")
+            if seen_vid:
+                videos_with_comments.add(seen_vid)
+            _announce_comment(c)
+        if remaining:
+            eligible = eligible[: max(0, remaining - live_ingested)]
+        if not eligible:
+            return
+        ing = collector.ingest_comments(ctx.db_path, eligible, keyword or "线索采集",
+                                        task_id=ctx.task_id, account=acct_label)
+        _annotate_batch(eligible)
+        ins, dup = int(ing.get("inserted") or 0), int(ing.get("duplicated") or 0)
+        live_ingested += ins
+        live_dupe += dup
+        stats["leads"] += ins
+        ctx.bump(leads=ins, duplicated=dup)
+        if ins:
+            _evt(ctx, "stats", stats=dict(ctx.stats))
+            _notify_leads_changed(ctx, ins, acct_label)
+
     failed_batches = 0
     first_error = ""
-    chunks = [] if mc_comments is not None else [urls[i:i + 4] for i in range(0, len(urls), 4)]
+    # 逐条视频下发（每条一条 read-comments）：单条读完立刻回传 → 实时日志/入库，
+    # 也让单条失败只影响它自己。
+    chunks = [] if mc_comments is not None else [[u] for u in urls]
     for chunk in chunks:
         if ctx.stop.is_set():
             break
@@ -672,46 +1518,44 @@ def _entity_target(ctx: Ctx, target: dict, video_max: int, comment_limit: int,
         # 读过的视频记入去重表：哪怕这条 0 条评论，下次也不再重复消耗。
         store.entity_seen_mark(ctx.db_path, ctx.task_id,
                                [_video_id_of(None, u) for u in chunk if _video_id_of(None, u)])
-        if not batch:
-            log(ctx, f"这批 {len(chunk)} 条视频没读到评论：{res.get('note') or '评论区为空'}", "warning")
+        if batch:
+            _live_ingest_batch(batch)
+            # 实况大屏的「已采视频 / 已采评论」随每条视频读完即时增长
+            ctx.stats["comments"] = base_comments + len(comments)
+            _evt(ctx, "stats", stats=dict(ctx.stats))
+        else:
+            log(ctx, f"这条视频没读到评论：{res.get('note') or '评论区为空'}", "warning")
     if failed_batches and not read_urls:
         return stats
     stats["comments"] = len(comments)
-    if mc_comments is not None:
-        ctx.stats["comments"] = base_comments + len(comments)
-    else:
-        ctx.bump(comments=len(comments))
+    ctx.stats["comments"] = base_comments + len(comments)
     if not comments:
         return stats
 
-    filters = filters or {}
-    def accepted(c):
-        text, name = str(c.get("text") or ""), str(c.get("nickname") or "")
-        include = _str_list(filters.get("commentIncludeKeywords"))
-        exclude = _str_list(filters.get("commentExcludeKeywords"))
-        names = _str_list(filters.get("commentIncludeNicknames"))
-        excluded_names = _str_list(filters.get("commentExcludeNicknames"))
-        return ((not include or any(x in text for x in include)) and
-                not any(x in text for x in exclude) and
-                (not names or any(fnmatch.fnmatchcase(name, x) for x in names)) and
-                not any(fnmatch.fnmatchcase(name, x) for x in excluded_names))
-    eligible = [c for c in comments if accepted(c)]
-    ctx.bump(filtered=len(comments)-len(eligible))
-    comments = eligible[:remaining] if remaining else eligible
-    ingest = collector.ingest_comments(ctx.db_path, comments, keyword or "线索采集",
-                                       task_id=ctx.task_id, account=acct_label)
-    live_n = int(live_ingested)
-    dupe_final = max(0, int(ingest["duplicated"]) - live_n)
-    stats["leads"] += int(ingest["inserted"]) + live_n
-    ctx.bump(leads=ingest["inserted"], duplicated=dupe_final)
-    if int(ingest["inserted"]):
-        _notify_leads_changed(ctx, int(ingest["inserted"]), acct_label)
-    if live_n:
-        log(ctx, f"入库：新增 {int(ingest['inserted']) + live_n} 条"
-                 f"（采集中实时入库 {live_n} 条，收尾补入 {ingest['inserted']} 条），"
-                 f"重复跳过 {dupe_final} 条")
+    if mc_comments is not None:
+        # MediaCrawler 关键词链路：引擎已实时入库一部分，其余在这里收尾补入。
+        eligible = [c for c in comments if accepted(c)]
+        ctx.bump(filtered=len(comments)-len(eligible))
+        comments = eligible[:remaining] if remaining else eligible
+        _judge_batch(comments)
+        ingest = collector.ingest_comments(ctx.db_path, comments, keyword or "线索采集",
+                                           task_id=ctx.task_id, account=acct_label)
+        _annotate_batch(comments)
+        live_n = int(live_ingested)
+        dupe_final = max(0, int(ingest["duplicated"]) - live_n)
+        stats["leads"] += int(ingest["inserted"]) + live_n
+        ctx.bump(leads=ingest["inserted"], duplicated=dupe_final)
+        if int(ingest["inserted"]):
+            _notify_leads_changed(ctx, int(ingest["inserted"]), acct_label)
+        if live_n:
+            log(ctx, f"入库：新增 {int(ingest['inserted']) + live_n} 条"
+                     f"（采集中实时入库 {live_n} 条，收尾补入 {ingest['inserted']} 条），"
+                     f"重复跳过 {dupe_final} 条")
+        else:
+            log(ctx, f"入库：新增 {ingest['inserted']} 条，重复跳过 {ingest['duplicated']} 条")
     else:
-        log(ctx, f"入库：新增 {ingest['inserted']} 条，重复跳过 {ingest['duplicated']} 条")
+        # 浏览器链路：循环里已逐条实时入库，这里只汇总
+        log(ctx, f"入库：新增 {live_ingested} 条，重复跳过 {live_dupe} 条")
 
     for c in comments:
         if ctx.stop.is_set():

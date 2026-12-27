@@ -27,6 +27,8 @@ TIMEOUTS = {
     "search-videos": 180.0,
     "recommend-scan": 300.0,   # 推荐页逐屏翻流找「评论数<200」的视频，逐屏有等待
     "read-source-videos": 240.0,
+    "search-users": 240.0,
+    "read-following": 240.0,
     # 人式翻阅（滚一段停一下、每三屏多停、再分段上翻）之后单条视频约 30s；
     # 一次读 6 条就 3 分钟，原来 300s 会在末尾被截断成「读不到」，这里放宽到 600s。
     "read-comments": 600.0,
