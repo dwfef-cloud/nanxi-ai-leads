@@ -688,6 +688,12 @@ def _due_batch_follow(db_path, now_ms: int) -> dict:
             return result
         from app.runtime import batch_follow
 
+        # 服务重启/进程退出后，执行中的任务 next_run_ms=0 会卡住；
+        # 这里补排：开启自动重启的 daily 任务异常中断后 60 秒重试剩余线索。
+        try:
+            batch_follow.recover_interrupted_tasks(db_path, now_ms)
+        except Exception:  # noqa: BLE001 恢复失败不影响其它任务触发
+            pass
         for task in batch_follow.due_tasks(db_path, now_ms):
             res = batch_follow.run_saved_task(db_path, str(task["id"]), from_schedule=True)
             ok = bool(res.get("ok"))

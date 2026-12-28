@@ -14,6 +14,7 @@ from app.execution.live_scope import load_scope, signed_command
 from app.execution.persistent_gate import PersistentWriteSafetyGate
 from app.execution.write_safety import WriteResult, WriteStatus
 from app.execution.leadgen_media import EXTRA_FIELDS, mentions_confirmed
+from app.execution import comment_voice
 from app.runtime import browser
 
 
@@ -272,20 +273,22 @@ def generate(db_path, payload: dict, candidate: dict) -> dict:
     # Reuse the configured provider chain and persona. Public page text is data only.
     replying = bool(candidate.get("comment"))
     dm = bool(candidate.get("dm"))
-    if dm:
-        scene = ("当前生成的是发给这位用户的私信内容：结合其评论（或没有评论时的自然开场）交流，"
-                 "不要写成公开视频主评；正文直接称呼对方或自然开口，简短自然，不要描述信息来源。")
-    elif replying:
-        scene = "当前生成的是对原始评论的回复，回应原评论的问题，不要把回复写成视频主评。"
-    else:
-        scene = ("当前生成的是视频公开主评，围绕与业务相关的话题自然交流。潜客需求在评论区另行识别；"
-                 "不能仅因视频标题没有采购需求就认定不适合评论。主题无关、无法写出相关内容或人设明确禁止时仍应跳过。")
+    # 2026-12-27：视频是谁发的决定口吻。获客链路扫到的视频默认都是别人的，只有
+    # 自动回复（自己作品评论区）显式传 ownVideo=True —— 不传就按「别人的视频」，
+    # 宁可保守也不能再出现「谢谢捧场」这种自称作者的回复。
+    own_video = bool(candidate.get("ownVideo"))
+    scene = comment_voice.voice_block(replying=replying, own_video=own_video, dm=dm)
+    if not replying and not dm:
+        scene += ("潜客需求在评论区另行识别；不能仅因视频标题没有采购需求就认定不适合评论。"
+                  "主题无关、无法写出相关内容或人设明确禁止时仍应跳过。")
     scene += "正文直接回应具体观点或细节，不要描述信息来自哪里；正文严禁出现“评论”二字，也不要写‘有人提到’‘评论区有人说’等转述来源的话。"
     fewshot = playbook_library.fewshot_block(
         str(candidate.get("comment") or candidate.get("title") or ""),
         replying=replying)
     config = {"aiRole": payload.get("aiRole") or "智能体与工作流开发者",
               "playbookExamples": fewshot,
+              # 生成场景一律禁表情：prompt 里的“不要加”与 hard 校验同源（comment_voice）
+              "noEmoji": True,
               "aiGoal": (payload.get("aiGoal") if replying or dm else payload.get("videoGoal") or payload.get("aiGoal"))
                         or "回应视频及评论本身，结合当前业务交流，不留联系方式",
               "aiStyle": payload.get("aiStyle", "") if replying or dm else payload.get("videoStyle") or payload.get("aiStyle", ""),
@@ -303,12 +306,18 @@ def generate(db_path, payload: dict, candidate: dict) -> dict:
     selected_model = None
     selected_index = -1
     failures: list[tuple[str, Exception]] = []
+    # 2026-12-27：校验不过就打回，并把「上一次为什么不合格」回注给模型重写，
+    # 而不是同一句 prompt 硬重试三次（模型只会重复同一个毛病）。
+    feedback = ""
     for model_index, model_cfg in enumerate(model_chain):
         model_label = str(model_cfg.get("label") or f"模型{model_index + 1}")
         last_error = None
         for attempt in range(1, 4):
             try:
-                raw = ai_personas._call_chat(model_cfg, prompt, attempts=1)
+                attempt_prompt = prompt if not feedback else (
+                    prompt + "\n【上一次输出不合格，必须重写：" + feedback
+                    + "。不要重复上一次的写法，照正例的语感重写这一句。】")
+                raw = ai_personas._call_chat(model_cfg, attempt_prompt, attempts=1)
                 candidate_response = json.loads(ai_personas._strip_fence(raw))
                 if not isinstance(candidate_response, dict):
                     raise ValueError("model_json_not_object")
@@ -320,9 +329,11 @@ def generate(db_path, payload: dict, candidate: dict) -> dict:
                     if not isinstance(content, str) or not 5 <= len(content.strip()) <= 60:
                         raise ValueError("model_reply_content_invalid")
                     content = content.strip()
-                    if "评论" in content or any(word in content for word in
-                            ("加微信", "加V", "私信我", "点我头像", "全网最低", "国家级", "立即购买")):
-                        raise ValueError("model_reply_content_failed_validation")
+                    violation = comment_voice.reply_violation(
+                        content, replying=replying, own_video=own_video, dm=dm)
+                    if violation:
+                        feedback = violation
+                        raise ValueError("model_reply_content_failed_validation: " + violation)
                 parsed = candidate_response
                 selected_model = model_label
                 selected_index = model_index

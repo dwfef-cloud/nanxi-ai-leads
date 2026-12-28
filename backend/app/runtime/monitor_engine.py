@@ -28,6 +28,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
+from app.execution import douyin_emoji
+
 # 页面动作名 ↔ 配置里的开关名
 ACTION_TYPES = ("like-comment", "reply-comment", "follow-user", "send-dm",
                 "post-comment", "share-profile")
@@ -326,7 +328,9 @@ def persona_payload(db_path, cfg: dict, account_id: str) -> dict:
 # --------------------------------------------------------------------------
 # 文案
 # --------------------------------------------------------------------------
-RANDOM_SUFFIX = ("", " 哈", "～", " 呢", " 呀", " 吧")
+# 2026-12-27：随机尾缀改用抖音原生表情文字码（[赞] [捂脸] …）+ 语气词轮换，
+# 不再固定三个通用 emoji；开关仍是页面「添加随机表情」。
+RANDOM_SUFFIX = douyin_emoji.COMMENT_SUFFIXES
 
 
 def _fill(template: str, *, nickname: str, text: str) -> str:
@@ -338,7 +342,7 @@ def _fill(template: str, *, nickname: str, text: str) -> str:
 def _suffix(text: str, enabled: bool) -> str:
     if not enabled or not text:
         return text
-    return text + random.choice(RANDOM_SUFFIX)
+    return text + douyin_emoji.comment_suffix()
 
 
 def reply_text(db_path, cfg: dict, account_id: str, comment: dict) -> dict:
@@ -360,7 +364,9 @@ def reply_text(db_path, cfg: dict, account_id: str, comment: dict) -> dict:
     try:
         result = generate(db_path, persona_payload(db_path, cfg, account_id), {
             "nickname": nickname, "comment": text,
-            "title": str(comment.get("caption") or comment.get("videoTitle") or "")[:300]})
+            "title": str(comment.get("caption") or comment.get("videoTitle") or "")[:300],
+            # 自动回复只处理自己作品下的评论：唯一的「作者本人」场景，显式声明。
+            "ownVideo": True})
     except GenerationError as exc:
         return {"ok": False, "code": "ai_failed", "reason": str(exc)}
     if not result.get("ok"):

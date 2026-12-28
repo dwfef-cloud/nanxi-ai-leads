@@ -46,6 +46,15 @@ def isolated(tmp_path, monkeypatch):
             return {"ok": True, "item": {"title": "指定视频教程"}}
         if command["type"] == "read-comments":
             return {"ok": True, "comments": comments}
+        if command["type"] == "inspect-profile":
+            return {"ok": True, "item": {"userId": command.get("recipientId"), "nickname": "",
+                                         "gender": None, "age": None, "private": False}}
+        if command["type"] == "read-author-works":
+            author = (command.get("authorUrls") or [""])[0]
+            digits = "".join(ch for ch in author if ch.isdigit()) or "0"
+            return {"ok": True, "items": [{"url": "https://www.douyin.com/video/7400000000000000"
+                                                  + digits[-2:].zfill(2),
+                                           "title": "主页作品", "pinned": False}]}
         pytest.fail("planning dispatched a write: " + command["type"])
     monkeypatch.setattr(browser, "status", lambda _: {"engine": "shell"})
     monkeypatch.setattr(browser, "execute", read)
@@ -319,8 +328,10 @@ def test_templates_select_one_line_and_expand_nickname(isolated, monkeypatch):
     monkeypatch.setattr(cfg.random, "choice", lambda choices: choices[-1])
     result = flow.preview(db, {**payload, "enableVideoComment": False, "enableDM": True, "dmLimit": 1,
                               "dmContent": "第一条有效模板正文\n{nickname}，你好，可以交流工作流。"})
-    assert len(result["actions"]) == 1
-    assert result["actions"][0]["text"] == "用户0，你好，可以交流工作流。"
+    # 发私信前会先安排一项对其主页作品的点赞（前置互动），再发私信。
+    assert [a["type"] for a in result["actions"]] == ["like-video", "send-dm"]
+    dm = next(a for a in result["actions"] if a["type"] == "send-dm")
+    assert dm["text"] == "用户0，你好，可以交流工作流。"
 
 
 def test_pause_and_stop_interrupt_delay_and_never_send(isolated, tmp_path, monkeypatch):
@@ -407,8 +418,14 @@ def test_private_recipient_is_unique_across_videos_and_keywords(isolated):
     db, payload, _, comments = isolated
     selected = flow.preview(db, {**payload, "enableVideoComment": False, "enableDM": True,
         "keywords": "工作流、智能体", "dmLimit": 10, "dmLimitMin": 10, "dmLimitMax": 10})
-    assert len(selected["actions"]) == len(comments)
-    assert len({a["recipientId"] for a in selected["actions"]}) == len(comments)
+    dms = [a for a in selected["actions"] if a["type"] == "send-dm"]
+    assert len(dms) == len(comments)
+    assert len({a["recipientId"] for a in dms}) == len(comments)
+    # 每条私信前都已经安排了针对同一用户主页作品的点赞前置互动
+    for dm in dms:
+        index = selected["actions"].index(dm)
+        assert any(p["type"] == "like-video" and p.get("prereqFor") == dm["recipientId"]
+                   for p in selected["actions"][:index])
 
 
 def test_plan_over_24_hours_fails_before_confirmation(isolated):

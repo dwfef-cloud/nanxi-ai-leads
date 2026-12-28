@@ -48,11 +48,15 @@ export async function refreshLiveDashboard() {
   return inFlight;
 }
 
-export async function focusLiveTask(payload = {}) {
+export async function focusLiveTask(payload = {}, options = {}) {
   if (!payload.accountId) return;
   liveDashboard.focus = {...payload, requestedAt: Date.now()};
   await refreshLiveDashboard();
-  useStore().activeKey = "dashboard";
+  const store = useStore();
+  // 后台任务（自动回复/监控/采集启动）只刷新状态，不再把界面强行切到实况大屏弹窗口；
+  // 用户本来就在大屏时仍按原逻辑定位卡片与画面。
+  if (options.navigate === false && store.activeKey !== "dashboard") return;
+  store.activeKey = "dashboard";
   window.dispatchEvent(new CustomEvent("live-dashboard-focus", {detail: liveDashboard.focus}));
 }
 
@@ -111,7 +115,7 @@ export async function stopLiveTask(card) {
 export function installLiveDashboard() {
   if (installed || !window.__LIVE_BRIDGE__ || !window.ipcRenderer?.on) return;
   installed = true;
-  window.ipcRenderer.on("live-dashboard-focus", (_event, payload) => { void focusLiveTask(payload); });
+  window.ipcRenderer.on("live-dashboard-focus", (_event, payload) => { void focusLiveTask(payload, {navigate: false}); });
   window.ipcRenderer.on("live-dashboard-phase", (_event, payload) => {
     if (!payload?.runId || !payload.phase) return;
     phases.set(cardKeyOf(payload.runId, payload.accountId), payload.phase);

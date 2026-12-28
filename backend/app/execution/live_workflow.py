@@ -351,7 +351,7 @@ def _watch(ctx, action, seconds, next_action="继续浏览当前视频"):
 def run_reviewed(ctx, scope):
     """Execute only the approved list, within both total and per-action limits."""
     from app.api import task_runner as runner
-    from app.execution.live_leadgen import perform
+    from app.execution.live_leadgen import perform, evidence
     status, message, reason = "failed", "任务未完成", "action_failed"
     actions, completed = scope.get("reviewedActions"), 0
     try:
@@ -376,6 +376,19 @@ def run_reviewed(ctx, scope):
         attempted = 0
         next_interaction_due = None
         comment_write_cooldown_until = None
+        # 发私信前必须先关注该用户，或对其主页作品点赞/收藏/评论；只有真实成功
+        # 过其中一项的目标才允许发私信（2026-12-28 用户要求）。
+        dm_ready = set()
+
+        def mark_dm_ready(action):
+            if action.get("profileTarget") == "1" and action["type"] in {"like-video", "favorite-video", "post-comment"}:
+                uid = str(action.get("prereqFor") or "")
+                if uid:
+                    dm_ready.add(uid)
+            elif action["type"] == "follow-user":
+                uid = str(action.get("recipientId") or "")
+                if uid:
+                    dm_ready.add(uid)
 
         def wait_for_interaction():
             if next_interaction_due is None:
@@ -406,6 +419,23 @@ def run_reviewed(ctx, scope):
                            actions, completed, "running")
                 runner._emit_task(ctx, "stats", stats=dict(ctx.stats))
                 continue
+            if action["type"] == "send-dm":
+                uid = str(action.get("recipientId") or "")
+                if uid not in dm_ready:
+                    ctx.stats["skipped"] += 1
+                    completed = index + 1
+                    ctx.stats["remaining"] = len(actions) - completed
+                    runner._log(ctx, "发私信前需先关注或对其作品点赞/收藏/评论；前置互动未成功，已跳过私信", "warning")
+                    evidence(ctx.db_path, ctx.leadgen_id, action="send-dm",
+                             keyword=action.get("keyword", ""), title=action.get("title", ""),
+                             url=action.get("videoUrl", ""), text=action.get("text", ""),
+                             status="skipped", code="dm_prereq_missing", account_id=ctx.account_id,
+                             run_id=ctx.task_id, recipient_id=uid,
+                             author=action.get("commentAuthor", ""))
+                    checkpoint(ctx.db_path, scope["scopeId"], ctx.account_id, ctx.leadgen_id,
+                               actions, completed, "running")
+                    runner._emit_task(ctx, "stats", stats=dict(ctx.stats))
+                    continue
             if scope.get("expiresAt", 0) <= time.time():
                 raise ValueError("确认清单已过期，请重新核对剩余目标；不会继续发送")
             # 入口是「关注流 / 推荐流 / 喜欢列表 / 话题页」时，关键词那一套核验不成立：
@@ -427,7 +457,8 @@ def run_reviewed(ctx, scope):
                     and action["keyword"] != "指定视频" and action["keyword"] not in searched):
                 runner._action(ctx, "重新核对关键词视频：" + action["keyword"])
                 found = browser.execute({"type": "search-videos", "keyword": action["keyword"],
-                                         "limit": config["videoMax"], "runId": ctx.task_id},
+                                         "limit": config["videoMax"], "runId": ctx.task_id,
+                                         "searchFormat": config.get("searchFormat", "0")},
                                         db_path=ctx.db_path, account_id=ctx.account_id,
                                         engine="shell", stop_check=ctx.stop.is_set)
                 if ctx.stop.is_set():
@@ -502,6 +533,7 @@ def run_reviewed(ctx, scope):
             runner._log(ctx, f"{action['type']}：{result.get('status', 'uncertain')} · {result.get('error') or result.get('code', '')}")
             runner._log(ctx, f"下一次互动间隔 {interaction_gap} 秒")
             if result.get("ok") is True and result.get("status") == "sent_ok":
+                mark_dm_ready(action)
                 field = {"post-comment": "videoComments", "reply-comment": "replies", "send-dm": "dms",
                          "like-comment": "likes", "like-video": "mainVideoLikes",
                          "favorite-video": "mainVideoFavorites", "follow-user": "follows",

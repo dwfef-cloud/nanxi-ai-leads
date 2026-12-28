@@ -514,6 +514,9 @@ def auth_overlay() -> dict:
                 "planType": als_label,
                 "type": f"商业授权（{als_label}）",
                 "activationLabel": f"已激活（{als_label}）",
+                # 试用版(basic)按 trial 档给额度（如提示词试跑 20 次/月），
+                # 其余商业档位保持 isTrial=False（200 次/月）
+                "isTrial": chosen == "basic",
                 # 商业码不应再显示"本地演示凭证"的说明，否则用户以为是未授权状态
                 "nonCommercial": False,
                 "notice": "商业授权凭证，由发行方后台签发；到期或吊销由发行方控制。",

@@ -1380,8 +1380,19 @@ const ks = { class: "dashboard-view" },
             A
           );
         }),
-        Ke = ue(() => b.value.filter((e) => !e.isSessionFinished || e.dashboardKind && liveDashboard.frames[e.runId])),
-        canvasCards = ue(() => Ke.value.length ? Ke.value : b.value),
+        livePicture = (e) => {
+          if (!e) return false;
+          if (e.dashboardKind) return !e.isSessionFinished || !!(liveDashboard.frames && liveDashboard.frames[e.runId]);
+          if (e.isSessionFinished) return false;
+          const q = [ee(e), e.viewKey, e.accountId ? "douyin_" + e.accountId : "", e.id ? "douyin_" + e.id : ""].filter(Boolean).map(String);
+          const v = (liveDashboard.views || []).find((x) => x && (q.includes(String(x.viewKey)) ||
+            (e.accountId && String(x.accountId) === String(e.accountId)) ||
+            (e.id && String(x.accountId) === String(e.id))));
+          if (!v) return false;
+          return v.ready === true || Number(v.capturedAt) > 0;
+        },
+        Ke = ue(() => b.value.filter((e) => livePicture(e))),
+        canvasCards = ue(() => Ke.value),
         In = ue(() =>
           b.value.map((e, t) => {
             const n = Xe(e),
@@ -1986,6 +1997,7 @@ const ks = { class: "dashboard-view" },
         const n = new Set();
         b.value.forEach((c) => {
           if (c.isSessionFinished && !(c.dashboardKind && liveDashboard.frames[c.runId])) return;
+          if (!livePicture(c)) return;
           const p = ee(c);
           if (Te(c.id)) {
             n.add(p);
@@ -2032,9 +2044,9 @@ const ks = { class: "dashboard-view" },
         );
       }
       function is(e, { light: t = !1 } = {}) {
-        const activeViews = new Set(b.value.filter(card => !card.isSessionFinished).map(ee));
+        const activeViews = new Set(b.value.filter(card => !card.isSessionFinished && livePicture(card)).map(ee));
         const n = b.value
-            .filter((A) => !A.isSessionFinished)
+            .filter((A) => !A.isSessionFinished && livePicture(A))
             .filter((A) => je(A))
             .map(ee),
           o = (B.value || []).map(String).filter(key => activeViews.has(key)),
@@ -2087,7 +2099,7 @@ const ks = { class: "dashboard-view" },
             m.status === "idle" &&
             m.nurtureRunningTasks.length === 0 &&
             e.forEach((a) => {
-              if (a.isSessionFinished) return;
+              if (a.isSessionFinished || !livePicture(a)) return;
               const u = m.accounts.find(
                   (c) => c.id === (a.accountId || a.id) && c.platform === a.platform,
               );
@@ -3552,7 +3564,7 @@ const ks = { class: "dashboard-view" },
                               ref: J,
                             },
                             [
-                              b.value.length === 0 &&
+                              canvasCards.value.length === 0 &&
                               B.value.length === 0 &&
                               V.value.length === 0 &&
                               W.value.length === 0
@@ -3574,7 +3586,7 @@ const ks = { class: "dashboard-view" },
                                         -1,
                                       )),
                                   ]))
-                                : b.value.length === 0 &&
+                                : canvasCards.value.length === 0 &&
                                     (B.value.length > 0 ||
                                       V.value.length > 0 ||
                                       W.value.length > 0)

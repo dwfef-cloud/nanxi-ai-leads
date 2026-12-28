@@ -372,3 +372,105 @@ def test_run_saved_task_injects_daily_deadline(db, monkeypatch):
     out = bf.run_saved_task(db, task_id)
     assert out["ok"] is True
     assert seen["config"].get("_dailyEndAt") == fixed_end
+
+
+# ---------------------------------------------------------------- 自动重启
+def _seed_auto_task(db_path, *, auto_restart=True, total=2, current=1,
+                    run_status="stopped", started_ms=None, ended_ms=None):
+    task_id = _post("save-batch-follow-task", _save(
+        schedule={"type": "daily", "startHm": "00:00", "endHm": "23:59", "enabled": True},
+        config={"type": "follow", "batchAccountIds": ["acc-1"], "autoRestart": auto_restart},
+    ))["id"]
+    run_id = f"bfr_auto_{task_id[-6:]}"
+    now = int(time.time() * 1000)
+    bf.ensure_tables(db_path)
+    with sqlite3.connect(db_path) as con:
+        con.execute(
+            "INSERT INTO batch_follow_runs(id,task_id,task_name,kind,status,started_ms,ended_ms,"
+            "total,current,success,failed,skipped,account_ids) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (run_id, task_id, "自动重启测试", "scheduled", run_status,
+             started_ms if started_ms is not None else now - 1000,
+             ended_ms, total, current, 0, 0, 0, '["acc-1"]'))
+        con.commit()
+    return task_id, run_id
+
+
+def _task_row(db_path, task_id):
+    with sqlite3.connect(db_path) as con:
+        return con.execute(
+            "SELECT next_run_ms,last_status,last_ended_ms FROM batch_follow_tasks WHERE id=?",
+            (task_id,)).fetchone()
+
+
+def test_auto_restart_schedules_retry_for_interrupted_daily_run(db, monkeypatch):
+    now = int(time.time() * 1000)
+    task_id, run_id = _seed_auto_task(db, ended_ms=now)
+    fixed_end = now + 3600_000
+    monkeypatch.setattr(bf, "daily_end_ms", lambda *a, **kw: fixed_end)
+    bf.on_run_finished(db, task_id, run_id, now, "stopped", interrupted=True)
+    next_ms, status, last_ended = _task_row(db, task_id)
+    assert next_ms == now + bf.AUTO_RESTART_DELAY_MS
+    assert status == "retrying" and last_ended == now
+    with sqlite3.connect(db) as con:
+        logs = [r[0] for r in con.execute(
+            "SELECT message FROM batch_follow_logs WHERE run_id=?", (run_id,)).fetchall()]
+    assert any("自动重启" in m for m in logs)
+
+
+def test_auto_restart_skips_manual_stop_and_past_end(db, monkeypatch):
+    now = int(time.time() * 1000)
+    task_id, run_id = _seed_auto_task(db, ended_ms=now)
+    fixed_end = now + 3600_000
+    monkeypatch.setattr(bf, "daily_end_ms", lambda *a, **kw: fixed_end)
+    bf.on_run_finished(db, task_id, run_id, now, "stopped", manual_stop=True)
+    next_ms, status, _ = _task_row(db, task_id)
+    assert status == "scheduled" and next_ms != now + bf.AUTO_RESTART_DELAY_MS and next_ms > now
+
+    task2, run2 = _seed_auto_task(db, ended_ms=now)
+    monkeypatch.setattr(bf, "daily_end_ms", lambda *a, **kw: now - 1)
+    bf.on_run_finished(db, task2, run2, now, "stopped", interrupted=True)
+    next2, status2, _ = _task_row(db, task2)
+    assert status2 == "scheduled" and next2 != now + bf.AUTO_RESTART_DELAY_MS
+
+
+def test_auto_restart_skips_disabled_and_completed_leads(db, monkeypatch):
+    now = int(time.time() * 1000)
+    monkeypatch.setattr(bf, "daily_end_ms", lambda *a, **kw: now + 3600_000)
+    task_id, run_id = _seed_auto_task(db, auto_restart=False, ended_ms=now)
+    bf.on_run_finished(db, task_id, run_id, now, "stopped", interrupted=True)
+    assert _task_row(db, task_id)[1] == "scheduled"
+
+    task2, run2 = _seed_auto_task(db, total=2, current=2, run_status="completed", ended_ms=now)
+    bf.on_run_finished(db, task2, run2, now, "completed", interrupted=True)
+    assert _task_row(db, task2)[1] == "scheduled"
+
+
+def test_recover_interrupted_tasks_after_restart(db, monkeypatch):
+    now = int(time.time() * 1000)
+    monkeypatch.setattr(bf, "daily_end_ms", lambda *a, **kw: now + 3600_000)
+    task_id, run_id = _seed_auto_task(db, run_status="running", total=2, current=0, ended_ms=None)
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE batch_follow_tasks SET last_status='running',last_run_id=?,"
+                    "next_run_ms=0 WHERE id=?", (run_id, task_id))
+        con.commit()
+    assert bf.recover_interrupted_tasks(db, now) == 1
+    next_ms, status, _ = _task_row(db, task_id)
+    assert next_ms == now + bf.AUTO_RESTART_DELAY_MS and status == "retrying"
+    with sqlite3.connect(db) as con:
+        run_status = con.execute("SELECT status FROM batch_follow_runs WHERE id=?",
+                                 (run_id,)).fetchone()[0]
+    assert run_status == "stopped"
+
+
+def test_control_stop_cancels_auto_restart_retry(db, monkeypatch):
+    now = int(time.time() * 1000)
+    monkeypatch.setattr(bf, "daily_end_ms", lambda *a, **kw: now + 3600_000)
+    task_id, run_id = _seed_auto_task(db, ended_ms=now)
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE batch_follow_tasks SET last_status='retrying',last_run_id=?,"
+                    "next_run_ms=? WHERE id=?", (run_id, now + bf.AUTO_RESTART_DELAY_MS, task_id))
+        con.commit()
+    out = _post("control-batch-follow-task", {"id": task_id, "action": "stop"})
+    assert out["success"] is True
+    next_ms, status, _ = _task_row(db, task_id)
+    assert status == "stopped" and next_ms != now + bf.AUTO_RESTART_DELAY_MS

@@ -292,7 +292,7 @@ def test_stream_watches_video_then_reads_comments_before_planning(monkeypatch, t
     }
     ctx = SimpleNamespace(
         task_id="run", leadgen_id="task", account_id="account", payload={},
-        db_path=Path("unused.db"), stop=threading.Event(), pause=threading.Event(),
+        db_path=tmp_path / "lead.db", stop=threading.Event(), pause=threading.Event(),
         stats=dict(task_runner.EMPTY_STATS), run_id="", started_at=0,
     )
 
@@ -1093,3 +1093,45 @@ def test_empty_comment_list_is_a_normal_video_result(monkeypatch, tmp_path):
         items=urls, next_video={"ok": True, "videoUrl": urls[1], "title": "下一条"})
     assert [command["type"] for command in commands].count("read-comments") == 2
     assert len(builds) == 2
+
+
+def test_stream_skips_dm_when_prereq_interaction_not_successful(monkeypatch, tmp_path):
+    url = "https://www.douyin.com/video/7400000000000000001"
+    work = "https://www.douyin.com/video/7400000000000000099"
+    events, finish_state = [], {}
+    config = {**BASE_CONFIG, "videoSources": ["specific"], "specifiedUrls": url,
+              "interactionLimit": 3, "dmLimit": 1}
+    _run_stream(
+        monkeypatch, tmp_path, config=config, items=[], events=events,
+        finish_state=finish_state,
+        build_actions=[
+            {"type": "like-video", "videoUrl": work, "profileTarget": "1",
+             "prereqFor": "target-user", "text": ""},
+            {"type": "send-dm", "videoUrl": url, "recipientId": "target-user",
+             "commentAuthor": "潜客", "text": "你好，想了解一下这个产品"},
+        ],
+        interaction_results=iter([{"ok": False, "status": "skipped", "code": "already_interacted"},
+                                  {"ok": True, "status": "sent_ok"}]),
+    )
+    assert [event for event in events if event[0] == "interaction"] == [("interaction", "like-video")]
+    assert finish_state["stats"]["streamInteractionSkipped"] == 2
+
+
+def test_stream_sends_dm_after_follow_succeeds(monkeypatch, tmp_path):
+    url = "https://www.douyin.com/video/7400000000000000001"
+    events = []
+    config = {**BASE_CONFIG, "videoSources": ["specific"], "specifiedUrls": url,
+              "interactionLimit": 3, "dmLimit": 1, "followLimit": 1}
+    _run_stream(
+        monkeypatch, tmp_path, config=config, items=[], events=events,
+        build_actions=[
+            {"type": "follow-user", "videoUrl": url, "recipientId": "target-user",
+             "commentAuthor": "潜客", "text": ""},
+            {"type": "send-dm", "videoUrl": url, "recipientId": "target-user",
+             "commentAuthor": "潜客", "text": "你好，想了解一下这个产品"},
+        ],
+        interaction_results=iter([{"ok": True, "status": "sent_ok"},
+                                  {"ok": True, "status": "sent_ok"}]),
+    )
+    assert [event for event in events if event[0] == "interaction"] == [
+        ("interaction", "follow-user"), ("interaction", "send-dm")]

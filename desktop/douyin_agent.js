@@ -2078,6 +2078,13 @@ async function loadPage(view, url, waitMs, reload = false) {
   });
 }
 
+/* 搜索入口：默认「综合」(type=general)，设置页「搜索入口」选「视频」才切 type=video。
+   2026-12-28：此前写死 type=video，抖音搜索页默认落在「视频」tab；用户要求从「综合」入口进。 */
+function searchTypeOf(cmd) {
+  const fmt = String(cmd && (cmd.searchFormat != null ? cmd.searchFormat : cmd.searchTab) || "0").trim();
+  return fmt === "1" ? "video" : "general";
+}
+
 /* --------------------------------------------------------------- 采集主流程 */
 async function collectComments(cmd) {
   const keyword = String(cmd.keyword || "").trim();
@@ -2090,7 +2097,7 @@ async function collectComments(cmd) {
   const notes = [];
   const diag = {};
   try {
-    const searchUrl = `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`;
+    const searchUrl = `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=${searchTypeOf(cmd)}`;
     await loadPage(view, searchUrl, 3500);
     const found = await evaluate(view, SEARCH_EXTRACT_JS, 45000);
     diag.search = { videos: (found.videos || []).length, loginWall: found.loginWall, empty: found.emptyHint };
@@ -3728,7 +3735,7 @@ async function searchVideos(cmd) {
     const wait = pending => control.wait(pending);
     const isVerificationTitle = title => /^(?:(?:抖音|douyin)\s*[-_|:：]?\s*)?(?:安全验证|滑动验证|行为验证|验证码|captcha|security verification)(?:\s*[-_|:：]\s*(?:抖音|douyin))?$/i
       .test(String(title || '').trim());
-    const url = `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=video`;
+    const url = `https://www.douyin.com/search/${encodeURIComponent(keyword)}?type=${searchTypeOf(cmd)}`;
     const searchPath = "/search/" + encodeURIComponent(keyword);
     const readVerificationState = () => wait(evaluate(view, `(() => ({
       title: document.title || '', url: location.href,
@@ -6284,6 +6291,27 @@ function currentUrl(accountId) {
   return st ? st.url : "";
 }
 
+/**
+ * 列出当前所有常驻执行页（只读，给桌面壳实况大屏认领用）。
+ * 大屏/壳重启后 autoViews 是空的，前端的卡片只在「已有画面」的账号上铺开，
+ * 光靠前端自己永远补不出第一张视图；壳拿这份清单就能把正在跑的账号页挂上大屏。
+ */
+function listWorkers() {
+  const out = [];
+  for (const [key, w] of workers) {
+    if (!w || w.isDestroyed()) continue;
+    let url = "";
+    try { url = w.webContents.getURL() || ""; } catch (e) { url = ""; }
+    out.push({
+      accountId: key,
+      url: /^https?:\/\//i.test(url) ? url : "",
+      busy: liveViews.has(w),
+      runId: workerRunIds.get(key) || "",
+    });
+  }
+  return out;
+}
+
 async function captureWorkerFrame(accountId) {
   const key = accountKey(accountId), runId = workerRunIds.get(key) || "";
   const worker = workers.get(key);
@@ -6299,4 +6327,4 @@ async function captureWorkerFrame(accountId) {
            capturedAt: Date.now(), busy: liveViews.has(worker), runId };
 }
 
-module.exports = { start, stop, onNotice, showWorker, liveState, currentUrl, captureWorkerFrame, setLiveDashboardHooks, getWorkerSurface:getWorker };
+module.exports = { start, stop, onNotice, showWorker, liveState, currentUrl, listWorkers, captureWorkerFrame, setLiveDashboardHooks, getWorkerSurface:getWorker };

@@ -105,7 +105,7 @@ def already_processed(db_path, account_id: str, video_url: str) -> bool:
 def run(ctx, scope):
     from app.api import task_runner as runner
     from app.execution.leadgen_plan import PageScriptTimeout, build
-    from app.execution.live_leadgen import perform, classify_intent, GenerationError
+    from app.execution.live_leadgen import perform, classify_intent, GenerationError, evidence
     from app.execution.leadgen_media import EXTRA_FIELDS
     from app.execution.live_workflow import (
         _account, _account_stopped_message, _boundary, _write_failure_cooldown_deadline,
@@ -114,11 +114,29 @@ def run(ctx, scope):
 
     status, message, reason = "failed", "顺序浏览任务未完成", "stream_failed"
     config = scope.get("effectiveConfig") or settings.normalize(ctx.payload, account_id=ctx.account_id)
+    if config.get("intentionKeywordsSource") in {"persona_selected", "kb_persona"}:
+        _persona = config.get("intentionKeywordsPersona") or config.get("intentionKeywordsPersonaId") or "已绑定人设"
+        runner._log(ctx, f"评论意向词：按账号绑定人设「{_persona}」选中的评论意向词 "
+                         f"{len(config.get('intentionKeywords') or [])} 个命中")
     attempted = visited = 0
     interaction_succeeded = interaction_skipped = 0
     gen_fail_streak = 0
     counts = {}
     seen = set()
+    # 发私信前必须先关注该用户，或对其主页作品点赞/收藏/评论；只有真实成功过
+    # 其中一项的目标才允许发私信（2026-12-28 用户要求）。
+    dm_ready = set()
+
+    def mark_dm_ready(action):
+        if action.get("profileTarget") == "1" and action["type"] in {"like-video", "favorite-video", "post-comment"}:
+            uid = str(action.get("prereqFor") or "")
+            if uid:
+                dm_ready.add(uid)
+        elif action["type"] == "follow-user":
+            uid = str(action.get("recipientId") or "")
+            if uid:
+                dm_ready.add(uid)
+
     skipped_ad = object()
     skipped_unverified_video = object()
     planned_videos = settings.target_video_count({**config, "keywords": scope.get("keywords") or []})
@@ -195,7 +213,8 @@ def run(ctx, scope):
                             result = browser.execute({"type": "search-videos", "keyword": keyword,
                                 "limit": pool, "runId": ctx.task_id,
                                 "searchPublishTime": config.get("searchPublishTime", "0"),
-                                "searchScope": config.get("searchScope", "0")}, db_path=ctx.db_path,
+                                "searchScope": config.get("searchScope", "0"),
+                                "searchFormat": config.get("searchFormat", "0")}, db_path=ctx.db_path,
                                 account_id=ctx.account_id, engine="shell", stop_check=ctx.stop.is_set)
                         except Exception as exc:
                             result = {"ok": False, "error": str(exc)}
@@ -310,7 +329,8 @@ def run(ctx, scope):
                 result = browser_nav({"type": "search-videos", "keyword": keyword,
                     "limit": pool, "runId": ctx.task_id,
                     "searchPublishTime": config.get("searchPublishTime", "0"),
-                    "searchScope": config.get("searchScope", "0")})
+                    "searchScope": config.get("searchScope", "0"),
+                    "searchFormat": config.get("searchFormat", "0")})
                 if ctx.stop.is_set():
                     raise FlowStop
                 found = [item for item in (result.get("items", []) if isinstance(result, dict) else [])
@@ -605,6 +625,20 @@ def run(ctx, scope):
             for action in plan["actions"]:
                 if attempted >= config["interactionLimit"] or not _boundary(ctx):
                     break
+                if action["type"] == "send-dm":
+                    uid = str(action.get("recipientId") or "")
+                    if uid not in dm_ready:
+                        interaction_skipped += 1
+                        ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+                        runner._log(ctx, "发私信前需先关注或对其作品点赞/收藏/评论；前置互动未成功，已跳过私信", "warning")
+                        evidence(ctx.db_path, ctx.leadgen_id, action="send-dm",
+                                 keyword=keyword, title=action.get("title", ""),
+                                 url=action.get("videoUrl") or url, text=action.get("text", ""),
+                                 status="skipped", code="dm_prereq_missing", account_id=ctx.account_id,
+                                 run_id=ctx.task_id, recipient_id=uid,
+                                 author=action.get("commentAuthor", ""))
+                        runner._emit_task(ctx, "stats", stats=dict(ctx.stats))
+                        continue
                 write_gate, write_failure_cooldown_until = _write_failure_gate(
                     ctx, write_failure_cooldown_until)
                 if write_gate == "stopped":
@@ -638,6 +672,7 @@ def run(ctx, scope):
                 if attempted < config["interactionLimit"]:
                     runner._log(ctx, f"下一次互动间隔 {gap} 秒")
                 if result.get("ok") is True and result.get("status") == "sent_ok":
+                    mark_dm_ready(action)
                     interaction_succeeded += 1
                     field = {"post-comment": "videoComments", "reply-comment": "replies", "send-dm": "dms",
                         "like-comment": "likes", "like-video": "mainVideoLikes", "favorite-video": "mainVideoFavorites",

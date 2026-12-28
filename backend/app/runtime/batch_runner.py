@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from app.admin.keys import PLAN_ACCOUNT_LIMITS
-from app.execution import live_scope
+from app.execution import douyin_emoji, live_scope
 
 # 无卡密/演示授权时的兜底并行账号数。
 MAX_PARALLEL_ACCOUNTS = 2
@@ -53,6 +53,10 @@ FIRST_WORK_SCAN = 12
 _STOP: dict[str, threading.Event] = {}
 # 账号级停止：大屏「仅停止此账号」只让该账号退出批次，同批其他账号不受影响。
 _ACCOUNT_STOP: dict[tuple[str, str], threading.Event] = {}
+# 人工停止 / 异常中断标记：定时任务开启「自动重启」时，只自动恢复异常中断，
+# 人工停止（停止本次 / 仅停止此账号）绝不自动重启。
+_MANUAL_STOP: set[str] = set()
+_INTERRUPTED: set[str] = set()
 _BUSY_ACCOUNTS: set[str] = set()
 # 已真正拿到执行槽的账号（run_id -> account_id 集合），用于区分「批量任务中」与「排队等待」。
 _ACTIVE_ACCOUNT_KEYS: dict[str, set[str]] = {}
@@ -128,10 +132,20 @@ def stop(run_id: str) -> bool:
     """请求停止一次批量执行。已经在跑的操作会走完，未开始的线索不再领取。"""
     with _STATE_LOCK:
         event = _STOP.get(run_id)
+        if event:
+            _MANUAL_STOP.add(run_id)
     if not event:
         return False
     event.set()
     return True
+
+
+def mark_manual_stop(run_id: str) -> None:
+    """记录人工停止（含已不在内存里的 stale run），阻止定时任务自动重启。"""
+    rid = str(run_id or "").strip()
+    if rid:
+        with _STATE_LOCK:
+            _MANUAL_STOP.add(rid)
 
 
 def stop_account(account_id: str) -> list[str]:
@@ -144,6 +158,7 @@ def stop_account(account_id: str) -> list[str]:
         for (run_id, aid), event in list(_ACCOUNT_STOP.items()):
             if aid == acc and not event.is_set():
                 event.set()
+                _MANUAL_STOP.add(run_id)
                 if run_id not in stopped:
                     stopped.append(run_id)
         for run_id in stopped:
@@ -280,25 +295,24 @@ def _persona_payload(cfg: Mapping[str, Any], account_id: str) -> dict:
     return payload
 
 
-# 与评论获客/自动回复同口径的随机表情池：评论区只用中文语气尾缀，私信用表情符号。
-_COMMENT_SUFFIXES = ("", " 哈", "～", " 呢", " 呀", " 吧")
-_DM_SUFFIXES = ("", "", "😊", "🙌", "✨")
+# 与评论获客/自动回复同口径的随机表情池（2026-12-27）：统一用抖音原生表情文字码
+# （[赞] [捂脸] [玫瑰] …）洗牌轮换，评论区/私信共用一套，不再固定三个通用 emoji。
+_COMMENT_SUFFIXES = douyin_emoji.COMMENT_SUFFIXES
+_DM_SUFFIXES = douyin_emoji.DM_SUFFIXES
 
 
 def _apply_comment_suffix(cfg: Mapping[str, Any], text: str) -> str:
     """页面「添加随机表情（仅本地话术末尾追加）」；不把正文顶过 60 字上限。"""
     if not text or cfg.get("commentUseRandomSuffix") is not True:
         return text
-    suffix = random.choice(_COMMENT_SUFFIXES)
-    return text + suffix if len(text) + len(suffix) <= 60 else text
+    return douyin_emoji.tail(text, douyin_emoji.comment_suffix(), maximum=60)
 
 
 def _apply_dm_suffix(cfg: Mapping[str, Any], text: str) -> str:
     """页面「私信加随机表情」（useRandomSuffix）；AI 与模板都生效。"""
     if not text or cfg.get("useRandomSuffix") is not True:
         return text
-    suffix = random.choice(_DM_SUFFIXES)
-    return text + suffix if len(text) + len(suffix) <= 200 else text
+    return douyin_emoji.tail(text, douyin_emoji.dm_suffix(), maximum=200)
 
 
 def _comment_text(db_path, cfg: Mapping[str, Any], account_id: str, *, nickname: str,
@@ -1113,6 +1127,8 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
         except OSError:
             pass
     except Exception as exc:  # noqa: BLE001 线程绝不能静默死亡
+        with _STATE_LOCK:
+            _INTERRUPTED.add(run_id)
         _log(db_path, run_id, f"账号 {nickname or account_id} 执行线程异常：{type(exc).__name__}: {exc}",
              level="error", account=nickname or account_id)
     finally:
@@ -1123,6 +1139,9 @@ def _account_worker(db_path, run_id: str, account_id: str, nickname: str, leads:
 
 def _finish(db_path, run_id: str, status: str) -> None:
     ended = _now_ms()
+    with _STATE_LOCK:
+        manual_stop = run_id in _MANUAL_STOP
+        interrupted = run_id in _INTERRUPTED
     task_id = ""
     with _DB_LOCK, sqlite3.connect(str(db_path), timeout=15) as con:
         row = con.execute("SELECT task_id FROM batch_follow_runs WHERE id=?", (run_id,)).fetchone()
@@ -1133,7 +1152,8 @@ def _finish(db_path, run_id: str, status: str) -> None:
     if task_id:
         try:
             from app.runtime import batch_follow
-            batch_follow.on_run_finished(db_path, task_id, run_id, ended, status)
+            batch_follow.on_run_finished(db_path, task_id, run_id, ended, status,
+                                         manual_stop=manual_stop, interrupted=interrupted)
         except Exception:  # noqa: BLE001 重排定时失败不影响 run 收尾
             pass
     try:
@@ -1144,6 +1164,8 @@ def _finish(db_path, run_id: str, status: str) -> None:
     with _STATE_LOCK:
         _STOP.pop(run_id, None)
         _ACTIVE_ACCOUNT_KEYS.pop(run_id, None)
+        _MANUAL_STOP.discard(run_id)
+        _INTERRUPTED.discard(run_id)
         for key in [k for k in _ACCOUNT_STOP if k[0] == run_id]:
             _ACCOUNT_STOP.pop(key, None)
 
@@ -1223,6 +1245,9 @@ def start(db_path, payload: Any) -> dict:
         _BUSY_ACCOUNTS.update(account_ids)
 
     run_id = f"bfr_{uuid.uuid4().hex[:12]}"
+    with _STATE_LOCK:
+        _MANUAL_STOP.discard(run_id)
+        _INTERRUPTED.discard(run_id)
     task_id = str(data.get("taskId") or "")
     task_name = str(data.get("taskName") or cfg.get("taskName") or "立即执行")
     limits = cfg.get("accountSuccessLimits") if isinstance(cfg.get("accountSuccessLimits"), dict) else {}

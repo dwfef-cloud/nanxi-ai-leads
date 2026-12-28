@@ -345,3 +345,70 @@ def test_persona_test_quota_channel_shape(client):
     data = _post(c, "get-persona-test-quota", [])["data"]
     assert data["success"] is True
     assert set(data["data"]) >= {"limit", "used", "remaining", "licenseType"}
+
+
+# ── 人设 = 该行资深从业者：生成提示词口径（2026-12-27）────────────
+def test_comment_prompt_frames_bound_persona_as_senior_practitioner():
+    prompt = ai_personas._build_prompt({
+        "mode": "post",
+        "config": {"aiRole": "家装整装行业获客顾问", "aiGoal": "本地装修公司老板"},
+        "videoTitle": "装修公司怎么获客",
+    })
+    assert "身份：家装整装行业获客顾问——你就是这个身份的资深从业者" in prompt
+    assert "不是旁观者" in prompt and "不是营销号" in prompt
+    assert "不是刚入行的新手" in prompt
+    assert "像这一行的老手顺着话题聊天" in prompt
+
+
+# ── 「你要找什么人？」AI 扩写 ────────────────────────────────
+def test_expand_persona_goal_requires_some_draft(db):
+    res = ai_personas.expand_persona_goal(db, {"goal": " ", "role": "家装公司老板"})
+    assert res["success"] is False
+    assert "先随便写几个字" in res["error"]
+
+
+def test_expand_persona_goal_calls_model_and_returns_clean_text(db, monkeypatch):
+    ai_personas.save_model_settings(db, {
+        "base_url": "https://model.example/v1", "model": "m1", "api_key": "k"})
+    sent = []
+    reply = ("```\n目标人群：想做抖音但没客源的实体店老板；他们想要能落地的获客办法，"
+             "最怕交了钱没效果；留言「获客/多少钱/求带/怎么弄/工具/111/没客户」也算。\n```")
+
+    def fake_urlopen(req, timeout):
+        sent.append(json.loads(req.data.decode("utf-8")))
+        return io.BytesIO(json.dumps(
+            {"choices": [{"message": {"content": reply}}]}, ensure_ascii=False).encode("utf-8"))
+
+    monkeypatch.setattr(ai_personas.request, "urlopen", fake_urlopen)
+    res = ai_personas.expand_persona_goal(db, {
+        "goal": "想做抖音的老板", "role": "线上获客服务商", "name": "获客智能体"})
+    assert res["success"] is True
+    # 模型爱加的「目标人群：」标签前缀、代码块、换行都会被清掉，只留可直接回填的正文
+    assert res["text"].startswith("想做抖音但没客源的实体店老板")
+    assert "```" not in res["text"] and "\n" not in res["text"] and not res["text"].startswith("目标人群")
+    prompt = sent[0]["messages"][0]["content"]
+    assert "【人设身份】线上获客服务商" in prompt and "【用户草稿】想做抖音的老板" in prompt
+    assert "只输出扩写后的这一段文字" in prompt
+
+
+def test_expand_persona_goal_reports_model_failure_without_comment_suffix(db, monkeypatch):
+    ai_personas.save_model_settings(db, {
+        "base_url": "https://model.example/v1", "model": "m1", "api_key": "k"})
+    from urllib.error import HTTPError
+
+    def fake_urlopen(req, timeout):
+        raise HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b'{"error":"INVALID_API_KEY"}'))
+
+    monkeypatch.setattr(ai_personas.request, "urlopen", fake_urlopen)
+    res = ai_personas.expand_persona_goal(db, {"goal": "想做抖音的老板", "role": "老板"})
+    assert res["success"] is False
+    assert res["error"].startswith("AI 扩写失败：")
+    assert "未发表评论" not in res["error"]
+
+
+def test_expand_persona_goal_channel_is_wired(client):
+    c, _ = client
+    out = _post(c, "expand-persona-goal", [{"goal": "", "role": "老板"}])
+    data = out["data"]
+    assert data["success"] is False
+    assert "先随便写几个字" in data["error"]

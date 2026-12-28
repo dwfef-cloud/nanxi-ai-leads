@@ -660,7 +660,7 @@ def test_follow_dm_wait_uses_config_and_random_suffix(env, monkeypatch):
     monkeypatch.setattr(browser, "execute", fake_execute)
     monkeypatch.setattr(live_leadgen, "perform", fake_perform)
     monkeypatch.setattr(batch_runner, "_sleep_until", fake_sleep)
-    monkeypatch.setattr(batch_runner.random, "choice", lambda seq: seq[-1])
+    monkeypatch.setattr(batch_runner.douyin_emoji, "dm_suffix", lambda: "[比心]")
     cfg = _cfg(type="follow_dm", template="你好 {nickname}，想和你聊聊",
                dmTarget="followed_only", followDmDelayMin=1, followDmDelayMax=1,
                useRandomSuffix=True)
@@ -668,25 +668,25 @@ def test_follow_dm_wait_uses_config_and_random_suffix(env, monkeypatch):
     row = _wait(env["db"], out["runId"])
     assert row[0] == "completed" and row[2] == 1
     assert [c[0] for c in calls] == ["follow-user", "send-dm"]
-    assert calls[1][1].endswith("✨")
+    assert calls[1][1].endswith("[比心]")
     assert sleeps and 0.5 <= sleeps[0] <= 1.5
 
 
 def test_dm_text_random_suffix_applies_to_ai_result(env, monkeypatch):
-    monkeypatch.setattr(batch_runner.random, "choice", lambda seq: seq[-1])
+    monkeypatch.setattr(batch_runner.douyin_emoji, "dm_suffix", lambda: "[玫瑰]")
     text, why = batch_runner._dm_text(env["db"], {"dmUseAi": False,
                                                   "template": "你好 {nickname}，想和你聊聊",
                                                   "useRandomSuffix": True},
                                       "acc-1", nickname="小美")
-    assert why == "" and text == "你好 小美，想和你聊聊✨"
+    assert why == "" and text == "你好 小美，想和你聊聊[玫瑰]"
 
 
 def test_custom_comment_random_suffix(env, monkeypatch):
-    monkeypatch.setattr(batch_runner.random, "choice", lambda seq: seq[-1])
+    monkeypatch.setattr(batch_runner.douyin_emoji, "comment_suffix", lambda: "[赞]")
     text, why, code = batch_runner._comment_text(
         env["db"], {"profileCommentUseAi": False, "commentTemplate": "写得不错，支持一下",
                     "commentUseRandomSuffix": True}, "acc-1", nickname="小美", works_title="")
-    assert code == "" and text == "写得不错，支持一下 吧"
+    assert code == "" and text == "写得不错，支持一下[赞]"
 
 
 def test_lead_gap_uses_delay_config(env, monkeypatch):

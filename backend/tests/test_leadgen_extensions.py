@@ -269,3 +269,25 @@ def test_photo_readback_cannot_confirm_a_text_only_comment(isolated, tmp_path, m
     assert not live_leadgen.reconcile_readback(db, row_id, confirmation)
     assert not live_leadgen.reconcile_readback(db, row_id, {**confirmation, 'image_uri': 'different_image'})
     assert live_leadgen.reconcile_readback(db, row_id, {**confirmation, 'image_uri': 'tos-cn/reviewed_image'})
+
+
+def test_reply_only_mode_replies_matched_commenter_without_main_comment(isolated):
+    """关闭「发表主评」后，命中评论只回复该评论者，不发主评（2026-12-28 用户口径）。"""
+    db, payload, calls, comments = isolated
+    p = {**payload, 'enableVideoComment': False, 'enableComment': True, 'enableLike': False,
+         'commentIntentMatchMode': 'keyword', 'intentionKeywords': '怎么',
+         'commentMin': 1, 'commentMax': 1}
+    selected = flow.preview(db, p)
+    actions = stored_actions(db, selected['proposalId'])
+    types = [a['type'] for a in actions]
+    assert 'post-comment' not in types
+    assert all(t == 'reply-comment' for t in types)
+    assert actions[0]['commentId'] == comments[0]['commentId']
+    assert actions[0]['commentAuthor'] == comments[0]['nickname']
+
+
+def test_search_format_reaches_search_videos_command(isolated):
+    db, payload, calls, comments = isolated
+    flow.preview(db, {**payload, 'searchFormat': '1'})
+    cmds = [c for c in calls if c['type'] == 'search-videos']
+    assert cmds and all(c.get('searchFormat') == '1' for c in cmds)

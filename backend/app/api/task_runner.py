@@ -198,14 +198,42 @@ def _persist_task_result(run: RunCtx, status: str, stats: dict, summary: str,
         "message": summary,
     })
     runs = runs[-20:]
-    leadgen_pools.update_task_record(run.db_path, rid, {
-        "status": status,
+    # 多账号任务：一个账号先结束时，只要同任务还有其它账号在跑，任务整体必须
+    # 保持 running，否则页面会把整条任务当已结束、既藏掉重启入口也让看门狗误判。
+    other_active = False
+    try:
+        my_task_id = str(run.task_id or "")
+        for item in active_records():
+            if str(item.get("taskId") or "") == my_task_id:
+                continue
+            if str(item.get("leadgenTaskId") or "") == str(rid):
+                other_active = True
+                break
+        if not other_active:
+            from app.execution.live_workflow import preparing_records
+            for item in preparing_records():
+                keys = {str(item.get(k) or "") for k in ("taskId", "leadgenTaskId", "runTaskId")}
+                if my_task_id in keys:
+                    continue
+                if str(rid) in keys:
+                    other_active = True
+                    break
+    except Exception:  # noqa: BLE001 对账失败时退回原有收尾语义
+        other_active = False
+    patch = {
         "runs": runs,
         "stats": _aggregate_run_stats(runs),
-        "endedAt": int(time.time() * 1000),
-        "endReason": end_reason or status,
         "lastMessage": summary,
-    })
+    }
+    if other_active:
+        patch.update({"status": "running", "endedAt": None, "endReason": ""})
+    else:
+        patch.update({
+            "status": status,
+            "endedAt": int(time.time() * 1000),
+            "endReason": end_reason or status,
+        })
+    leadgen_pools.update_task_record(run.db_path, rid, patch)
 
 
 def _finish(run: RunCtx, status: str, stats: dict, summary: str,

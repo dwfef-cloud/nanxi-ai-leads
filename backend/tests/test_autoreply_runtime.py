@@ -955,16 +955,19 @@ def test_dm_expression_applies_to_ai_and_template(tmp_path, monkeypatch):
     monkeypatch.setattr(autoreply.time, "sleep", lambda *_: None)
     monkeypatch.setattr(monitor_engine, "dm_draft",
                         lambda *a, **k: {"ok": True, "texts": ["AI 私信"]})
-    tail = ("😊", "🙌", "✨")
+    from app.execution import douyin_emoji
+    tails = ("", *douyin_emoji.POSITIVE_EMOJI)
 
     on = _cfg(dmSuggestionMode="template", dmTemplateItems=["模板私信"], dmUseRandomSuffix=True)
-    seen = {autoreply._dm_text(ctx.db_path, on, "acc-1", "小美", "在吗") for _ in range(40)}
-    assert seen <= {"模板私信", *{"模板私信" + t for t in tail}}
-    assert any(t in g for g in seen for t in tail)      # 至少若干次真的带上了表情
+    seen = {autoreply._dm_text(ctx.db_path, on, "acc-1", "小美", "在吗") for _ in range(120)}
+    assert all(g[len("模板私信"):] in tails for g in seen)
+    emojis = {g[len("模板私信"):] for g in seen} - {""}
+    assert len(emojis) >= 5       # 抖音原生表情轮换，不再只有固定三个
+    assert all(e.startswith("[") and e.endswith("]") for e in emojis)
 
     ai_on = dict(on, dmSuggestionMode="ai")
-    ai_seen = {autoreply._dm_text(ctx.db_path, ai_on, "acc-1", "小美", "在吗") for _ in range(40)}
-    assert any(t in g for g in ai_seen for t in tail)   # AI 分支也要生效
+    ai_seen = {autoreply._dm_text(ctx.db_path, ai_on, "acc-1", "小美", "在吗") for _ in range(120)}
+    assert any(g != "AI 私信" for g in ai_seen)   # AI 分支也要生效
 
     off = dict(on, dmUseRandomSuffix=False)
     assert autoreply._dm_text(ctx.db_path, off, "acc-1", "小美", "在吗") == "模板私信"

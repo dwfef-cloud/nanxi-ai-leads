@@ -37,7 +37,7 @@ import sqlite3
 import time
 from typing import Any
 
-from app.execution import live_scope
+from app.execution import douyin_emoji, live_scope
 from app.runtime import browser, store
 
 
@@ -439,10 +439,13 @@ def _reply_mode(cfg: dict, channel: str) -> str:
 
 
 def _dm_expression(cfg: dict, text: str) -> str:
-    """私信随机表情：页面「添加随机表情」开关（dmUseRandomSuffix），AI 与模板都生效。"""
+    """私信随机表情：页面「添加随机表情」开关（dmUseRandomSuffix），AI 与模板都生效。
+
+    2026-12-27：改用抖音原生表情文字码（[赞] [捂脸] …）轮换，不再固定 😊/🙌/✨。
+    """
     if not text or not _enabled(cfg, "dmUseRandomSuffix"):
         return text
-    return text + random.choice(["", "", "😊", "🙌", "✨"])
+    return douyin_emoji.tail(text, douyin_emoji.dm_suffix(), maximum=200)
 
 
 # ------------------------------------------------------------------ 专业模式规则

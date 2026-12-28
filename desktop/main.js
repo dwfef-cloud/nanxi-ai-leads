@@ -503,6 +503,16 @@ function createAutoView(viewKey, accountId) {
   // 给这页打上账号标记：线索采集（MediaCrawler）连本机调试端口后按标记认领自己账号的页，
   // 避免多账号并行时认错页。每次导航后 dom-ready 重新写（页面跳转后 window 上的标记会丢）。
   const wc = view.webContents;
+  // 「已出画面」判据：这页真正加载完成过 https 页面（空页/about:blank/兜底页不算），
+  // 实况大屏据此只为有真实画面的账号铺窗口卡片，恢复态/白板不再出现黑框。
+  const markReady = () => {
+    if (wc.isDestroyed()) return;
+    try { entry.__ready = wc.getURL().startsWith("https://"); } catch (_) { entry.__ready = false; }
+  };
+  markReady();
+  wc.on("did-finish-load", markReady);
+  wc.on("did-navigate", markReady);
+  wc.on("did-navigate-in-page", markReady);
   const tagAccount = () => {
     if (wc.isDestroyed()) return;
     try {
@@ -582,6 +592,30 @@ function initializeAutoView(entry, requestedUrl, forceReload = false) {
   });
   entry.__initPending = pending;
   return pending;
+}
+
+/**
+ * 大屏自动认领「正在运行的执行页」（2026-12-28）。
+ *
+ * 卡点：前端只为 livePicture 为真的账号铺窗口卡片，而 livePicture 要壳先有
+ * 该账号的 autoViews 条目（ready/capturedAt）——壳启动后 autoViews 是空的，
+ * 登录弹窗 / init-automation-view 也没走过，于是「任务在跑、大屏一片空」，
+ * 连「打开画面」按钮都是禁用态。执行器的常驻执行页本来就是同一个 webContents，
+ * 这里直接把它登记成账号级视图，前端下一轮轮询（1s）就会铺卡片并推坐标挂载。
+ */
+function adoptRunningWorkerViews() {
+  let agent = null;
+  try { agent = require("./douyin_agent"); } catch (e) { return; }
+  if (typeof agent.listWorkers !== "function") return;
+  for (const worker of agent.listWorkers()) {
+    if (!worker || !worker.accountId || worker.accountId === "default") continue;
+    if (!worker.url) continue;
+    if (!worker.busy && !worker.runId) continue;
+    const key = `douyin_${worker.accountId}`;
+    if (resolveAutoView(key).entry) continue;
+    createAutoView(key, worker.accountId);
+    diagLive("大屏认领执行页", key, "busy=", !!worker.busy, "url=", String(worker.url).slice(0, 80));
+  }
 }
 
 /** 自愈：大屏只推坐标、`init-automation-view` 因故没发（或壳重启过）时补建视图。 */
@@ -1179,11 +1213,12 @@ function handleViewChannel(channel, argsJson) {
     if (updateResult !== undefined) return updateResult;
   }
   if (channel === "get-live-dashboard-frames") {
+    adoptRunningWorkerViews();
     const views=[...autoViews.entries()]
       .filter(([,entry])=>!entry.view.webContents.isDestroyed())
       .map(([viewKey,entry])=>({viewKey,accountId:entry.accountId,
         runId:entry.__displayedRunId||'',capturedAt:entry.__displayedFrameAt||0,
-        attached:!!entry.attached}));
+        attached:!!entry.attached,ready:!!entry.__ready}));
     return {views,frames:Object.fromEntries(views
       .filter(view=>view.runId && view.capturedAt)
       .map(view=>[view.runId,view.capturedAt]))};
@@ -1348,6 +1383,7 @@ function handleViewChannel(channel, argsJson) {
     try { rawArgs = JSON.parse(argsJson || "[]"); } catch (e) { /* 保持空 */ }
     if (!Array.isArray(rawArgs)) rawArgs = [rawArgs];
     dashboardPageActive = rawArgs[0] === true;
+    if (dashboardPageActive) adoptRunningWorkerViews();
     diagLive("大屏激活状态", dashboardPageActive, "views=", autoViews.size);
     if (!dashboardPageActive) {
       for (const entry of autoViews.values()) {

@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from app import comment_likes, comment_tree
+from app.execution import douyin_emoji
 from app.runtime import browser, store
 from app.runtime.runners import Ctx, _evt, _fail, log  # noqa: SLF001 同包约定
 
@@ -63,7 +64,7 @@ RECOMMEND_MAX_COMMENTS = 200   # 候选视频的评论数上限（壳页面口�
 RECOMMEND_CHECK_LIMIT = 200    # 互检每视频最多读取条数（目标视频本就 <200，一次读全）
 RECOMMEND_DEFAULT_SAMPLES = 5  # 未配置每账号样本数量时的默认值（UI 建议 5 条以内）
 READY_WAIT = (5.0, 10.0)       # 样本就绪后的随机等待（壳页面口径：5–10 秒）
-EMOJI_POOL = ("👍", "❤️", "🔥", "🎉", "😊", "👏", "💪", "✨", "😄", "💯")
+EMOJI_POOL = douyin_emoji.POSITIVE_EMOJI
 _MODE_LABELS = {"persona": "账号人设", "emoji": "随机正向表情", "custom": "自定义内容"}
 
 # 每账号结论状态 → 壳页面文案键（前端按 status 映射「全部正常/有疑似吞评/…」）

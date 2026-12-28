@@ -246,3 +246,35 @@ def test_legacy_bundled_offline_record_is_discarded(isolated_state):
     after = license_local.load_state()
     assert after["active_code"] is None
     assert after["codes"] == []
+
+
+def test_basic_als_code_maps_to_trial_quota(isolated_state, monkeypatch, tmp_path):
+    """试用版(basic) ALS 码应标记 isTrial=True，提示词试跑按 20 次/月计；商业档仍 200。"""
+    from app import ai_personas
+
+    code = "ALS-B2PB-9LQ2S67C-H4X6"
+    now = datetime.now(timezone.utc)
+    state = license_local.load_state()
+    state["active_code"] = code
+    state["codes"].append({
+        "code": code,
+        "status": "used",
+        "plan": "basic",
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=30)).isoformat(),
+        "activated_at": now.isoformat(),
+        "activate_count": 1,
+    })
+    license_local.save_state(state)
+    monkeypatch.setattr(license_local, "_admin_recheck", lambda c: ("valid", "", "basic"))
+
+    auth = license_local.auth_overlay()
+    assert auth["isFree"] is False
+    assert auth["isTrial"] is True
+    assert auth["planType"] == "试用版"
+    assert ai_personas.persona_test_quota(tmp_path / "lead_system.db", auth)["limit"] == 20
+
+    monkeypatch.setattr(license_local, "_admin_recheck", lambda c: ("valid", "", "ultimate"))
+    auth_pro = license_local.auth_overlay()
+    assert auth_pro["isTrial"] is False
+    assert ai_personas.persona_test_quota(tmp_path / "lead_system.db", auth_pro)["limit"] == 200

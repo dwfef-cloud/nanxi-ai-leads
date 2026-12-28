@@ -3,25 +3,26 @@
  * 评论获客 · 看门狗（leadgen-watchdog）
  *
  * 作用：定时巡检「评论获客」任务；只要被盯着的任务自己停掉 / 失败 / 掉线（幽灵），
- *       就通过桌面壳页面上的「重启」按钮把它重新启动（等价于人工点一下「重启」）。
+ *       就通过后端 IPC（restart-leadgen-account）把该任务里已停止的账号重新启动
+ *       （多账号任务只重启掉线的那一个账号，其余仍在运行的账号不受影响）。
  *
  * 用法：
  *   node watchdog.mjs --once                 单次巡检（Windows 计划任务每分钟调一次）
  *   node watchdog.mjs --status               打印当前巡检结论
- *   node watchdog.mjs --restart <taskId>     立即重启某个任务（忽略手动停止保护）
+ *   node watchdog.mjs --restart <taskId>     立即重启某个任务里已停止的账号（忽略手动停止保护）
  *   node watchdog.mjs --unpause <taskId>     恢复对某任务的自动重启（清除暂停标记）
  *   node watchdog.mjs --watch <taskId> <显示名>  把任务加入盯守名单
  *   node watchdog.mjs --unwatch <taskId>     把任务移出盯守名单
  *
  * 规则：
- *   - 状态为 running 且有活线程 → 正常
- *   - 状态为 running 但后端没有任何活线程（幽灵）→ 连续 ghostGraceSeconds 秒后按失败处理
- *   - 状态为 failed / stopped / interrupted / completed（非手动停止）→ 重启
- *   - 任务被人工点「停止」（endReason=manual_stop）→ 自动暂停盯守，不重启
- *   - 每小时最多重启 maxRestartsPerHour 次，两次重启至少间隔 restartBackoffSeconds 秒
+ *   - 账号有活线程 → 正常
+ *   - 账号记录显示运行中但后端没有活线程（幽灵）→ 连续 ghostGraceSeconds 秒后按失败处理
+ *   - 账号已结束（failed / stopped / interrupted / completed，非人工停止）→ 重启该账号
+ *   - 任务被人工点「停止」（endReason=manual_stop）→ 自动暂停盯守，不重启；再次手动启动后自动恢复
+ *   - 每个账号每小时最多重启 maxRestartsPerHour 次，两次重启至少间隔 restartBackoffSeconds 秒
  *
  * 只读写本目录下的 config.json / state.json / watchdog.log，所有动作都走本机
- * 127.0.0.1:8899（后端 /ipc）与 127.0.0.1:9333（桌面壳 CDP，模拟点「重启」）。
+ * 127.0.0.1:8899（后端 /ipc）；--stop 仍通过 127.0.0.1:9333 CDP 点页面停止按钮。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,7 +41,6 @@ function ts(ms = Date.now()) {
   const d = new Date(ms);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
-function hms(ms) { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
 
 function log(msg) {
   try {
@@ -55,7 +55,14 @@ function loadConfig() {
   return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
 }
 function loadState() {
-  try { return JSON.parse(fs.readFileSync(STATE_PATH, 'utf8')); } catch { return { tasks: {}, hourHistory: [] }; }
+  try {
+    const value = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+    value.tasks = value.tasks || {};
+    value.hourHistory = value.hourHistory || [];
+    return value;
+  } catch {
+    return { tasks: {}, hourHistory: [] };
+  }
 }
 function saveState(state) {
   try { fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8'); } catch (e) { log('state.json 写入失败: ' + e.message); }
@@ -75,7 +82,7 @@ async function ipc(base, channel, arg) {
   return pkt.data;
 }
 
-/* ------------------------------ CDP 执行 ------------------------------ */
+/* ------------------------------ CDP 执行（仅 --stop 使用） ------------------------------ */
 
 async function cdpEvaluate(cdpPort, expression) {
   const listRes = await fetch(`http://127.0.0.1:${cdpPort}/json`, { signal: AbortSignal.timeout(5000) });
@@ -115,47 +122,6 @@ async function cdpEvaluate(cdpPort, expression) {
   });
 }
 
-/** 点桌面壳「评论获客」页上的某一行的「重启」→ 确认框「重 启」（antd 两字按钮中间会插空格） */
-function restartScript(label) {
-  return `(async () => {
-    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    const label = ${JSON.stringify(label)};
-    const vis = (el) => !!(el && el.offsetParent !== null);
-    const txt = (el) => ((el && el.innerText) || '').replace(/\\s+/g, '');
-    let root = document.querySelector('.leadgen-tasks-view');
-    if (!root) {
-      const nav = [...document.querySelectorAll('.nav-item')].find((e) => (e.textContent || '').includes('评论获客'));
-      if (!nav) return { ok: false, step: 'nav', msg: '侧栏没有「评论获客」入口' };
-      nav.click();
-      for (let i = 0; i < 25 && !root; i++) { await sleep(300); root = document.querySelector('.leadgen-tasks-view'); }
-      if (!root) return { ok: false, step: 'view', msg: '评论获客页面未打开' };
-      await sleep(600);
-    }
-    const refresh = [...root.querySelectorAll('button')].find((b) => /^刷\\s*新$/.test((b.innerText || '').trim()));
-    if (refresh) { refresh.click(); await sleep(2000); }
-    const rows = [...root.querySelectorAll('tbody tr')].filter((tr) => !tr.classList.contains('ant-table-measure-row'));
-    const tr = rows.find((tr) => [...tr.querySelectorAll('td')].some((td) => (td.innerText || '').trim() === label));
-    if (!tr) return { ok: false, step: 'row', msg: '任务列表里没找到「' + label + '」' };
-    const btn = [...tr.querySelectorAll('button')].find((b) => txt(b) === '重启');
-    if (!btn) return { ok: false, step: 'button', msg: '该行没有「重启」按钮：' + (tr.innerText || '').replace(/\\s+/g, ' ').slice(0, 120) };
-    btn.click();
-    // 等确认框出现（antd Modal.confirm，按钮文案被插空格）
-    let modal = null;
-    for (let i = 0; i < 15 && !modal; i++) {
-      await sleep(200);
-      modal = [...document.querySelectorAll('.ant-modal-confirm')].filter(vis).pop() || null;
-    }
-    if (!modal) return { ok: false, step: 'confirm', msg: '点「重启」后没有出现确认框' };
-    const okBtn = [...modal.querySelectorAll('button')].find((b) => /^重启$/.test(txt(b)));
-    if (!okBtn) return { ok: false, step: 'confirm-btn', msg: '确认框里没找到「重启」按钮：' + [...modal.querySelectorAll('button')].map(txt).join('|') };
-    okBtn.click();
-    await sleep(1500);
-    const toast = [...document.querySelectorAll('.ant-message, .el-message, .ant-notification, .el-notification')]
-      .map((e) => (e.innerText || '').trim()).filter(Boolean).join(' | ');
-    return { ok: true, step: 'clicked', toast: toast.slice(0, 200) };
-  })()`;
-}
-
 /** 点「停止」→ 确认框（给 --stop 用；正常巡检不会主动停止任务） */
 function stopScript(label) {
   return `(async () => {
@@ -191,7 +157,7 @@ function stopScript(label) {
   })()`;
 }
 
-/* ------------------------------ 核心巡检 ------------------------------ */
+/* ------------------------------ 任务/账号状态读取 ------------------------------ */
 
 async function fetchTasks(cfg) {
   const list = await ipc(cfg.apiBase, 'get-leadgen-tasks', {});
@@ -202,71 +168,96 @@ function taskLabel(rec) {
   return String(rec && rec.name || '').trim();
 }
 
-async function doRestart(cfg, state, rec, reasonText) {
-  const id = rec.id;
-  const label = taskLabel(rec);
-  const st = state.tasks[id] || (state.tasks[id] = { id, label });
-  st.label = label || st.label;
-  const now = Date.now();
-  st.lastRestartAt = now;
-  st.restarts = (st.restarts || []).filter((t) => now - t < 3600 * 1000);
-  st.restarts.push(now);
-  saveState(state);
-
-  log(`▶ 重启 ${id}（${label}）：${reasonText}`);
-  let result;
-  try {
-    result = await cdpEvaluate(cfg.cdpPort, restartScript(label));
-  } catch (e) {
-    log(`✖ 重启失败（CDP）：${e.message}`);
-    st.lastResult = 'cdp-error: ' + e.message;
-    return false;
+/** 任务配置里应参与运行的账号：优先 selectedAccounts，再补运行记录里的账号。 */
+function configuredAccounts(rec) {
+  const ids = [];
+  const push = (value) => {
+    let v = value;
+    if (v && typeof v === 'object') v = v.id || v.accountId || v.value;
+    v = String(v || '').trim();
+    if (v && !ids.includes(v)) ids.push(v);
+  };
+  const snapshot = (rec && rec.configSnapshot) || {};
+  if (Array.isArray(snapshot.selectedAccounts)) snapshot.selectedAccounts.forEach(push);
+  for (const run of (rec && rec.runs) || []) {
+    if (run && typeof run === 'object') push(run.accountId);
   }
-  if (!result || !result.ok) {
-    log(`✖ 重启失败（页面）：${JSON.stringify(result)}`);
-    st.lastResult = 'ui-fail: ' + JSON.stringify(result);
-    return false;
-  }
-  // 轮询确认任务记录是否真的回到 running
-  let finalRec = null;
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 1000));
-    try {
-      const list = await fetchTasks(cfg);
-      finalRec = list.find((t) => t.id === id) || null;
-      if (finalRec && finalRec.status === 'running') break;
-    } catch { /* 继续等 */ }
-  }
-  if (finalRec && finalRec.status === 'running') {
-    log(`✔ 重启成功 ${id} 当前状态=running${result.toast ? '（' + result.toast + '）' : ''}`);
-    st.lastResult = 'restarted';
-    st.lastRestartOkAt = Date.now();
-    st.ghostSince = null;
-    return true;
-  }
-  log(`✖ 重启后未确认到 running，${id} 当前状态=${finalRec ? finalRec.status : '未知'}${result.toast ? '（' + result.toast + '）' : ''}`);
-  st.lastResult = 'not-running-after-restart';
-  return false;
+  push(rec && rec.accountId);
+  return ids;
 }
 
-function restartAllowed(cfg, state, st) {
+function accountState(st, accountId) {
+  if (!st.accounts) st.accounts = {};
+  if (!st.accounts[accountId]) st.accounts[accountId] = { restarts: [] };
+  const as = st.accounts[accountId];
+  if (!Array.isArray(as.restarts)) as.restarts = [];
+  return as;
+}
+
+function accountRestartAllowed(cfg, as) {
   const now = Date.now();
-  const hist = (state.hourHistory || []).filter((t) => now - t < 3600 * 1000);
-  state.hourHistory = hist;
-  if (hist.length >= cfg.maxRestartsPerHour) {
-    return { ok: false, why: `本小时已重启 ${hist.length} 次，达到上限 ${cfg.maxRestartsPerHour}` };
+  as.restarts = as.restarts.filter((t) => now - t < 3600 * 1000);
+  const cap = Number(cfg.maxRestartsPerAccountPerHour || cfg.maxRestartsPerHour || 6);
+  if (as.restarts.length >= cap) {
+    return { ok: false, why: `本小时已重启 ${as.restarts.length} 次，达到上限 ${cap}` };
   }
-  if (st.lastRestartAt && now - st.lastRestartAt < cfg.restartBackoffSeconds * 1000) {
-    return { ok: false, why: `距上次重启不足 ${cfg.restartBackoffSeconds}s，等冷却` };
+  if (as.lastRestartAt && now - as.lastRestartAt < Number(cfg.restartBackoffSeconds || 120) * 1000) {
+    return { ok: false, why: `距上次重启不足 ${cfg.restartBackoffSeconds || 120}s，等冷却` };
   }
   return { ok: true };
 }
 
+async function restartAccount(cfg, state, st, rec, accountId, reasonText) {
+  const as = accountState(st, accountId);
+  const now = Date.now();
+  as.lastRestartAt = now;
+  as.restarts.push(now);
+  as.lastResult = 'restarting';
+  saveState(state);
+  log(`▶ 重启账号 ${rec.id}/${accountId}（${st.label || taskLabel(rec)}）：${reasonText}`);
+  let result;
+  try {
+    result = await ipc(cfg.apiBase, 'restart-leadgen-account', { leadgenTaskId: rec.id, accountId });
+  } catch (e) {
+    log(`✖ 重启账号失败（${rec.id}/${accountId}）：${e.message}`);
+    as.lastResult = 'ipc-error: ' + e.message;
+    return false;
+  }
+  if (!result || result.success !== true) {
+    log(`✖ 重启账号失败（${rec.id}/${accountId}）：${(result && result.error) || '未知错误'}`);
+    as.lastResult = 'failed: ' + ((result && result.error) || '');
+    return false;
+  }
+  // 确认该账号真的有活线程
+  let live = false;
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setTimeout(r, i === 0 ? 800 : 1000));
+    try {
+      const rt = await ipc(cfg.apiBase, 'get-runtime-status', {});
+      const active = (rt && rt.active) || [];
+      live = active.some((a) => (a.kind === 'leadgen' || !a.kind)
+        && String(a.leadgenTaskId || '') === String(rec.id)
+        && String(a.accountId || '') === String(accountId));
+      if (live) break;
+    } catch { /* 继续等 */ }
+  }
+  if (live) {
+    log(`✔ 账号已重新启动 ${rec.id}/${accountId}`);
+    as.lastResult = 'restarted';
+    as.lastRestartOkAt = Date.now();
+    as.ghostSince = null;
+    return true;
+  }
+  log(`✖ 重启后未确认到账号运行 ${rec.id}/${accountId}`);
+  as.lastResult = 'not-running-after-restart';
+  return false;
+}
+
+/* ------------------------------ 核心巡检 ------------------------------ */
+
 async function runOnce() {
   const cfg = loadConfig();
   const state = loadState();
-  state.tasks = state.tasks || {};
-  state.hourHistory = state.hourHistory || [];
   const now = Date.now();
 
   let tasks;
@@ -290,15 +281,18 @@ async function runOnce() {
   // config.watch 里配置的盯守任务：状态文件里没有就补进去
   for (const w of cfg.watch || []) {
     if (!w || !w.id) continue;
-    if (!state.tasks[w.id]) state.tasks[w.id] = { id: w.id, label: w.label || '' };
+    if (!state.tasks[w.id]) state.tasks[w.id] = { id: w.id, label: w.label || '', accounts: {} };
     else if (w.label) state.tasks[w.id].label = state.tasks[w.id].label || w.label;
   }
 
-  // 自动纳入：正在 running 的评论获客任务也盯上（已经手动暂停的不自动恢复）
+  // 自动纳入：正在运行的任务，以及刚刚非人工结束的任务（多账号全部掉线时也能及时拉起）
   if (cfg.autoWatch) {
     for (const rec of tasks) {
-      if (rec.status === 'running' && !state.tasks[rec.id]) {
-        state.tasks[rec.id] = { id: rec.id, label: taskLabel(rec) };
+      if (state.tasks[rec.id]) continue;
+      const endedAt = Number(rec.endedAt || 0);
+      const recentEnd = endedAt > 0 && now - endedAt < 15 * 60 * 1000 && rec.endReason !== 'manual_stop';
+      if (rec.status === 'running' || recentEnd) {
+        state.tasks[rec.id] = { id: rec.id, label: taskLabel(rec), accounts: {} };
         log(`＋ 发现运行中的任务并纳入盯守：${rec.id}（${taskLabel(rec)}）`);
       }
     }
@@ -308,7 +302,6 @@ async function runOnce() {
   for (const [id, st] of Object.entries(state.tasks)) {
     const rec = byId.get(id);
     if (!rec) {
-      // 任务可能被用户删了
       delete state.tasks[id];
       log(`－ 任务已不在列表，移出盯守：${id}`);
       continue;
@@ -316,56 +309,82 @@ async function runOnce() {
     st.label = taskLabel(rec);
     const status = String(rec.status || '');
     const endReason = String(rec.endReason || '');
-    const liveCount = active.filter((a) => (a.kind === 'leadgen' || !a.kind) && (String(a.leadgenTaskId || '') === id)).length;
+    const activeForTask = active.filter((a) => (a.kind === 'leadgen' || !a.kind)
+      && String(a.leadgenTaskId || '') === id);
+    const activeAccounts = new Set(activeForTask.map((a) => String(a.accountId || '')));
 
-    if (st.paused) { summary.push(`${id}：已暂停盯守（${st.pausedReason || ''}）`); continue; }
-    if (status === 'completed') {
-      // 达上限/正常跑完的一轮：按配置视作可重启（持续获客），除非用户要求不重启 completed
-      if (cfg.restartOnCompleted === false) { summary.push(`${id}：completed，不重启`); continue; }
-    }
-
-    if (status === 'running') {
-      if (liveCount > 0) {
-        st.ghostSince = null;
-        st.lastSeenRunningAt = now;
-        summary.push(`${id}：运行中（${liveCount} 个活线程）`);
+    // 人工停止：暂停整条任务；之后用户手动重新启动（出现活线程 / 状态回到 running）自动恢复盯守
+    if (st.paused) {
+      if (activeAccounts.size > 0 || status === 'running') {
+        st.paused = false;
+        delete st.pausedReason;
+        log(`↺ ${id}（${st.label}）重新运行中，恢复自动盯守`);
+      } else {
+        summary.push(`${id}：已暂停盯守（${st.pausedReason || ''}）`);
         continue;
       }
-      // 幽灵：记录还 running，但后端没有活线程
-      if (!st.ghostSince) { st.ghostSince = now; log(`！${id} 记录显示 running 但没有活线程（幽灵），观察中…`); }
-      if (now - st.ghostSince < cfg.ghostGraceSeconds * 1000) {
-        summary.push(`${id}：疑似幽灵，观察中`);
-        continue;
-      }
-      // 走到这里：确认幽灵，等同失败处理（后端对账多半已把它改成 stopped）
-      const allow = restartAllowed(cfg, state, st);
-      if (!allow.ok) { summary.push(`${id}：幽灵但${allow.why}`); log(`… ${id} 幽灵但${allow.why}`); continue; }
-      state.hourHistory.push(now);
-      const ok = await doRestart(cfg, state, rec, `running 但无活线程（幽灵）持续 ${Math.round((now - st.ghostSince) / 1000)}s`);
-      summary.push(`${id}：幽灵重启${ok ? '成功' : '失败'}`);
-      continue;
     }
-
-    // 终态
-    if (status === 'stopped' && endReason === 'manual_stop') {
+    if (status === 'stopped' && endReason === 'manual_stop' && activeAccounts.size === 0) {
       st.paused = true;
       st.pausedReason = 'manual_stop';
       log(`■ ${id}（${st.label}）被人工停止（manual_stop），暂停自动重启；需要恢复请运行 --unpause ${id}`);
       summary.push(`${id}：人工停止，已暂停盯守`);
       continue;
     }
-
-    // failed / stopped / interrupted / completed ...
-    const allow = restartAllowed(cfg, state, st);
-    if (!allow.ok) {
-      summary.push(`${id}：${status}(${endReason}) 但${allow.why}`);
-      if (st.lastResult !== 'wait:' + allow.why) log(`… ${id} 需要重启但${allow.why}`);
-      st.lastResult = 'wait:' + allow.why;
+    if (status === 'completed' && cfg.restartOnCompleted === false && activeAccounts.size === 0) {
+      summary.push(`${id}：completed，不重启`);
       continue;
     }
-    state.hourHistory.push(now);
-    const ok = await doRestart(cfg, state, rec, `状态=${status}${endReason ? '，endReason=' + endReason : ''}`);
-    summary.push(`${id}：${status} → 重启${ok ? '成功' : '失败'}`);
+
+    const accounts = configuredAccounts(rec);
+    if (!accounts.length) {
+      summary.push(`${id}：未找到配置账号，跳过`);
+      continue;
+    }
+    for (const accountId of accounts) {
+      const as = accountState(st, accountId);
+      if (activeAccounts.has(accountId)) {
+        as.ghostSince = null;
+        as.lastSeenRunningAt = now;
+        as.lastResult = 'running';
+        summary.push(`${id}/${accountId}：运行中`);
+        continue;
+      }
+      const accountRuns = (rec.runs || []).filter((r) => r && String(r.accountId || '') === accountId);
+      const latest = accountRuns.length ? accountRuns[accountRuns.length - 1] : null;
+      const latestStatus = String(latest && latest.status || '');
+      const latestReason = String(latest && latest.endReason || '');
+      const latestEnded = !!(latest && (latest.endedAt
+        || ['failed', 'stopped', 'interrupted', 'completed'].includes(latestStatus)));
+      if (latestReason === 'manual_stop') {
+        summary.push(`${id}/${accountId}：人工停止，不重启`);
+        continue;
+      }
+      if (!latestEnded) {
+        // 幽灵：记录还挂着运行中，但后端没有任何活线程
+        if (!as.ghostSince) {
+          as.ghostSince = now;
+          log(`！${id}/${accountId} 记录显示运行中但没有活线程（幽灵），观察中…`);
+        }
+        if (now - as.ghostSince < Number(cfg.ghostGraceSeconds || 120) * 1000) {
+          summary.push(`${id}/${accountId}：疑似幽灵，观察中`);
+          continue;
+        }
+      }
+      const allow = accountRestartAllowed(cfg, as);
+      if (!allow.ok) {
+        summary.push(`${id}/${accountId}：${latestEnded ? `${latestStatus || '已结束'}(${latestReason})` : '幽灵'} 但${allow.why}`);
+        if (as.lastResult !== 'wait:' + allow.why) log(`… ${id}/${accountId} 需要重启但${allow.why}`);
+        as.lastResult = 'wait:' + allow.why;
+        continue;
+      }
+      const reason = latestEnded
+        ? `状态=${latestStatus || '已结束'}${latestReason ? '，endReason=' + latestReason : ''}`
+        : `running 但无活线程（幽灵）持续 ${Math.round((now - as.ghostSince) / 1000)}s`;
+      const ok = await restartAccount(cfg, state, st, rec, accountId, reason);
+      if (ok) as.ghostSince = null;
+      summary.push(`${id}/${accountId}：${latestEnded ? (latestStatus || '已结束') : '幽灵'} → 重启${ok ? '成功' : '失败'}`);
+    }
   }
 
   saveState(state);
@@ -391,14 +410,17 @@ async function main() {
     const state = loadState();
     let tasks = [];
     try { tasks = await fetchTasks(cfg); } catch (e) { console.log('后端不可用: ' + e.message); }
-    const byId = new Map(tasks.map((t) => [t.id, t]));
+    const byId = new Map(tasks.map((t) => [String(t.id), t]));
     const out = [];
     for (const [id, st] of Object.entries(state.tasks || {})) {
       const r = byId.get(id);
       out.push({
         id, label: st.label, status: r ? r.status : '(不在列表)',
         endReason: r ? r.endReason : '', paused: !!st.paused, pausedReason: st.pausedReason || '',
-        lastResult: st.lastResult || '', restartsLastHour: (st.restarts || []).filter((t) => Date.now() - t < 3600 * 1000).length,
+        accounts: Object.fromEntries(Object.entries(st.accounts || {}).map(([acct, as]) => [acct, {
+          lastResult: as.lastResult || '',
+          restartsLastHour: (as.restarts || []).filter((t) => Date.now() - t < 3600 * 1000).length,
+        }])),
       });
     }
     console.log(JSON.stringify(out, null, 2));
@@ -416,7 +438,15 @@ async function main() {
       delete state.tasks[id];
       log(`－ 手动移出盯守：${id}`);
     } else {
-      if (state.tasks[id]) { state.tasks[id].paused = false; delete state.tasks[id].pausedReason; log(`↺ 恢复自动重启：${id}`); }
+      if (state.tasks[id]) {
+        state.tasks[id].paused = false;
+        delete state.tasks[id].pausedReason;
+        for (const as of Object.values(state.tasks[id].accounts || {})) {
+          as.lastRestartAt = 0;
+          as.restarts = [];
+        }
+        log(`↺ 恢复自动重启：${id}`);
+      }
     }
     saveState(state);
     console.log(JSON.stringify(state.tasks, null, 2));
@@ -431,10 +461,15 @@ async function main() {
     const tasks = await fetchTasks(cfg);
     const rec = tasks.find((t) => t.id === id);
     if (!rec) { console.error('任务不存在: ' + id); process.exit(1); }
-    const ok = await doRestart(cfg, state, rec, '手动 --restart');
+    const st = state.tasks[id] || (state.tasks[id] = { id, label: taskLabel(rec), accounts: {} });
+    st.paused = false;
+    let okCount = 0;
+    for (const accountId of configuredAccounts(rec)) {
+      if (await restartAccount(cfg, state, st, rec, accountId, '手动 --restart')) okCount += 1;
+    }
     saveState(state);
-    console.log(ok ? 'OK' : 'FAILED');
-    process.exit(ok ? 0 : 1);
+    console.log(okCount > 0 ? 'OK' : 'FAILED');
+    process.exit(okCount > 0 ? 0 : 1);
   }
   if (cmd === '--stop') {
     const id = argv[1];

@@ -2087,12 +2087,266 @@ def _knowledge_base_reset(_: Any) -> dict:
         return {"success": False, "error": f"知识库恢复失败：{exc}"}
 
 
+# ── 知识库 · 采集长尾词（抖音搜索下拉联想） ─────────────────────────────────
+# 启动技能引擎（Node + Playwright 真实浏览器）在后台线程采集；进度轮询 status；
+# 采集完成后由引擎把词条自动写入对应行业 keywords（见 longtail_miner）。
+def _longtail_mine_start(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import longtail_miner
+        job = longtail_miner.start_mine(
+            str(payload.get("industry") or ""),
+            payload.get("keyword"),
+            payload.get("delay"),
+        )
+        return {"success": True, "job": job}
+    except (ValueError, RuntimeError, OSError) as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _longtail_mine_status(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import longtail_miner
+        job = longtail_miner.status(
+            industry=str(payload.get("industry") or "") or None,
+            job_id=str(payload.get("jobId") or "") or None,
+        )
+        return {"success": True, "job": job}
+    except (ValueError, RuntimeError, OSError) as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _longtail_mine_stop(args: Any) -> dict:
+    """停止采集：结束采集引擎进程树；已抓到的联想词先保留，等用户决定是否存入知识库。"""
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import longtail_miner
+        job = longtail_miner.stop_mine(
+            industry=str(payload.get("industry") or "") or None,
+            job_id=str(payload.get("jobId") or "") or None,
+        )
+        return {"success": True, "job": job}
+    except (ValueError, RuntimeError, OSError) as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _longtail_mine_save(args: Any) -> dict:
+    """把停止 / 中断 / 失败任务已找到的长尾词存入知识库对应行业的 keywords。"""
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import longtail_miner
+        job = longtail_miner.save_partial(
+            job_id=str(payload.get("jobId") or "") or None,
+            industry=str(payload.get("industry") or "") or None,
+        )
+        return {"success": True, "job": job}
+    except (ValueError, RuntimeError, OSError) as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _longtail_mine_discard(args: Any) -> dict:
+    """丢弃停止 / 中断任务已找到的长尾词，不写入知识库。"""
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import longtail_miner
+        job = longtail_miner.discard_partial(
+            job_id=str(payload.get("jobId") or "") or None,
+            industry=str(payload.get("industry") or "") or None,
+        )
+        return {"success": True, "job": job}
+    except (ValueError, RuntimeError, OSError) as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _longtail_mine_salvage_status(args: Any) -> dict:
+    """任务记录丢失（如旧版后端重启）时，按核心词统计采集词库里已经找到的联想词。"""
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import longtail_miner
+        info = longtail_miner.salvage_status(str(payload.get("keyword") or ""))
+        return {"success": True, **info}
+    except (ValueError, RuntimeError, OSError) as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _longtail_mine_salvage_save(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import longtail_miner
+        result = longtail_miner.salvage_save(
+            str(payload.get("industry") or ""),
+            str(payload.get("keyword") or ""),
+        )
+        return {"success": True, "result": result}
+    except (ValueError, RuntimeError, OSError) as exc:
+        return {"success": False, "error": str(exc)}
+
+
+# ── 知识库 · 评论意向词（评论统计 + AI 意图研判 + 回写线索库） ────────────────
+# 统计按 IP 人设分开；AI 研判后台线程分批写回 knowledge_base.json 的
+# industry.intentWords；人工编辑意向词 → 同步该 IP 下评论含该词的线索
+# （leads.intent_level / score / insight_json.aiIntentAnalysis）。
+_IW_ERRORS = (ValueError, RuntimeError, OSError, sqlite3.Error, KeyError, TypeError)
+
+
+def _intent_words_overview(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        return {"success": True, **intent_words.overview(str(payload.get("industry") or ""))}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": f"意向词概览读取失败：{exc}"}
+
+
+def _intent_words_scan(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        # scope 传了就按它统计（{} = 全部线索）；没传 = 沿用上次保存的范围
+        if "scope" in payload:
+            res = intent_words.scan_industry(str(payload.get("industry") or ""), payload.get("scope") or {})
+        else:
+            res = intent_words.scan_industry(str(payload.get("industry") or ""))
+        return {"success": True, **res}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": f"意向词统计失败：{exc}"}
+
+
+def _intent_words_judge_start(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        kw: dict[str, Any] = {}
+        if "scope" in payload:
+            kw["scope"] = payload.get("scope") or {}
+        job = intent_words.start_judge(
+            str(payload.get("industry") or ""),
+            str(payload.get("ipKey") or "") or None,
+            bool(payload.get("rejudge")),
+            **kw,
+        )
+        return {"success": True, "job": job}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _intent_words_judge_status(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        job = intent_words.status(
+            industry=str(payload.get("industry") or "") or None,
+            job_id=str(payload.get("jobId") or "") or None,
+        )
+        return {"success": True, "job": job}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _intent_words_save(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        res = intent_words.save_word(
+            str(payload.get("industry") or ""),
+            str(payload.get("ipKey") or ""),
+            str(payload.get("word") or ""),
+            str(payload.get("type") or ""),
+            str(payload.get("level") or ""),
+            str(payload.get("reason") or ""),
+            bool(payload.get("sync", True)),
+        )
+        return {"success": True, **res}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _intent_words_restore(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        res = intent_words.restore_word(
+            str(payload.get("industry") or ""),
+            str(payload.get("ipKey") or ""),
+            str(payload.get("word") or ""),
+        )
+        return {"success": True, **res}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _intent_words_delete(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        res = intent_words.delete_items(
+            str(payload.get("industry") or ""),
+            payload.get("groups") if isinstance(payload.get("groups"), list) else [],
+            payload.get("words") if isinstance(payload.get("words"), list) else [],
+        )
+        return {"success": True, **res}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": f"删除所选失败：{exc}"}
+
+
+def _intent_words_assign(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        res = intent_words.assign_items(
+            str(payload.get("industry") or ""),
+            payload.get("target") if isinstance(payload.get("target"), dict) else {},
+            payload.get("groups") if isinstance(payload.get("groups"), list) else [],
+            payload.get("words") if isinstance(payload.get("words"), list) else [],
+        )
+        return {"success": True, **res}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": f"设为人设失败：{exc}"}
+
+
+def _intent_words_leads(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        res = intent_words.leads_for_word(
+            str(payload.get("industry") or ""),
+            str(payload.get("ipKey") or ""),
+            str(payload.get("word") or ""),
+            int(payload.get("limit") or 80),
+            int(payload.get("offset") or 0),
+        )
+        return {"success": True, **res}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": f"关联线索读取失败：{exc}"}
+
+
+def _intent_words_lead_save(args: Any) -> dict:
+    payload = args if isinstance(args, dict) else {}
+    try:
+        from app import intent_words
+        res = intent_words.save_lead_intent(
+            str(payload.get("leadId") or ""),
+            str(payload.get("level") or ""),
+            str(payload.get("reason") or ""),
+            str(payload.get("type") or ""),
+        )
+        return {"success": True, **res}
+    except _IW_ERRORS as exc:
+        return {"success": False, "error": str(exc)}
+
+
 def _persona_test_quota(_: dict) -> dict:
     return {"success": True, "data": ai_personas.persona_test_quota(DB_PATH, license_local.auth_overlay())}
 
 
 def _persona_test(payload: dict) -> dict:
     return ai_personas.run_persona_test(DB_PATH, payload, license_local.auth_overlay())
+
+
+def _expand_persona_goal(payload: dict) -> dict:
+    """IP 人设页「你要找什么人？」AI 扩写（不占提示词试跑配额）。"""
+    return ai_personas.expand_persona_goal(DB_PATH, payload)
 
 
 def _test_task_model(payload: dict) -> dict:
@@ -2306,6 +2560,218 @@ def _start_task(payload: dict) -> dict:
     if not res.get("success"):
         return {"success": False, "msg": res.get("error") or "任务启动失败", **res}
     return res
+
+
+def _restart_leadgen_account(payload: dict) -> dict:
+    """单独重启评论获客任务里的某个账号（看门狗自动恢复用）。
+
+    多账号任务里一个账号失败/提前结束时，其它账号仍在运行；页面此时没有整条任务的
+    「重启」按钮，看门狗需要只拉起这一个账号。这里按任务配置快照重建该账号的启动
+    载荷（重新随机本轮上限、按账号绑定的重新套用人设），再走与页面完全相同的
+    「准备授权 → 激活作用域 → start-task」链路，不绕过任何授权校验。
+    """
+    import importlib.util
+    import random
+
+    from app import leadgen_pools
+    from app.api import task_logs
+    from app.execution.live_workflow import _account
+    from app.paths import DATA_DIR
+
+    body = payload if isinstance(payload, dict) else {}
+    leadgen_task_id = str(body.get("leadgenTaskId") or "").strip()
+    account_id = str(body.get("accountId") or "").strip()
+    if not leadgen_task_id or not account_id:
+        return {"success": False, "error": "缺少任务或账号"}
+    rec = leadgen_pools.load_records(DB_PATH).get(leadgen_task_id)
+    if not isinstance(rec, dict):
+        return {"success": False, "error": "任务记录不存在"}
+    try:
+        for item in task_runner.active_records():
+            if (str(item.get("leadgenTaskId") or "") == leadgen_task_id
+                    and str(item.get("accountId") or "") == account_id):
+                return {"success": True, "status": "running", "note": "该账号已在运行"}
+    except Exception:  # noqa: BLE001
+        pass
+    snapshot = rec.get("configSnapshot")
+    if not isinstance(snapshot, dict) or not snapshot:
+        return {"success": False, "error": "任务缺少配置快照，无法自动重启"}
+    config = json.loads(json.dumps(snapshot, ensure_ascii=False))
+    try:
+        account = _account(DB_PATH, account_id)
+    except Exception:  # noqa: BLE001
+        return {"success": False, "error": "执行账号不存在或不可用"}
+
+    def pick(lo_key: str, hi_key: str, fallback_key: str = "") -> int:
+        def number(key: str, default: int) -> int:
+            try:
+                value = int(config.get(key))
+            except (TypeError, ValueError):
+                return default
+            return value if value > 0 else default
+        low = number(lo_key, 0)
+        high = number(hi_key, 0)
+        if low and high:
+            return random.randint(min(low, high), max(low, high))
+        if low or high:
+            return low or high
+        return number(fallback_key, 0)
+
+    runs = [r for r in (rec.get("runs") or []) if isinstance(r, dict)]
+    account_runs = [r for r in runs if str(r.get("accountId") or "") == account_id]
+    last_keyword = ""
+    for item in reversed(account_runs):
+        if str(item.get("keywords") or "").strip():
+            last_keyword = str(item.get("keywords") or "").strip()
+            break
+    account_keywords = (config.get("accountKeywords") or {}).get(account_id) or ""
+    keywords = str(account_keywords).strip() or last_keyword
+    if not keywords:
+        raw = str(config.get("keywords") or "")
+        parts = [p.strip() for p in re.split(r"[,，\s\n]+", raw) if p.strip()]
+        keywords = parts[0] if parts else ""
+
+    sources = config.get("videoSources")
+    if not isinstance(sources, list) or not sources:
+        sources = ["search"]
+    sources = [s for s in sources if s in {"search", "follow", "recommend", "like", "specific", "hashtag"}]
+    if "search" in sources and not keywords.strip():
+        sources = [s for s in sources if s != "search"]
+    if "specific" in sources and not str(config.get("specifiedUrls") or "").strip():
+        sources = [s for s in sources if s != "specific"]
+    if not sources:
+        return {"success": False, "error": "该账号没有可用的视频来源（搜索关键词/话题/指定视频为空）"}
+
+    now_ms = int(time.time() * 1000)
+    run_task_id = f"task_{account_id}_{now_ms}"
+    own_names: list[str] = []
+    try:
+        for row in _rows("SELECT name,nickname FROM accounts"):
+            for value in (row.get("nickname"), row.get("name")):
+                text = str(value or "").strip()
+                if text and text not in own_names:
+                    own_names.append(text)
+    except Exception:  # noqa: BLE001
+        pass
+    launch = {**config}
+    launch.update({
+        "leadgenTaskId": leadgen_task_id,
+        "taskId": run_task_id,
+        "accountId": account_id,
+        "platform": str(account.get("platform") or "douyin"),
+        "name": str(account.get("name") or ""),
+        "nickname": str(account.get("nickname") or ""),
+        "keywords": keywords,
+        "useGlobalKeywordPool": False,
+        "useGlobalHashtagPool": False,
+        "useGlobalHashtagVideoPool": False,
+        "useGlobalSpecificVideoPool": False,
+        "hashtagQueueToken": "",
+        "videoSources": sources,
+        "videoMax": pick("videoMin", "videoMax", "videoMax") or 5,
+        "interactionLimit": pick("interactionLimitMin", "interactionLimitMax", "interactionLimit") or 20,
+        "followLimit": pick("followLimitMin", "followLimitMax", "followLimit") or 10,
+        "dmLimit": pick("dmLimitMin", "dmLimitMax", "dmLimit") or 10,
+        "isRestart": True,
+        "isResume": False,
+        "useBuiltIn": True,
+        "interactedUsers": own_names,
+        "authInfo": {"isFree": False},
+        "trigger": "watchdog",
+    })
+    if config.get("profileShareLimitEnabled"):
+        launch["profileShareLimit"] = pick("profileShareLimitMin", "profileShareLimitMax", "profileShareLimit")
+    # 与页面启动时一致的账号人设绑定：绑定了有效人设就套用该人设的聊天/首作/视频设定，
+    # 没绑定则关闭 AI 生成；意向词由 normalize(account_id=...) 再按绑定人设解析。
+    persona_id = (config.get("accountPersonas") or {}).get(account_id)
+    persona = None
+    if persona_id and persona_id != "none":
+        persona = next((p for p in (config.get("personas") or [])
+                        if isinstance(p, dict) and str(p.get("id") or "") == str(persona_id)), None)
+    if persona:
+        role = str(persona.get("role") or "").strip()
+        goal = str(persona.get("purpose") or persona.get("goal") or "").strip()
+        style = str(persona.get("style") or "").strip()
+        prompt = str(persona.get("prompt") or "").strip() or (
+            f"身份：{role or '专业客服代表'}；目的：{goal or '为用户提供解答和优质咨询体验'}"
+            + (f"；风格：{style}" if style else ""))
+        launch.update({
+            "aiReplyMode": True, "aiRole": role, "aiGoal": goal, "aiStyle": style,
+            "personaId": str(persona.get("id") or ""), "aiPrompt": prompt,
+            "firstPostGoal": str(persona.get("firstPostGoal") or ""),
+            "firstPostStyle": str(persona.get("firstPostStyle") or ""),
+            "firstPostPrompt": str(persona.get("firstPostPrompt") or ""),
+            "videoGoal": str(persona.get("videoGoal") or ""),
+            "videoStyle": str(persona.get("videoStyle") or ""),
+            "videoPrompt": str(persona.get("videoPrompt") or ""),
+        })
+    else:
+        launch.update({"aiReplyMode": False, "personaId": ""})
+
+    # 与桌面壳相同的授权准备：生成作用域文件并按 payload 指纹激活；随后启动。
+    try:
+        tool_path = Path(__file__).resolve().parents[2] / "tools" / "prepare_live_stream_scope.py"
+        spec = importlib.util.spec_from_file_location("_prepare_live_stream_scope", tool_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(module)
+        temp_dir = DATA_DIR / "acceptance" / "leadgen_scopes"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_file = temp_dir / f".restart-{leadgen_task_id}-{account_id}-{uuid.uuid4().hex[:8]}.json"
+        prepared = module.prepare(DB_PATH, launch, temp_file)
+        scope = json.loads(Path(prepared["scopeFile"]).read_text(encoding="utf-8"))
+        try:
+            temp_file.unlink()
+        except OSError:
+            pass
+        activated = _activate_leadgen_scope({"scope": scope, "taskPayload": launch})
+        if not activated.get("success"):
+            return {"success": False, "error": activated.get("error") or "激活授权范围失败"}
+    except Exception as exc:  # noqa: BLE001
+        return {"success": False, "error": str(exc) or "准备重启授权失败"}
+
+    # 先记一条运行中的占位记录，页面刷新后能立刻看到该账号已重新启动。
+    runs.append({
+        "automationTaskId": run_task_id,
+        "accountId": account_id,
+        "startedAt": now_ms,
+        "endedAt": None,
+        "status": "running",
+        "endReason": "",
+        "keywords": keywords,
+    })
+    leadgen_pools.update_task_record(DB_PATH, leadgen_task_id, {
+        "status": "running",
+        "runs": runs[-30:],
+        "endedAt": None,
+        "endReason": "",
+    })
+    result = _start_task(launch)
+    if not result.get("success"):
+        error = result.get("error") or result.get("msg") or "启动失败"
+        # 启动被拒/失败：把刚写的占位运行记录标为失败，避免页面一直显示运行中。
+        failed = int(time.time() * 1000)
+        for item in runs:
+            if item.get("automationTaskId") == run_task_id:
+                item.update({"endedAt": failed, "status": "failed", "endReason": "restart_failed",
+                             "message": error})
+        other_live = any(
+            str(item.get("leadgenTaskId") or "") == leadgen_task_id
+            and str(item.get("accountId") or "") != account_id
+            for item in task_runner.active_records())
+        if other_live:
+            patch = {"status": "running", "runs": runs[-30:], "endedAt": None, "endReason": ""}
+        else:
+            patch = {"status": "failed", "runs": runs[-30:], "endedAt": failed,
+                     "endReason": "restart_failed"}
+        leadgen_pools.update_task_record(DB_PATH, leadgen_task_id, patch)
+        return {"success": False, "error": error}
+    label = str(account.get("nickname") or account.get("name") or account_id)
+    task_logs.append(DB_PATH, run_task_id, leadgen_task_id, account_id,
+                     f"账号「{label}」已自行停止或失败，看门狗已自动重启该账号", "warning",
+                     ts=now_ms, run_id=str(result.get("runId") or ""))
+    return {"success": True, "taskId": run_task_id, "accountId": account_id,
+            "runId": result.get("runId", ""), "status": "running"}
 
 
 def _live_acceptance_action(payload: dict) -> dict:
@@ -6639,6 +7105,7 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "cancel-leadgen-prepared": _cancel_leadgen_prepared,
     "pause-leadgen-task": lambda a: task_runner.pause_task(a.get("taskId", ""), True),
     "resume-leadgen-task": lambda a: task_runner.pause_task(a.get("taskId", ""), False),
+    "restart-leadgen-account": _restart_leadgen_account,
     "save-task-config": _save_task_config,
     "save-task-config-sync": _save_task_config,
     # AI 智能体人设库（真实落库）
@@ -6656,8 +7123,28 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "get-knowledge-base": _knowledge_base_get,
     "save-knowledge-base": _knowledge_base_save,
     "reset-knowledge-base": _knowledge_base_reset,
+    # 知识库 · 采集长尾词：启动抖音长尾词采集 / 轮询采集进度
+    "longtail-mine-start": _longtail_mine_start,
+    "longtail-mine-status": _longtail_mine_status,
+    "longtail-mine-stop": _longtail_mine_stop,
+    "longtail-mine-save": _longtail_mine_save,
+    "longtail-mine-discard": _longtail_mine_discard,
+    "longtail-mine-salvage-status": _longtail_mine_salvage_status,
+    "longtail-mine-salvage-save": _longtail_mine_salvage_save,
+    # 知识库 · 评论意向词：概览 / 统计 / AI 研判 / 编辑同步 / 关联线索
+    "intent-words-overview": _intent_words_overview,
+    "intent-words-scan": _intent_words_scan,
+    "intent-words-judge-start": _intent_words_judge_start,
+    "intent-words-judge-status": _intent_words_judge_status,
+    "intent-words-save": _intent_words_save,
+    "intent-words-restore": _intent_words_restore,
+    "intent-words-leads": _intent_words_leads,
+    "intent-words-lead-save": _intent_words_lead_save,
+    "intent-words-delete": _intent_words_delete,
+    "intent-words-assign": _intent_words_assign,
     "get-persona-test-quota": _persona_test_quota,
     "dev-test-persona-ai": _persona_test,
+    "expand-persona-goal": _expand_persona_goal,
     "get-task-model-settings": lambda a: ai_personas.public_model_settings(DB_PATH),
     "save-task-model-settings": lambda a: ai_personas.save_model_settings(DB_PATH, a),
     "test-task-model": _test_task_model,

@@ -40,15 +40,17 @@
          必须在 navigation-groups.js 之后加载，才能读到分组重排后的 order。 -->
     <script src="./industry-playbook-entry.js?v=20261218-nav-active-fix-v3"></script>
     <!-- IP定位 / 养号 改版工作台（注入式覆盖层，保留原生页面与数据通道，不改 bundle）。 -->
-    <script src="./ip-persona-entry.js?v=20261219-pb-edit2"></script>
+    <script src="./ip-persona-entry.js?v=20261228-iwsel"></script>
     <script src="./account-nurture-entry.js?v=20261221-inter-today-v5"></script>
     <script src="./offline-entry.js?v=20261121-hidden-entry"></script>
     <script src="./model-settings-entry.js?v=20261224-model-section-in-settings"></script>
     <script src="./live-acceptance-entry.js?v=20261115"></script>
     <script src="./leadgen-runtime-controls.js?v=20261115-v2"></script>
+    <!-- 评论获客 · 搜索关键词：从知识库「采集长尾词」批量选词追加（只挂入口+选择器，不改 bundle） -->
+    <script src="./leadgen-kb-longtail-entry.js?v=20261228-kb-longtail-v3"></script>
     <script type="module" src="./task-countdown.js?v=20261129-countdown-event-time-v1"></script>
-    <script type="module" src="./assets/index-1pPBwPwk.js?v=20261222-leadgen-fix-v1"></script>
-    <script type="module" src="./assets/LiveDashboardRuntime.js?v=20261124-run-identity-v1"></script>
+    <script type="module" src="./assets/index-1pPBwPwk.js?v=20261227-noblack"></script>
+    <script type="module" src="./assets/LiveDashboardRuntime.js?v=20261227-noblack"></script>
     <link rel="stylesheet" href="./assets/index-P3z6CmKq.css">
     <!-- 全局配色：对齐「行业获客方案库」深海军蓝科技风。必须排在打包样式之后，
          否则 bundle 的 :root 变量会覆盖回来。以后改配色只改这个文件，不动 bundle。 -->

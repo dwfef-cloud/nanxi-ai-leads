@@ -98,6 +98,12 @@ def prepare(db, payload, output):
         caps["post-comment"] = config["interactionLimit"]
         if config.get("profileFirstCommentFallbackMode") == "reply":
             caps["reply-comment"] = config["interactionLimit"]
+    if config.get("enableDM"):
+        # 发私信前必须先关注或对其主页作品点赞/收藏/评论：即使没开首作互动，
+        # 也要给运行时补做的「私信前互动」留出作品点赞/收藏额度。
+        prereq_cap = min(config["interactionLimit"], config["dmLimit"])
+        for action in ("like-video", "favorite-video"):
+            caps[action] = max(caps.get(action, 0), prereq_cap)
     caps = {action: cap for action, cap in caps.items() if cap > 0}
     if not caps:
         raise ValueError("当前配置没有可执行的互动动作")

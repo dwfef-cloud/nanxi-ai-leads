@@ -41,6 +41,11 @@ SKIP_REASONS: dict[str, str] = {
 _RUN_STATUS = {"queued", "preparing", "running", "draining", "retrying",
                "blocked", "disabled", "stopped", "completed", "empty", "interrupted"}
 
+# 定时任务开启「自动重启」后：异常中断（桌面壳断开 / 线程异常 / 服务重启等）且未到
+# 每日结束时间，延迟一段时间重新领取剩余线索继续执行；同一执行时段内最多重启次数。
+AUTO_RESTART_DELAY_MS = 60_000
+AUTO_RESTART_MAX_PER_WINDOW = 20
+
 _DDL = """
 CREATE TABLE IF NOT EXISTS batch_follow_tasks (
     id TEXT PRIMARY KEY,
@@ -281,6 +286,148 @@ def daily_end_ms(schedule: Mapping, now_ms: int | None = None) -> int:
     return int(target * 1000)
 
 
+def _daily_window_start_ms(schedule: Mapping, now_ms: int) -> int:
+    """daily 时段开始时间戳（毫秒），用于统计同一时段内的自动重启次数。"""
+    end = daily_end_ms(schedule, now_ms)
+    if not end:
+        return 0
+    start_min = _hm_minutes(schedule.get("startHm"))
+    end_min = _hm_minutes(schedule.get("endHm"))
+    if start_min is None or end_min is None:
+        return 0
+    duration = (end_min - start_min) % (24 * 60)
+    if duration <= 0:
+        duration = 24 * 60
+    return end - duration * 60_000
+
+
+def _auto_restart_delay_ms(schedule: Mapping, run_status: str, *,
+                           manual_stop: bool, interrupted: bool,
+                           unfinished: bool, ended_ms: int) -> int:
+    """返回自动重启的 next_run_ms；不满足条件返回 0。
+
+    仅 daily 定时任务、未到结束时间、非人工停止、异常中断且有未处理线索时重启。
+    """
+    if manual_stop or not unfinished:
+        return 0
+    if not (interrupted or run_status == "stopped"):
+        return 0
+    end_ms = daily_end_ms(schedule, ended_ms)
+    if not end_ms or ended_ms >= end_ms:
+        return 0
+    retry_ms = int(ended_ms) + AUTO_RESTART_DELAY_MS
+    return retry_ms if retry_ms < end_ms else 0
+
+
+def _auto_restart_next_ms(con: sqlite3.Connection, task_row: Mapping, run_id: str,
+                          ended_ms: int, run_status: str, *,
+                          manual_stop: bool = False, interrupted: bool = False) -> int:
+    if manual_stop or not bool(task_row["enabled"]):
+        return 0
+    schedule = _json(task_row["schedule"], {})
+    if str(schedule.get("type") or "") != "daily":
+        return 0
+    cfg = _json(task_row["config"], {})
+    if cfg.get("autoRestart") is not True:
+        return 0
+    run = con.execute(
+        "SELECT total,current,status FROM batch_follow_runs WHERE id=?", (run_id,)).fetchone()
+    if not run:
+        return 0
+    total = int(run["total"] or 0)
+    current = int(run["current"] or 0)
+    status = str(run["status"] or run_status or "")
+    retry_ms = _auto_restart_delay_ms(
+        schedule, status, manual_stop=manual_stop, interrupted=interrupted,
+        unfinished=current < total, ended_ms=ended_ms)
+    if not retry_ms:
+        return 0
+    win_start = _daily_window_start_ms(schedule, ended_ms)
+    if win_start:
+        count = con.execute(
+            "SELECT COUNT(*) FROM batch_follow_runs WHERE task_id=? AND started_ms>=?",
+            (task_row["id"], win_start)).fetchone()[0]
+        if int(count or 0) >= AUTO_RESTART_MAX_PER_WINDOW:
+            return 0
+    return retry_ms
+
+
+def recover_interrupted_tasks(db_path, now_ms: int | None = None) -> int:
+    """服务重启/进程退出后恢复任务：执行中的任务 next_run_ms 为 0，这里补排。
+
+    开启 autoRestart 的 daily 任务：未到结束时间且仍有未处理线索 → 60 秒后自动重启；
+    其他情况（关闭自动重启、已到结束时间、无剩余线索）→ 按正常计划排下一轮，
+    避免任务永久卡在「运行中」。
+    """
+    now = int(now_ms if now_ms is not None else _now_ms())
+    ensure_tables(db_path)
+    from app.runtime import batch_runner
+
+    with _connect(db_path) as con:
+        rows = con.execute(
+            "SELECT * FROM batch_follow_tasks WHERE enabled=1 AND next_run_ms=0 "
+            "AND last_run_id IS NOT NULL AND last_run_id<>'' "
+            "AND last_status IN ('running','stopping')").fetchall()
+    changed = 0
+    for row in rows:
+        run_id = str(row["last_run_id"] or "")
+        if not run_id or batch_runner.is_running(run_id):
+            continue
+        with _connect(db_path) as con:
+            run = con.execute(
+                "SELECT status,ended_ms FROM batch_follow_runs WHERE id=?", (run_id,)).fetchone()
+        if not run:
+            continue
+        run_status = str(run["status"] or "")
+        if run_status in ("running", "queued", "preparing", "draining", "retrying",
+                          "paused", "pending"):
+            batch_runner.mark_stale_stopped(db_path, run_id)
+            run_status = "stopped"
+        ended_ms = int(run["ended_ms"] or now)
+        with _connect(db_path) as con:
+            retry_ms = _auto_restart_next_ms(
+                con, row, run_id, ended_ms, run_status, manual_stop=False, interrupted=True)
+            schedule = _json(row["schedule"], {})
+            if retry_ms:
+                con.execute(
+                    "UPDATE batch_follow_tasks SET next_run_ms=?,last_status=?,updated_ms=? WHERE id=?",
+                    (retry_ms, "retrying", now, row["id"]))
+                con.execute(
+                    "INSERT INTO batch_follow_logs(run_id,ts_ms,level,account,message) VALUES(?,?,?,?,?)",
+                    (run_id, now, "warning", "",
+                     f"检测到上次执行异常中断（服务重启等），未到每日结束时间；"
+                     f"将在 {int(round((retry_ms - ended_ms) / 1000))} 秒后自动重启剩余线索"))
+            else:
+                next_ms = _schedule_next_ms(schedule, now_ms=now, ended_ms=now)
+                con.execute(
+                    "UPDATE batch_follow_tasks SET next_run_ms=?,last_status=?,updated_ms=? WHERE id=?",
+                    (next_ms, "scheduled" if next_ms else "completed", now, row["id"]))
+            changed += 1
+    return changed
+
+
+def _reschedule_task_after_manual_stop(db_path, run_ids: Iterable[str]) -> None:
+    """人工停止后取消自动重启，把任务排到正常下一轮。"""
+    ids = [str(x) for x in run_ids if str(x or "").strip()]
+    if not ids:
+        return
+    now = _now_ms()
+    with _connect(db_path) as con:
+        for run_id in ids:
+            run = con.execute("SELECT task_id FROM batch_follow_runs WHERE id=?", (run_id,)).fetchone()
+            if not run or not run["task_id"]:
+                continue
+            task = con.execute(
+                "SELECT * FROM batch_follow_tasks WHERE id=?", (run["task_id"],)).fetchone()
+            if not task:
+                continue
+            schedule = _json(task["schedule"], {})
+            next_ms = _schedule_next_ms(schedule, now_ms=now, ended_ms=now) if task["enabled"] else 0
+            con.execute(
+                "UPDATE batch_follow_tasks SET next_run_ms=?,last_status=?,updated_ms=? WHERE id=?",
+                (next_ms, "stopped" if task["enabled"] else "disabled", now, task["id"]))
+
+
 def save_task(db_path, payload: Any) -> dict:
     """保存定时任务。id 存在即更新，否则新建。"""
     data = payload if isinstance(payload, Mapping) else {}
@@ -376,9 +523,14 @@ def _advance_task_after_attempt(db_path, task_id: str, now_ms: int, retry_ms: in
 
 
 def on_run_finished(db_path, task_id: str, run_id: str, ended_ms: int,
-                    run_status: str = "") -> None:
+                    run_status: str = "", *, manual_stop: bool = False,
+                    interrupted: bool = False) -> None:
     """批量 run 结束后重排定时任务的 next_run_ms（daily 按完成时刻算下一轮，
-    after_finish 从本轮结束起算间隔；once 跑完即无下次）。"""
+    after_finish 从本轮结束起算间隔；once 跑完即无下次）。
+
+    开启「自动重启」的 daily 任务：未到每日结束时间、非人工停止且异常中断、
+    仍有未处理线索时，60 秒后重新领取剩余线索继续执行。
+    """
     if not task_id:
         return
     try:
@@ -390,17 +542,30 @@ def on_run_finished(db_path, task_id: str, run_id: str, ended_ms: int,
             enabled = bool(row["enabled"])
             schedule = _json(row["schedule"], {})
             typ = str(schedule.get("type") or "once")
+            retry_ms = 0
             if not enabled:
                 next_ms, last_status = 0, "disabled"
             elif typ == "once":
                 next_ms, last_status = 0, "completed"
             else:
-                next_ms = _schedule_next_ms(schedule, now_ms=ended_ms, ended_ms=ended_ms)
-                last_status = "scheduled" if next_ms else "completed"
+                retry_ms = _auto_restart_next_ms(
+                    con, row, run_id, ended_ms, run_status,
+                    manual_stop=manual_stop, interrupted=interrupted)
+                if retry_ms:
+                    next_ms, last_status = retry_ms, "retrying"
+                else:
+                    next_ms = _schedule_next_ms(schedule, now_ms=ended_ms, ended_ms=ended_ms)
+                    last_status = "scheduled" if next_ms else "completed"
             con.execute(
                 "UPDATE batch_follow_tasks SET last_ended_ms=?,next_run_ms=?,last_status=?,"
                 "last_run_id=COALESCE(?,last_run_id),updated_ms=? WHERE id=?",
                 (ended_ms, next_ms, last_status, run_id or None, ended_ms, task_id))
+            if retry_ms and run_id:
+                con.execute(
+                    "INSERT INTO batch_follow_logs(run_id,ts_ms,level,account,message) VALUES(?,?,?,?,?)",
+                    (run_id, ended_ms, "warning", "",
+                     f"未到每日结束时间，执行异常中断；"
+                     f"将在 {int(round((retry_ms - ended_ms) / 1000))} 秒后自动重启剩余线索"))
     except sqlite3.Error:
         return
 
@@ -535,11 +700,22 @@ def control_task(db_path, payload: Any) -> dict:
                          _now_ms(), task_id))
             return {"success": True, "enabled": True, "nextRunAt": next_ms}
         if action in {"stop", "stop_run", "cancel"}:
+            from app.runtime import batch_runner
+            active_ids = [str(r["id"]) for r in con.execute(
+                "SELECT id FROM batch_follow_runs WHERE task_id=? AND status IN "
+                "('running','queued','preparing','draining','retrying')", (task_id,)).fetchall()]
+            for rid in active_ids:
+                if not batch_runner.stop(rid):
+                    batch_runner.mark_manual_stop(rid)
+                    batch_runner.mark_stale_stopped(db_path, rid)
+            now = _now_ms()
             con.execute("UPDATE batch_follow_runs SET status='stopped',ended_ms=? "
                         "WHERE task_id=? AND status IN ('running','queued','preparing','draining','retrying')",
-                        (_now_ms(), task_id))
-            con.execute("UPDATE batch_follow_tasks SET last_status=?,updated_ms=? WHERE id=?",
-                        ("stopped", _now_ms(), task_id))
+                        (now, task_id))
+            schedule = _json(row["schedule"], {})
+            next_ms = _schedule_next_ms(schedule, now_ms=now, ended_ms=now) if row["enabled"] else 0
+            con.execute("UPDATE batch_follow_tasks SET last_status=?,next_run_ms=?,updated_ms=? WHERE id=?",
+                        ("stopped", next_ms, now, task_id))
             return {"success": True}
         return {"success": False, "error": f"不支持的任务操作：{action or '空'}"}
 
@@ -1072,8 +1248,10 @@ def stop_batch(db_path, payload: Any) -> dict:
     for run_id in run_ids:
         if batch_runner.stop(run_id):
             requested_stop.append(run_id)
-        elif batch_runner.mark_stale_stopped(db_path, run_id):
-            reconciled.append(run_id)
+        else:
+            batch_runner.mark_manual_stop(run_id)
+            if batch_runner.mark_stale_stopped(db_path, run_id):
+                reconciled.append(run_id)
     stopped = len(requested_stop) + len(reconciled)
     if requested_stop:
         placeholders = ",".join("?" for _ in requested_stop)
@@ -1083,6 +1261,8 @@ def stop_batch(db_path, payload: Any) -> dict:
                 "AND status IN ('running','paused','pending','preparing','queued')",
                 requested_stop,
             )
+    if requested_stop or reconciled:
+        _reschedule_task_after_manual_stop(db_path, requested_stop + reconciled)
     return {"ok": stopped > 0, "stopped": stopped, "requested": requested_stop,
             "reconciled": reconciled, "runIds": run_ids}
 

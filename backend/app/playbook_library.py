@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,12 @@ _KB_MAX_KEYWORDS = 2000
 _KB_MAX_COMMENTS = 5000
 _KB_MAX_EXTRA = 100
 _KB_TEXT_LIMIT = 8000
+# 评论意向词（知识库 · 评论意向判断）：按 IP 人设分开存的统计 + AI/人工意图判定
+_KB_MAX_INTENT_IPS = 24
+_KB_MAX_INTENT_WORDS = 160
+# 知识库工作副本是「读-改-写」整文件：采集长尾词入库、评论意向词统计/研判/同步
+# 都可能在后台线程与前端保存并发发生，统一用这把可重入锁串行化（同一线程可嵌套）。
+KB_LOCK = threading.RLock()
 
 
 def _now() -> str:
@@ -746,10 +753,252 @@ def kb_meta() -> dict:
             "version": _txt(store.get("version")) or ASSET_VERSION}
 
 
+def framework_payload() -> dict:
+    """话术结构（一捧二秀三钩 + S/A/B/C 分级话术），供知识库「话术结构」页只读展示。
+
+    数据源是随包的 jieliu_notes_scripts.json（与 AI 生成参照同一份），不放进
+    知识库 industries——话术结构不是行业，也不该被当成行业编辑/导出/接入。
+    """
+    data = load_notes_scripts()
+    fw = data.get("framework") if isinstance(data.get("framework"), dict) else {}
+    rows = [g for g in (data.get("gradedScripts") or []) if isinstance(g, dict) and g.get("text")]
+    return {
+        "name": _txt(fw.get("name")),
+        "version": _txt(fw.get("version")),
+        "goal": _txt(fw.get("goal")),
+        "formula": _txt(fw.get("formula")),
+        "charLimit": fw.get("charLimit") if isinstance(fw.get("charLimit"), int) else 50,
+        "grades": fw.get("grades") if isinstance(fw.get("grades"), dict) else {},
+        "steps": fw.get("steps") if isinstance(fw.get("steps"), list) else [],
+        "rules": [str(r) for r in (fw.get("rules") or [])],
+        "scripts": rows,
+    }
+
+
 def knowledge_base_payload() -> dict:
-    """知识库页面全量数据（归一化结构）+ 元信息。"""
+    """知识库页面全量数据（归一化结构）+ 元信息 + 话术结构（只读）。"""
     store = _read_store()
-    return {"db": _ui_db_from_store(store), "meta": kb_meta(), "dataOrigin": "system"}
+    return {"db": _ui_db_from_store(store), "meta": kb_meta(), "dataOrigin": "system",
+            "framework": framework_payload()}
+
+
+# ── 评论意向词清洗（知识库行业下的 intentWords 字段） ──────────────────────
+def _iw_int(value: Any, cap: int = 10 ** 9) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(cap, n))
+
+
+def _iw_rate(value: Any) -> float:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if f != f or f < 0:
+        return 0.0
+    return round(min(1.0, f), 3)
+
+
+def _iw_bool3(value: Any) -> bool | None:
+    return value if value is True or value is False else None
+
+
+def _iw_level(value: Any) -> str:
+    text = _txt(value).upper()
+    return text if text in ("S", "A", "B", "C") else ""
+
+
+def _clean_intent_word(raw: Any) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    text = _clip(raw.get("text"), 40)
+    if not text:
+        return None
+    lv = raw.get("levels") if isinstance(raw.get("levels"), dict) else {}
+    levels = {k: _iw_int(lv.get(k), 10 ** 7) for k in ("S", "A", "B", "C")}
+    kw: list = []
+    for pair in (raw.get("kw") if isinstance(raw.get("kw"), list) else [])[:4]:
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2 and _txt(pair[0]):
+            kw.append([_clip(pair[0], 40), _iw_int(pair[1])])
+    smp: list = []
+    for s in (raw.get("smp") if isinstance(raw.get("smp"), list) else [])[:3]:
+        s = _clip(s, 160)
+        if s:
+            smp.append(s)
+    item: dict[str, Any] = {
+        "text": text,
+        "src": _clip(raw.get("src"), 16) or "mined",
+        "hits": _iw_int(raw.get("hits")),
+        "high": _iw_int(raw.get("high")),
+        "highRate": _iw_rate(raw.get("highRate")),
+        "levels": levels,
+        "avg": _iw_int(raw.get("avg"), 100),
+        "kw": kw,
+        "smp": smp,
+        "isIntent": _iw_bool3(raw.get("isIntent")),
+        "type": _clip(raw.get("type"), 40),
+        "level": _iw_level(raw.get("level")),
+        "reason": _clip(raw.get("reason"), 300),
+        "by": _clip(raw.get("by"), 10),
+        "at": _clip(raw.get("at"), 40),
+        "model": _clip(raw.get("model"), 60),
+    }
+    ai = raw.get("ai")
+    if isinstance(ai, dict):
+        item["ai"] = {
+            "isIntent": _iw_bool3(ai.get("isIntent")),
+            "type": _clip(ai.get("type"), 40),
+            "level": _iw_level(ai.get("level")),
+            "reason": _clip(ai.get("reason"), 300),
+            "at": _clip(ai.get("at"), 40),
+            "model": _clip(ai.get("model"), 60),
+        }
+    return item
+
+
+def _clean_intent_words(raw: Any) -> dict | None:
+    """行业.intentWords 清洗：{updatedAt, statsAt, ips:[{key,id,name,...,words:[...]}]}。"""
+    if not isinstance(raw, dict):
+        return None
+    ips_raw = raw.get("ips")
+    if not isinstance(ips_raw, list):
+        return None
+    out_ips: list[dict] = []
+    for ip in ips_raw[:_KB_MAX_INTENT_IPS]:
+        if not isinstance(ip, dict):
+            continue
+        key = _clip(ip.get("key"), 80) or "__unbound__"
+        words: list[dict] = []
+        seen: set[str] = set()
+        for w in (ip.get("words") if isinstance(ip.get("words"), list) else [])[:_KB_MAX_INTENT_WORDS]:
+            cw = _clean_intent_word(w)
+            if cw is None or cw["text"] in seen:
+                continue
+            seen.add(cw["text"])
+            words.append(cw)
+        # 老快照没存 bound/kind：按 key 推断（老数据绑定人设的组 key 都是人设 id，__unbound__ = 未绑定人设）
+        is_acct = key.startswith("acct:")
+        bound_default = not (is_acct or key == "__unbound__")
+        item: dict[str, Any] = {
+            "key": key, "id": _clip(ip.get("id"), 80) or key,
+            "name": _clip(ip.get("name"), 60) or "未命名",
+            "bound": ip.get("bound") if isinstance(ip.get("bound"), bool) else bound_default,
+            "kind": "account" if (is_acct or _txt(ip.get("kind")) == "account") else "persona",
+            "statsAt": _clip(ip.get("statsAt"), 40),
+            "leadCount": _iw_int(ip.get("leadCount")),
+            "total": _iw_int(ip.get("total")),
+            "high": _iw_int(ip.get("high")),
+            "highRate": _iw_rate(ip.get("highRate")),
+            "words": words,
+        }
+        # 设为人设 / 合并记账：srcKey(s) = 线索侧原始分组 key；movedFrom = 从别的分组迁进本组的词
+        sk = _clip(ip.get("srcKey"), 80)
+        if sk:
+            item["srcKey"] = sk
+        sks = []
+        for x in (ip.get("srcKeys") if isinstance(ip.get("srcKeys"), list) else [])[:40]:
+            c = _clip(x, 80)
+            if c and c not in sks:
+                sks.append(c)
+        if sks:
+            item["srcKeys"] = sks
+        mf = []
+        for pair in (ip.get("movedFrom") if isinstance(ip.get("movedFrom"), list) else [])[:300]:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                a, b2 = _clip(pair[0], 80), _clip(pair[1], 40)
+                if a and b2:
+                    mf.append([a, b2])
+        if mf:
+            item["movedFrom"] = mf
+        out_ips.append(item)
+    out: dict[str, Any] = {"updatedAt": _clip(raw.get("updatedAt"), 40),
+                           "statsAt": _clip(raw.get("statsAt"), 40), "ips": out_ips}
+    # 手工调整账本（删除分组 / 删除词 / 设为人设绑定）：保留下来，重新统计时自动重放
+    b_in = raw.get("bindings") if isinstance(raw.get("bindings"), dict) else {}
+    b_out: dict[str, Any] = {}
+    for k, v in list(b_in.items())[:200]:
+        if not isinstance(v, dict):
+            continue
+        tid = _clip(v.get("id"), 80)
+        ck = _clip(k, 80)
+        if tid and ck:
+            b_out[ck] = {"id": tid, "name": _clip(v.get("name"), 60) or tid}
+    if b_out:
+        out["bindings"] = b_out
+    m_in = raw.get("wordMoves") if isinstance(raw.get("wordMoves"), dict) else {}
+    m_out: dict[str, Any] = {}
+    for k, v in list(m_in.items())[:200]:
+        if not isinstance(v, dict):
+            continue
+        ck = _clip(k, 80)
+        if not ck:
+            continue
+        mm: dict[str, Any] = {}
+        for t, x in list(v.items())[:300]:
+            if not isinstance(x, dict):
+                continue
+            tid = _clip(x.get("id"), 80)
+            tt = _clip(t, 40)
+            if tid and tt:
+                mm[tt] = {"id": tid, "name": _clip(x.get("name"), 60) or tid}
+        if mm:
+            m_out[ck] = mm
+    if m_out:
+        out["wordMoves"] = m_out
+    rg_in = raw.get("removedGroups") if isinstance(raw.get("removedGroups"), list) else []
+    rg_out: list[str] = []
+    for x in rg_in[:200]:
+        c = _clip(x, 80)
+        if c and c not in rg_out:
+            rg_out.append(c)
+    if rg_out:
+        out["removedGroups"] = rg_out
+    rw_in = raw.get("removedWords") if isinstance(raw.get("removedWords"), dict) else {}
+    rw_out: dict[str, Any] = {}
+    for k, v in list(rw_in.items())[:200]:
+        ck = _clip(k, 80)
+        if not ck:
+            continue
+        lst: list[str] = []
+        for t in (v if isinstance(v, list) else [])[:300]:
+            c = _clip(t, 40)
+            if c and c not in lst:
+                lst.append(c)
+        if lst:
+            rw_out[ck] = lst
+    if rw_out:
+        out["removedWords"] = rw_out
+    # 统计范围（选了哪些 IP 人设 / 抖音账号）：没选（全部线索）时不写
+    sc = raw.get("scope") if isinstance(raw.get("scope"), dict) else None
+    if sc:
+        ip_keys = [k for k in (_clip(x, 80) for x in (sc.get("ipKeys") if isinstance(sc.get("ipKeys"), list) else [])[:200]) if k]
+        accts = [a for a in (_clip(x, 80) for x in (sc.get("accounts") if isinstance(sc.get("accounts"), list) else [])[:500]) if a]
+        if ip_keys or accts:
+            out["scope"] = {"ipKeys": ip_keys, "accounts": accts}
+    return out
+
+
+def _keep_disk_intent_words(clean: dict) -> None:
+    """整库保存时保护评论意向词：前端提交的整库里带的可能是页面打开时的旧快照，
+    与磁盘上较新的版本（后台 AI 研判/同步刚写入）冲突时以 updatedAt 较新者为准。"""
+    store = _read_store()
+    if not store:
+        return
+    disk: dict[str, Any] = {}
+    for x in store.get("industries") or []:
+        if isinstance(x, dict) and isinstance(x.get("intentWords"), dict):
+            disk[_txt(x.get("name"))] = x["intentWords"]
+    if not disk:
+        return
+    for ind in clean.get("industries") or []:
+        di = disk.get(_txt(ind.get("name")))
+        if not isinstance(di, dict):
+            continue
+        inc = ind.get("intentWords")
+        if not isinstance(inc, dict) or _txt(inc.get("updatedAt")) < _txt(di.get("updatedAt")):
+            ind["intentWords"] = di
 
 
 def _sanitize_db(db: dict) -> dict:
@@ -782,6 +1031,12 @@ def _sanitize_db(db: dict) -> dict:
             item[en] = _clip(raw.get(en))
         if item["priority"] not in ("A", "B", "C"):
             item["priority"] = "C"
+        # 行业置顶（仅知识库列表展示顺序用，不影响其它模块）
+        if raw.get("pinned") is True:
+            item["pinned"] = True
+            pa = raw.get("pinnedAt")
+            if isinstance(pa, (int, float)) and not isinstance(pa, bool):
+                item["pinnedAt"] = int(pa)
 
         kws_raw = raw.get("keywords") if isinstance(raw.get("keywords"), list) else []
         if len(kws_raw) > _KB_MAX_KEYWORDS:
@@ -840,6 +1095,9 @@ def _sanitize_db(db: dict) -> dict:
                 continue
             extras.append({"label": _clip(re_.get("label"), 40) or "未命名条目", "text": text})
         item["extra"] = extras
+        iw = _clean_intent_words(raw.get("intentWords"))
+        if iw is not None:
+            item["intentWords"] = iw
         out_ind.append(item)
 
     out_cmp: list[dict] = []
@@ -860,44 +1118,47 @@ def _sanitize_db(db: dict) -> dict:
 def save_knowledge_base(db: dict) -> dict:
     """保存知识库工作副本（整库原子替换，自动留一份 .bak 备份）。"""
     global _LIBRARY_CACHE
-    clean = _sanitize_db(db)
-    path = _store_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    prev_rev = 0
-    if path.exists():
-        try:
-            prev_rev = int((json.loads(path.read_text(encoding="utf-8")) or {}).get("revision") or 0)
-        except (OSError, ValueError, TypeError, AttributeError):
-            prev_rev = 0
-        try:
-            (path.parent / (path.name + ".bak")).write_bytes(path.read_bytes())
-        except OSError:
-            pass
-    base = _read_json(_LIBRARY_FILE, _UI_FALLBACK)
-    record = {"schema": _KB_SCHEMA, "version": base.get("version", ""),
-              "revision": prev_rev + 1, "updatedAt": _now(), **clean}
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(record, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    os.replace(tmp, path)
-    _LIBRARY_CACHE = None
-    return {"success": True, "db": {"industries": record["industries"], "compliance": record["compliance"]},
-            "meta": kb_meta()}
+    with KB_LOCK:
+        clean = _sanitize_db(db)
+        _keep_disk_intent_words(clean)
+        path = _store_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        prev_rev = 0
+        if path.exists():
+            try:
+                prev_rev = int((json.loads(path.read_text(encoding="utf-8")) or {}).get("revision") or 0)
+            except (OSError, ValueError, TypeError, AttributeError):
+                prev_rev = 0
+            try:
+                (path.parent / (path.name + ".bak")).write_bytes(path.read_bytes())
+            except OSError:
+                pass
+        base = _read_json(_LIBRARY_FILE, _UI_FALLBACK)
+        record = {"schema": _KB_SCHEMA, "version": base.get("version", ""),
+                  "revision": prev_rev + 1, "updatedAt": _now(), **clean}
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(record, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, path)
+        _LIBRARY_CACHE = None
+        return {"success": True, "db": {"industries": record["industries"], "compliance": record["compliance"]},
+                "meta": kb_meta()}
 
 
 def reset_knowledge_base() -> dict:
     """删除工作副本，知识库回到随包资产初始状态。"""
     global _LIBRARY_CACHE
-    path = _store_path()
-    removed = False
-    for target in (path, path.with_name(path.name + ".tmp")):
-        try:
-            if target.exists():
-                target.unlink()
-                removed = True
-        except OSError as exc:
-            raise ValueError(f"无法删除工作副本：{exc}") from exc
-    _LIBRARY_CACHE = None
-    return {"success": True, "reset": removed, **knowledge_base_payload()}
+    with KB_LOCK:
+        path = _store_path()
+        removed = False
+        for target in (path, path.with_name(path.name + ".tmp")):
+            try:
+                if target.exists():
+                    target.unlink()
+                    removed = True
+            except OSError as exc:
+                raise ValueError(f"无法删除工作副本：{exc}") from exc
+        _LIBRARY_CACHE = None
+        return {"success": True, "reset": removed, **knowledge_base_payload()}
 
 
 # ── 生成链路参照：按评论意图取话术库样例 ──────────────────────────
@@ -938,47 +1199,116 @@ def infer_industry(text: str, default: str = DEFAULT_INDUSTRY) -> str:
     return max(scores, key=scores.get) if scores else default
 
 
+# 2026-12-27：系统话术库的「轻引导」原先全是「放主页了 / 看主页合集 / 私信我」
+# 一类的诱导第三方样板，已整批改写成不带指路词的「观点钩 / 软钩」（软钩只说
+# “翻我前面那条”“在我个人页里”，不出现主页/私信等字眼）。这里继续过滤任何
+# 还带指路词的样板（用户知识库里自己加的、或旧数据），确保注入 prompt 的都合规。
+_POINTER_HINTS = ("主页", "私信", "置顶", "微信", "加v", "头像", "戳", "领资料",
+                  "扣1", "链接", "合集")
+
+
+def _fewshot_clean(rows: list[dict]) -> list[dict]:
+    return [c for c in rows
+            if not any(w in str(c.get("评论内容") or "").lower() for w in _POINTER_HINTS)]
+
+
 def fewshot_for_comment(text: str, industry: str = "", limit: int = 3) -> list[dict]:
-    """取同行业 + 同类型的参考话术；该行业无命中时退回全库同类型。"""
+    """取同行业 + 同类型的参考话术；该行业无命中时退回全库同类型。
+
+    2026-12-27：剔除含指路词（主页/私信/置顶/微信…）的样板；若该类型全是
+    带指路的样板（默认的「轻引导」即是），退回同行业的其他合规样板。按原评论
+    hash 轮换取样本，避免同行业每条评论都喂到同一组样板。
+    """
+    all_rows = load_library()["comments"]
     ind = str(industry or "").strip() or infer_industry(text)
     kind = infer_kind(text)
-    rows = [c for c in load_library()["comments"]
-            if str(c.get("行业") or "") == ind and str(c.get("话术类型") or "") == kind]
+    rows = _fewshot_clean([c for c in all_rows
+                           if str(c.get("行业") or "") == ind and str(c.get("话术类型") or "") == kind])
     if not rows:
-        rows = [c for c in load_library()["comments"]
-                if str(c.get("话术类型") or "") == kind]
-    return rows[:max(1, int(limit))]
+        # 同行业同类型全是带指路的样板（轻引导居多）→ 先保行业相关，换该行业其他类型
+        rows = _fewshot_clean([c for c in all_rows if str(c.get("行业") or "") == ind])
+    if not rows:
+        rows = _fewshot_clean([c for c in all_rows if str(c.get("话术类型") or "") == kind])
+    if not rows:
+        rows = _fewshot_clean(all_rows)
+    if not rows:
+        return []
+    n = max(1, int(limit))
+    start = int(hashlib.md5(str(text or "").encode("utf-8")).hexdigest(), 16) % len(rows)
+    return [rows[(start + i) % len(rows)] for i in range(min(n, len(rows)))]
+
+
+def graded_fewshot_block(data: dict | None = None) -> str:
+    """一捧二秀三钩 · 分级标杆块（仅主评场景注入）。
+
+    2026-12-27 接入用户定稿框架：S/A/B/C 分级留档在 jieliu_notes_scripts.json，
+    只有 promptSample=True 且过 comment_voice 硬校验的 S/A 级合规样本才进生成
+    few-shot；带收益词（1K/回本/破千）的 A 级、B/C 级只留档不注入。
+    """
+    from app.execution import comment_voice
+
+    data = data if data is not None else load_notes_scripts()
+    framework = data.get("framework") or {}
+    graded = [g for g in (data.get("gradedScripts") or [])
+              if isinstance(g, dict) and g.get("promptSample") and g.get("text")]
+    if not framework and not graded:
+        return ""
+    lines: list[str] = []
+    if framework:
+        grades = "；".join(f"{k}：{v}" for k, v in (framework.get("grades") or {}).items())
+        lines.append(
+            "一捧二秀三钩框架（S/A/B/C 分级；只学结构与语感，按当前视频内容重写，别整句照搬）："
+            f"{framework.get('formula', '')}；单条≤{framework.get('charLimit', 50)}字。"
+            f"分级标准：{grades}")
+    for row in graded:
+        text = str(row["text"])
+        if comment_voice.reply_violation(text, replying=False, own_video=False):
+            continue
+        lines.append(f"- [分级标杆·{row.get('grade', 'A')}|可直用] {text}")
+    return "\n".join(lines)
 
 
 def notes_fewshot_block(text: str, limit: int = 3, replying: bool = False) -> str:
-    """截流笔记优秀话术参考块：观点性/价值型，已剔除 2026 违规导流句。
+    """截流笔记优秀话术参考块：按场景分池（主评 / 回复），已剔除 2026 违规导流句。
 
-    与系统话术库并列注入生成 prompt；语义高度契合时允许直接采用或微调
-    （directUse 标注），其余学习视角与信息结构。
+    2026-12-27 重做：旧版把「观点输出」和「私信承接结构（先回应→给建议→开放
+    提问收尾）」一起塞进回复 prompt，直接教出真机两条事故回复——「谢谢捧场…
+    来客配置…理顺 🙂」（博主口吻 + 报告腔）和「具体指哪项设置？…」（反问）。
+    现在回复场景只取 scene=回复 的条目，不再注入任何承接/反问结构模板；
+    按原评论内容的 hash 轮换取几条，避免每条回复都看到同一组样板。
+    2026-12-27 分级接入：B/C 级只留档不注入；主评场景追加「一捧二秀三钩」S/A 标杆。
     """
     data = load_notes_scripts()
-    scripts = [s for s in (data.get("scripts") or []) if isinstance(s, dict) and s.get("text")]
+    all_rows = [s for s in (data.get("scripts") or [])
+                if isinstance(s, dict) and s.get("text")]
+    scripts = [s for s in all_rows
+               if s.get("kind") != "质量红线" and s.get("grade") not in ("B", "C")]
     if not scripts:
         return ""
-    kind = infer_kind(text)
-    want = "观点输出" if kind == "轻引导" else kind
-    rows = [s for s in scripts if s.get("kind") == want]
-    if not rows:
-        rows = [s for s in scripts if s.get("kind") in ("观点输出", "知识补充", "痛点共鸣")]
-    picked = rows[:max(1, min(int(limit or 3), 4))]
-    lines = ["截流笔记优秀话术参考（观点性/价值型，已按 2026 红线筛除导流句；"
-             "优先学视角与信息结构，语义高度契合时可直接采用或微调，仍须口语化、5-60 字、"
-             "禁止联系方式/引流暗示/编造经历/夸大效果）："]
+    scene = "回复" if replying else "主评"
+    pool = [s for s in scripts if s.get("scene") in (scene, "通用")]
+    if not pool:
+        return ""
+    seed = int(hashlib.md5((scene + "|" + str(text or "")).encode("utf-8")).hexdigest(), 16)
+    n = max(1, min(int(limit or 3), 4, len(pool)))
+    picked = [pool[(seed + i) % len(pool)] for i in range(n)]
+    direct = [s for s in pool if s.get("directUse")]
+    if direct and not any(s.get("directUse") for s in picked):
+        picked[-1] = direct[seed % len(direct)]
+    lines = ["截流笔记优秀话术参考（已是 2026 合规改写，原句里的指路索要都删了；"
+             "学结构和语感，别整句照搬，必须结合原评论重写成自己的话）："]
     for row in picked:
         tag = "可直用" if row.get("directUse") else "参考"
         lines.append(f"- [{row.get('kind', '')}|{tag}] {row['text']}")
-    if replying:
-        sop = [s["text"] for s in scripts if s.get("kind") == "私信承接"][:1]
-        if sop:
-            lines.append("回复承接结构参考：" + sop[0])
-    red = [s["text"] for s in scripts if s.get("kind") == "质量红线"]
+    red = [s["text"] for s in all_rows if s.get("kind") == "质量红线"
+           and s.get("scene") in (scene, "通用")]
     if red:
         lines.append("质量红线：" + "；".join(red))
+    if not replying:
+        graded = graded_fewshot_block(data)
+        if graded:
+            lines.append("")
+            lines.append(graded)
     return "\n".join(lines)
 
 

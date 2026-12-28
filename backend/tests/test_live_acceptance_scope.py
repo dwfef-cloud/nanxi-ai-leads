@@ -183,7 +183,8 @@ def test_generated_text_uses_actual_title_and_no_template_fallback(monkeypatch):
     assert "不要只写泛泛夸奖" in prompts[0]
     assert "不要为了互动强行提问" in prompts[0]
     assert "少用抽象总结和报告腔" in prompts[0]
-    assert "表情符号不是必需" in prompts[0]
+    # 2026-12-27 起生成场景一律禁表情（comment_voice 硬校验同口径），不再「偶尔加一个」
+    assert "不要出现任何表情符号" in prompts[0]
     assert "评论正文末尾不要加句号" in prompts[0]
     assert "不得编造个人经历" in prompts[0]
     assert "正文严禁出现“评论”二字" in prompts[0]
@@ -326,7 +327,9 @@ def test_comment_intent_prompt_excludes_peers_and_carries_nickname(monkeypatch):
                                  {"text": "我也试过全自动获客，你们用下来怎么样", "nickname": "某某科技"})
     prompt = captured["prompt"]
     assert "同行" in prompt and "竞品" in prompt
-    assert "nickname" in prompt and "某某科技" in prompt
+    # 2026-12-27 起评论者资料用中文标注的键名，且与我方业务设定分区，避免身份串位
+    assert "评论者昵称" in prompt and "某某科技" in prompt
+    assert "【我方业务设定" in prompt and "【待研判评论者资料" in prompt
 
     # 视频层判断（video_only）不做同行排除：搜「AI获客」出的视频本就大量是同行讲
     # 获客的，但在这些视频下咨询的普通商家才是最好的潜客。同行只在评论者层排除。
@@ -394,8 +397,8 @@ def test_repeat_commenter_stats_feed_the_prompt(monkeypatch, tmp_path):
     result = live_leadgen.classify_intent(str(db), {"aiRole": "AI获客系统"},
                                           {"text": "你们用下来实际怎么样？", "nickname": "天涯过客"})
     assert result["matched"] is False
-    assert "5" in captured["prompt"] and "commenterVideoCount" in captured["prompt"]
-    assert "同行探子" in captured["prompt"]
+    assert "5" in captured["prompt"] and "该昵称出现的不同视频数" in captured["prompt"]
+    assert "跨视频留言本身不是同行证据" in captured["prompt"]
     stats = live_leadgen.peer_repeat_stats(str(db), "天涯过客")
     assert stats["videos"] == 5 and stats["comments"] == 5 and len(stats["samples"]) == 3
 

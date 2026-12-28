@@ -58,6 +58,12 @@ def env(tmp_path, monkeypatch):
             return {"ok": True, "watched": True, "seconds": command.get("seconds")}
         if command["type"] == "next-video":
             return {"ok": True, "videoUrl": command.get("videoUrl"), "urlChanged": True}
+        if command["type"] == "inspect-profile":
+            return {"ok": True, "item": {"userId": COMMENT["userId"], "nickname": COMMENT["nickname"],
+                                         "gender": "female", "age": 30, "private": False}}
+        if command["type"] == "read-author-works":
+            return {"ok": True, "items": [{"url": "https://www.douyin.com/video/7400000000000000111",
+                                           "title": "目标主页作品", "pinned": False}]}
         pytest.fail("preview must never send: " + command["type"])
     monkeypatch.setattr(browser, "status", lambda _: {"engine": "shell"})
     monkeypatch.setattr(browser, "execute", execute)
@@ -100,19 +106,23 @@ def test_account_rejects_active_row_without_any_identity(env):
 
 def test_preview_reads_keywords_comments_and_never_writes(env):
     db, payload, calls = env
-    result = flow.preview(db, payload)
+    # 发私信前必须先关注或对其主页作品点赞/收藏/评论，因此私信会多带一项前置互动，
+    # 互动总上限需要给前置互动和私信各留一次额度。
+    result = flow.preview(db, {**payload, "interactionLimit": 5})
     assert result["success"]
-    assert [c["type"] for c in calls] == ["search-videos", "read-comments"]
-    assert [a["type"] for a in result["actions"]] == ["post-comment", "reply-comment", "send-dm"]
+    assert [c["type"] for c in calls] == ["search-videos", "read-comments",
+                                          "inspect-profile", "read-author-works"]
+    assert [a["type"] for a in result["actions"]] == ["post-comment", "reply-comment", "like-video", "send-dm"]
     # 出口不允许出现平台 uid 级字段（2026-11-16 真机：actions 带 commentId 让整条
     # 预览被 assert_public_safe 判失败），但服务端提案里必须留着才能定点回复。
     for action in result["actions"]:
         assert "commentId" not in action and "commentUserId" not in action
     stored = stored_actions(db, result["proposalId"])
     assert stored[1]["commentId"] == COMMENT["commentId"]
-    assert stored[2]["recipientId"] == COMMENT["userId"]
-    assert result["actions"][2]["recipientId"] == COMMENT["userId"]
-    assert result["actions"][2]["text"].startswith("潜客，你好")
+    assert stored[2]["profileTarget"] == "1" and stored[2]["prereqFor"] == COMMENT["userId"]
+    assert stored[3]["recipientId"] == COMMENT["userId"]
+    assert result["actions"][3]["recipientId"] == COMMENT["userId"]
+    assert result["actions"][3]["text"].startswith("潜客，你好")
     assert not registry._ACCOUNT_LEASES
 
 
@@ -121,14 +131,15 @@ def test_preview_reads_keywords_comments_and_never_writes(env):
 def test_video_entry_sources_read_entry_list_and_plan_actions(env, source, label):
     """关注/推荐/喜欢/话题四个入口：先只读入口清单，再走同一套筛选与动作派生。"""
     db, payload, calls = env
-    result = flow.preview(db, {**payload, "videoSources": [source]})
+    result = flow.preview(db, {**payload, "videoSources": [source], "interactionLimit": 5})
     assert result["success"]
     assert calls[0]["type"] == "read-source-videos"
     assert calls[0]["source"] == source
-    assert [a["type"] for a in result["actions"]] == ["post-comment", "reply-comment", "send-dm"]
+    assert [a["type"] for a in result["actions"]] == ["post-comment", "reply-comment", "like-video", "send-dm"]
     # 入口名要落在动作上，确认弹窗才说得清「这条目标是哪个入口来的」；
     # 话题页是「入口 + 关键词」，关键词本身才是这一轮的目标标签。
-    assert {a["keyword"] for a in result["actions"]} == ({payload["keywords"]} if source == "hashtag" else {label})
+    assert {a["keyword"] for a in result["actions"] if a["type"] != "like-video"} == (
+        {payload["keywords"]} if source == "hashtag" else {label})
     assert result["actions"][0]["videoUrl"] == VIDEO
 
 
@@ -253,6 +264,9 @@ def test_stream_scope_authorizes_explicit_profile_first_work_actions(env, tmp_pa
     assert scope["actions"]["favorite-video"] == scope["interactionLimit"]
 
     payload["profileFirstWorkCollectPercent"] = 0
+    # 关闭私信：私信启用时会额外给「私信前互动」预留作品点赞/收藏额度，
+    # 这里只核对首作互动本身的收藏开关。
+    payload["enableDM"] = False
     no_collect_output = tmp_path / "profile-first-no-collect-scope.json"
     prepare_stream_scope(db, payload, no_collect_output)
     no_collect_scope = json.loads(no_collect_output.read_text(encoding="utf8"))
@@ -392,19 +406,20 @@ def test_scope_activation_names_each_broken_field(env, tmp_path, monkeypatch):
 
 def test_python_signatures_are_accepted_by_actual_node_worker_for_all_three_actions(env, tmp_path, monkeypatch):
     db, payload, _ = env
-    selected = flow.preview(db, payload)
+    selected = flow.preview(db, {**payload, "interactionLimit": 5})
     output = tmp_path / "approved.json"
     prepare(db, selected["proposalId"], selected["binding"], output)
     monkeypatch.setenv("LEADS_LEADGEN_SCOPE", str(output))
-    commands = [live_scope.signed_command(a["type"], account_id="account", task_id="task-one", video_url=VIDEO,
-                text=a["text"], comment_id=a.get("commentId", ""), comment_author=a.get("commentAuthor", ""),
-                recipient_id=a.get("recipientId", "")) for a in stored_actions(db, selected["proposalId"])]
+    commands = [live_scope.signed_command(a["type"], account_id="account", task_id="task-one",
+                video_url=a.get("videoUrl") or VIDEO, text=a["text"], comment_id=a.get("commentId", ""),
+                comment_author=a.get("commentAuthor", ""), recipient_id=a.get("recipientId", ""))
+                for a in stored_actions(db, selected["proposalId"])]
     script = "const p=JSON.parse(require('fs').readFileSync(0,'utf8'));const {scopeFor}=require('./desktop/live-platform');" \
              "process.stdout.write(JSON.stringify(p.commands.map(c=>!!scopeFor(c,p.file))));"
     result = subprocess.run(["node", "-e", script], input=json.dumps({"file": str(output), "commands": commands}, ensure_ascii=False),
                             text=True, encoding="utf8", capture_output=True, check=True,
                             cwd=Path(__file__).resolve().parents[2], timeout=15)
-    assert json.loads(result.stdout) == [True, True, True]
+    assert json.loads(result.stdout) == [True, True, True, True]
 
 
 @pytest.mark.parametrize("pipe_encoding", ["gbk", "utf-8"])
@@ -492,9 +507,10 @@ def test_no_intent_match_keeps_main_draft_and_explicitly_reports_skipped_interac
     assert [a["type"] for a in selected["skippedActions"]] == ["reply-comment", "send-dm"]
 
 
-@pytest.mark.parametrize("stop_after,expected", [(None, 3), ("uncertain", 1), ("stopped", 1), ("sent_fail", 1)])
+@pytest.mark.parametrize("stop_after,expected", [(None, 4), ("uncertain", 1), ("stopped", 1), ("sent_fail", 1)])
 def test_reviewed_run_counts_only_confirmed_actions_and_handles_failures(env, tmp_path, monkeypatch, stop_after, expected):
     db, payload, _ = env
+    payload = {**payload, "interactionLimit": 5}
     result = flow.preview(db, payload)
     prepared = prepare(db, result["proposalId"], result["binding"], tmp_path / "scope.json")
     scope = json.loads((tmp_path / "scope.json").read_text(encoding="utf8"))
@@ -517,15 +533,16 @@ def test_reviewed_run_counts_only_confirmed_actions_and_handles_failures(env, tm
         assert rec["stats"]["published"] == 1 and rec["stats"]["interacted"] == 2
         assert rec["stats"]["messages"] == 1
         assert rec["stats"]["reached"] == 1
+        assert [call[0] for call in calls] == ["post-comment", "reply-comment", "like-video", "send-dm"]
         assert calls[1][1]["comment_id"] == COMMENT["commentId"]
-        assert calls[2][1]["recipient_id"] == COMMENT["userId"]
+        assert calls[3][1]["recipient_id"] == COMMENT["userId"]
     elif stop_after == "stopped":
         assert rec["status"] == "stopped"
         assert rec["stats"]["published"] == 1
     elif stop_after == "sent_fail":
         assert rec["status"] == "completed"
         assert rec["stats"]["failed"] == 1
-        assert rec["stats"]["skipped"] == 2
+        assert rec["stats"]["skipped"] == 3
     else:
         assert rec["status"] == "failed" and rec["stats"]["published"] == 0
         assert rec["stats"].get("uncertain", 0) == (1 if stop_after == "uncertain" else 0)
@@ -558,7 +575,7 @@ def test_comment_rejection_cooldown_automatically_resumes_after_five_minutes(mon
 
 def test_reviewed_interval_is_between_interaction_actions_not_video_dwell(env, tmp_path, monkeypatch):
     db, payload, _ = env
-    payload.update(intervalMin=30, intervalMax=30, stayMin=0, stayMax=0)
+    payload.update(intervalMin=30, intervalMax=30, stayMin=0, stayMax=0, interactionLimit=5)
     result = flow.preview(db, payload)
     prepare(db, result["proposalId"], result["binding"], tmp_path / "scope.json")
     scope = json.loads((tmp_path / "scope.json").read_text(encoding="utf8"))
@@ -583,6 +600,7 @@ def test_reviewed_interval_is_between_interaction_actions_not_video_dwell(env, t
     expected = [
         ("interaction", "post-comment"), ("wait", 30),
         ("interaction", "reply-comment"), ("wait", 30),
+        ("interaction", "like-video"), ("wait", 30),
         ("interaction", "send-dm"),
     ]
     filtered = [event for event in events if event[0] == "interaction"
@@ -1078,3 +1096,101 @@ def test_prepare_scope_carries_favorite_video_actions(env, monkeypatch, tmp_path
     assert {a["type"] for a in scope["reviewedActions"]} <= flow.ACTIONS
     assert all(a.get("profileTarget") == "1" for a in scope["reviewedActions"]
                if a.get("keyword") in {"主页养护", "主页首作"})
+
+
+def test_dm_prereq_plans_profile_like_before_dm_without_profile_first_setting(env, monkeypatch):
+    """发私信前必须先有互动：没开首作互动/关注时，自动先对其主页作品点赞再私信。"""
+    db, payload, _ = env
+    result = flow.preview(db, {**payload, "interactionLimit": 5, "enableDM": True,
+                               "enableFollow": False, "enableWarmup": False,
+                               "commentOnProfileFirstWork": False})
+    assert result["success"]
+    types = [a["type"] for a in result["actions"]]
+    assert types[-2:] == ["like-video", "send-dm"]
+    like = next(a for a in result["actions"] if a["type"] == "like-video")
+    assert like["profileTarget"] == "1" and like["keyword"] == "私信前互动"
+    assert like["prereqFor"] == COMMENT["userId"]
+    stored = stored_actions(db, result["proposalId"])
+    assert stored[-2]["prereqFor"] == COMMENT["userId"]
+    assert stored[-1]["recipientId"] == COMMENT["userId"]
+
+
+def test_dm_is_skipped_when_interaction_budget_cannot_fit_prereq(env, monkeypatch):
+    """互动总上限不足以为私信再安排一项前置互动时，不发私信并说明原因。"""
+    db, payload, _ = env
+    result = flow.preview(db, {**payload, "interactionLimit": 3})
+    assert [a["type"] for a in result["actions"]] == ["post-comment", "reply-comment"]
+    assert any(s["type"] == "send-dm" and "互动总上限余额不足" in s["reason"]
+               for s in result["skippedActions"])
+
+
+def test_dm_is_skipped_when_no_work_and_no_follow_for_prereq(env, monkeypatch):
+    db, payload, _ = env
+    def execute(cmd, **kwargs):
+        if cmd["type"] == "read-author-works":
+            return {"ok": True, "items": []}
+        return warmup_execute(cmd, **kwargs)
+    monkeypatch.setattr(browser, "execute", execute)
+    result = flow.preview(db, {**payload, "interactionLimit": 5, "enableDM": True,
+                               "enableFollow": False, "enableWarmup": False,
+                               "commentOnProfileFirstWork": False})
+    assert [a["type"] for a in result["actions"]] == ["post-comment", "reply-comment"]
+    assert any(s["type"] == "send-dm" and "发私信前需先关注" in s["reason"]
+               for s in result["skippedActions"])
+
+
+def test_profile_first_interactions_plan_on_intent_match_without_follow_or_dm(env, monkeypatch):
+    """命中评论意向词后，即使没开关注/私信，也按首作互动设定进入主页互动。"""
+    db, payload, _ = env
+    result = flow.preview(db, {**payload, "interactionLimit": 6, "enableDM": False,
+                               "enableFollow": False, "enableWarmup": False,
+                               "commentOnProfileFirstWork": True,
+                               "profileFirstWorkLikePercent": 100,
+                               "profileFirstWorkCollectPercent": 100,
+                               "enableProfileFirstComment": False})
+    assert result["success"]
+    types = [a["type"] for a in result["actions"]]
+    assert "send-dm" not in types and "follow-user" not in types
+    first = [a for a in result["actions"] if a.get("keyword") == "主页首作"]
+    assert [a["type"] for a in first] == ["like-video", "favorite-video"]
+    assert all(a["profileTarget"] == "1" and a["prereqFor"] == COMMENT["userId"] for a in first)
+
+
+def test_reviewed_run_never_sends_dm_when_prereq_interaction_fails(env, tmp_path, monkeypatch):
+    db, payload, _ = env
+    payload = {**payload, "interactionLimit": 5}
+    result = flow.preview(db, payload)
+    prepare(db, result["proposalId"], result["binding"], tmp_path / "scope.json")
+    scope = json.loads((tmp_path / "scope.json").read_text(encoding="utf8"))
+    performed = []
+    def perform(_db, action, **_kwargs):
+        performed.append(action)
+        if action == "like-video":
+            return {"ok": False, "status": "skipped", "code": "already_interacted"}
+        return {"ok": True, "status": "sent_ok"}
+    monkeypatch.setattr(live_leadgen, "perform", perform)
+    ctx = task_runner.RunCtx(task_id="run-prereq", leadgen_id="task-prereq", account_id="account",
+                             payload=payload, db_path=db)
+    ctx.run_id = store.run_begin(db, "leadgen", ctx.task_id, "私信前置互动校验", "account")
+
+    flow.run_reviewed(ctx, scope)
+
+    assert performed == ["post-comment", "reply-comment", "like-video"]
+    rec = leadgen_pools.load_records(db)["task-one"]
+    assert rec["stats"].get("messages", 0) == 0
+    with sqlite3.connect(db) as con:
+        row = con.execute("SELECT action,status,code FROM live_action_results "
+                          "WHERE action='send-dm' ORDER BY id DESC").fetchone()
+    assert row == ("send-dm", "skipped", "dm_prereq_missing")
+
+
+def test_stream_scope_reserves_profile_like_caps_for_dm_prerequisite(env, tmp_path):
+    db, payload, _ = env
+    payload.update(enableDM=True, enableFollow=False, enableWarmup=False,
+                   commentOnProfileFirstWork=False, interactionLimit=5, dmLimit=2)
+    output = tmp_path / "dm-prereq-scope.json"
+    prepare_stream_scope(db, payload, output)
+    scope = json.loads(output.read_text(encoding="utf8"))
+    assert scope["actions"]["like-video"] == 2
+    assert scope["actions"]["favorite-video"] == 2
+    assert scope["actions"]["send-dm"] == 2

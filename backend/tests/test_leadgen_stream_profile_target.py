@@ -7,7 +7,7 @@ from app.execution import leadgen_plan, leadgen_stream, live_workflow
 from app.runtime import browser
 
 
-def test_stream_executes_profile_action_against_its_work_video(monkeypatch):
+def test_stream_executes_profile_action_against_its_work_video(monkeypatch, tmp_path):
     source_url = "https://www.douyin.com/video/7400000000000000001"
     work_url = "https://www.douyin.com/video/7400000000000000099"
     config = {
@@ -19,7 +19,7 @@ def test_stream_executes_profile_action_against_its_work_video(monkeypatch):
     performed = []
     ctx = SimpleNamespace(
         task_id="run", leadgen_id="task", account_id="account", payload={},
-        db_path=Path("unused.db"), stop=threading.Event(), pause=threading.Event(),
+        db_path=tmp_path / "lead.db", stop=threading.Event(), pause=threading.Event(),
         stats=dict(task_runner.EMPTY_STATS), run_id="", started_at=0,
     )
 

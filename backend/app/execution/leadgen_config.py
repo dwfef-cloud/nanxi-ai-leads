@@ -101,6 +101,34 @@ def scope_duration(config, actions):
     return duration
 
 
+def _apply_persona_intent_keywords(config, account_id):
+    """评论意向词直接按「账号绑定人设」在知识库评论意向词里选中的词（isIntent=True）命中。
+
+    账号没绑定人设、或绑定的人设在知识库还没有意向词时，保留任务里填的 intentionKeywords 兜底。
+    解析结果写回 config：intentionKeywords = 人设意向词；intentionKeywordsSource = kb_persona / task。
+    """
+    config["intentionKeywordsSource"] = "task"
+    if not account_id:
+        return config
+    try:
+        from app import intent_words
+        found = intent_words.for_account(account_id, config)
+    except Exception:  # noqa: BLE001 - 知识库读取失败时退回任务意向词，不让任务起不来
+        found = None
+    if not isinstance(found, dict) or not found.get("words"):
+        return config
+    words = [str(w.get("text") or "").strip() for w in found["words"] if isinstance(w, dict)]
+    words = list(dict.fromkeys(w for w in words if w))
+    if not words:
+        return config
+    config["intentionKeywords"] = words
+    config["intentionKeywordsSource"] = str(found.get("source") or "persona_selected")
+    config["intentionKeywordsPersona"] = str(found.get("personaName") or "")
+    config["intentionKeywordsPersonaId"] = str(found.get("personaId") or "")
+    config["intentionKeywordsIndustry"] = str(found.get("industry") or "")
+    return config
+
+
 def normalize(payload, *, sample=True, account_id=""):
     config = dict(payload)
     for flag in {*ACTION_FLAGS, *PENDING, "aiReplyMode", "enablePersonaVideoFilter", "videoCommentAllowOtherAccounts",
@@ -145,6 +173,7 @@ def normalize(payload, *, sample=True, account_id=""):
         raise ValueError("单次最多配置200个关键词，请拆分任务；不会截断词库")
     for field in ("intentionKeywords", "excludeCommentKeywords", "includeTitleKeywords", "excludeTitleKeywords", "excludeAuthorAccounts"):
         config[field] = words(config.get(field))
+    _apply_persona_intent_keywords(config, account_id)
     for prefix, default, low, high in (
         ("video", (1, 5), 1, MAX_VIDEOS), ("interactionLimit", (3, 3), 1, MAX_ACTIONS),
         # 停留默认 8-15 秒：公开行为研究口径（单条视频平均观看 8.2 秒、
@@ -329,9 +358,15 @@ def inspect(payload, *, account_id="", active_account_ids=None):
     if (config.get("enableWarmup") or config.get("commentOnProfileFirstWork")) and config["interactionLimit"] < 6:
         warnings.append(f"养护与主页首作占用互动总上限，当前上限 {config['interactionLimit']}，"
                         f"建议调高，避免关注/私信被养护动作挤掉")
+    if config.get("enableDM"):
+        warnings.append("发私信前会先关注该用户或对其主页作品点赞/收藏/评论（未抽中首作互动时也会补一项作品互动）；"
+                        "每条私信额外占用 1 次互动上限，建议把互动总上限调高")
     if source == "search":
+        # 2026-12-28：searchFormat 已接通为抖音搜索入口（0=综合、1=视频），默认走「综合」
+        if str(config.get("searchFormat", "0")) not in {"0", "1"}:
+            errors.append("搜索入口仅支持「综合」或「视频」，请重新选择；不会忽略此条件执行")
         for field, label in {"searchSort": "官方搜索排序",
-                             "searchDuration": "官方视频时长", "searchFormat": "官方内容形式"}.items():
+                             "searchDuration": "官方视频时长"}.items():
             if str(config.get(field, "0")) != "0":
                 errors.append("当前桌面执行端暂不支持" + label + "筛选，请恢复“不限/综合排序”；不会忽略此条件执行")
     for enabled, mode, field, label in (
@@ -380,12 +415,21 @@ def inspect(payload, *, account_id="", active_account_ids=None):
             warnings.append(f"{label}@账号概率{config[prefix + 'MentionPercent']}%；解析全部配置账号，重名需改用准确抖音号")
     if config.get("enableProfileShare") and config.get("profileShareSaveQr"):
         warnings.append("分享前保存目标主页原生二维码；保存失败不发送分享，二维码不计入互动成功数")
+    summary = ["视频来源：" + SOURCES[source], f"关键词：{len(config['keywords'])}个（完整保留）",
+               f"本次目标视频数：{target_videos}（平台不足或筛选未命中时按实际结果记录）",
+               f"互动总上限：{budget_min}–{budget_max}次；视频赞、主评、评论赞、回复、私信、关注、分享共用此上限",
+               f"每条视频停留：{config['stayMin']}–{config['stayMax']}秒；互动间隔：{config['intervalMin']}–{config['intervalMax']}秒（两次互动操作之间，浏览与读评耗时计入间隔）",
+               f"按互动总上限估算，视频停留合计 {dwell_min}–{dwell_max}秒；互动间隔配置合计 {interaction_wait_min}–{interaction_wait_max}秒（间隔可能被浏览、读评等自然耗时覆盖）"]
+    if config.get("intentionKeywordsSource") in {"persona_selected", "kb_persona"}:
+        kws = config["intentionKeywords"]
+        shown = "、".join(kws[:6]) + (" 等" if len(kws) > 6 else "")
+        persona_label = config.get("intentionKeywordsPersona") or config.get("intentionKeywordsPersonaId") or "已绑定人设"
+        how = "选中的评论意向词" if config["intentionKeywordsSource"] == "persona_selected" else "知识库评论意向词"
+        summary.append(f"评论意向词：按账号绑定人设「{persona_label}」{how} {len(kws)} 个命中（{shown}）")
+    elif not account_id and config.get("commentIntentMatchMode") != "all":
+        warnings.append("评论意向词将按账号绑定人设在知识库「评论意向词」里选中的词命中；未绑定人设时沿用本页填写的意向词")
     return {"success": not errors, "errors": errors, "warnings": warnings,
-            "summary": ["视频来源：" + SOURCES[source], f"关键词：{len(config['keywords'])}个（完整保留）",
-                        f"本次目标视频数：{target_videos}（平台不足或筛选未命中时按实际结果记录）",
-                        f"互动总上限：{budget_min}–{budget_max}次；视频赞、主评、评论赞、回复、私信、关注、分享共用此上限",
-                        f"每条视频停留：{config['stayMin']}–{config['stayMax']}秒；互动间隔：{config['intervalMin']}–{config['intervalMax']}秒（两次互动操作之间，浏览与读评耗时计入间隔）",
-                        f"按互动总上限估算，视频停留合计 {dwell_min}–{dwell_max}秒；互动间隔配置合计 {interaction_wait_min}–{interaction_wait_max}秒（间隔可能被浏览、读评等自然耗时覆盖）"],
+            "summary": summary,
             "supportedActions": list(ACTION_FLAGS.values()), "pendingControls": PENDING}
 
 

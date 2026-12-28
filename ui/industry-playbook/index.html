@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>知识库 · 红豆铺AI获客</title>
-  <link rel="stylesheet" href="styles.css?v=20261219-kb-v6">
+  <link rel="stylesheet" href="styles.css?v=20261228-ltstop">
   <script>
     // 嵌入模式：由宿主 index.html 的入口脚本带 ?embedded=1 打开。
     // 主题跟随宿主：?theme=light|dark（宿主注入），独立打开时回落 dark。
@@ -26,8 +26,13 @@
 <body>
   <div class="kb-app">
     <header class="kb-top">
-      <h1>知识库</h1>
-      <span class="kb-top-sub">行业话术与交付知识</span>
+      <div class="kb-brand">
+        <span class="kb-mark" aria-hidden="true">库</span>
+        <div class="kb-brand-text">
+          <h1>知识库</h1>
+          <span class="kb-top-sub">行业话术 · 截流结构 · 合规红线</span>
+        </div>
+      </div>
       <span class="kb-status" title="数据来自系统数据库，改动实时保存">
         <i class="dot" id="sysDot" aria-hidden="true"></i>
         <span id="sysText">正在连接系统数据…</span>
@@ -37,8 +42,14 @@
       <button class="btn sm ghost" id="resetDb" type="button">恢复初始数据</button>
     </header>
 
+    <nav class="kb-nav" id="kbNav" role="tablist" aria-label="知识库分区">
+      <button class="kb-tab active" data-kbtab="industries" role="tab" type="button">行业话术<em id="navIndCount">0</em></button>
+      <button class="kb-tab" data-kbtab="framework" role="tab" type="button">截流话术结构<em id="navFwCount">0</em></button>
+      <button class="kb-tab" data-kbtab="compliance" role="tab" type="button">合规红线<em id="navCmpCount">0</em></button>
+    </nav>
+
     <div class="kb-body is-industries" id="kbBody">
-      <!-- ===== 行业（左列表 + 右详情；分区页签统一放在详情卡片顶部） ===== -->
+      <!-- ===== 分区一：行业话术（左列表 + 右详情） ===== -->
       <section class="kb-view active" id="view-industries" data-view="industries">
         <div class="stat-strip" id="statStrip"></div>
         <div class="explorer">
@@ -64,6 +75,12 @@
           <section class="explorer-detail" id="indDetail"></section>
         </div>
       </section>
+
+      <!-- ===== 分区二：截流话术结构（只读，来自话术资产） ===== -->
+      <section class="kb-view" id="view-framework" data-view="framework"></section>
+
+      <!-- ===== 分区三：合规红线（全行业通用） ===== -->
+      <section class="kb-view" id="view-compliance" data-view="compliance"></section>
     </div>
   </div>
 
@@ -77,6 +94,6 @@
   </aside>
   <div class="toast" id="toast" role="status"></div>
 
-  <script src="app.js?v=20261219-kb-v6"></script>
+  <script src="app.js?v=20261228-ltstop"></script>
 </body>
 </html>

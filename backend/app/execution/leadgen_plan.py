@@ -6,7 +6,8 @@ import json
 import re
 import sqlite3
 
-from app import comment_tree
+from app import comment_tree, intent_words
+from app.execution import douyin_emoji
 from app.execution import leadgen_config as settings
 from app.execution.persistent_gate import PersistentWriteSafetyGate
 from app.runtime import browser
@@ -128,6 +129,10 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
     if not report["success"]:
         raise ValueError("；".join(report["errors"]))
     config = settings.normalize(payload, account_id=account["id"])
+    if config.get("intentionKeywordsSource") in {"persona_selected", "kb_persona"} and not payload.get("_streamMode"):
+        _persona = config.get("intentionKeywordsPersona") or config.get("intentionKeywordsPersonaId") or "已绑定人设"
+        progress(f"评论意向词：按账号绑定人设「{_persona}」选中的评论意向词 "
+                 f"{len(config['intentionKeywords'])} 个命中")
     if video_time_config is None:
         video_time_config = config
     if not config["keywords"] and config["videoSources"] == ["search"]:
@@ -173,7 +178,8 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
             progress("正在搜索关键词：" + keyword + "，尚未发送")
             result = read({"type": "search-videos", "keyword": keyword, "limit": config["videoMax"],
                            "searchPublishTime": config.get("searchPublishTime", "0"),
-                           "searchScope": config.get("searchScope", "0")})
+                           "searchScope": config.get("searchScope", "0"),
+                           "searchFormat": config.get("searchFormat", "0")})
             usable = [item for item in result.get("items", [])[:config["videoMax"]]
                       if isinstance(item, dict) and valid_video(item.get("url"))]
             searched.append({"keyword": keyword, "items": len(usable),
@@ -260,10 +266,12 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                     return None
                 raise ValueError(generated.get("reason") or "AI未生成有效正文")
             text = generated["text"]
+        # 2026-12-27：随机表情改用抖音原生表情文字码（[赞] [捂脸] …）洗牌轮换，
+        # 不再固定 🙂/👍/😊 三个通用 emoji；按用户开关「随机表情」生效。
         if config.get(suffix):
-            suffix_text = random.choice([" 🙂", " 👍", " 😊"])
-            if kind not in {"post-comment", "reply-comment"} or len(text) + len(suffix_text) <= 60:
-                text += suffix_text
+            text = douyin_emoji.tail(
+                text, douyin_emoji.native_emoji(),
+                maximum=60 if kind in {"post-comment", "reply-comment"} else None)
         checked_text(text, maximum=60 if kind in {"post-comment", "reply-comment"} else 200)
         action = {"type": kind, "videoUrl": candidate["videoUrl"], "keyword": candidate["keyword"],
                 "title": candidate.get("title", ""), "text": text,
@@ -388,9 +396,13 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
     def room_for(reserve):
         return config["interactionLimit"] - len(actions) - reserve
 
-    def add_profile_action(kind, work, keyword):
+    def add_profile_action(kind, work, keyword, uid=""):
         action = {"type": kind, "videoUrl": work["url"], "keyword": keyword,
                   "title": str(work.get("title") or "")[:80], "text": "", "profileTarget": "1"}
+        if uid:
+            # 记录这次主页互动是针对哪个评论用户做的：发送私信前要求同一用户
+            # 至少已完成关注或主页作品点赞/收藏/评论之一（见 dm_prereq_ready）。
+            action["prereqFor"] = uid
         key = action_key(account["id"], action)
         if key in planned or not gate.can_attempt(key)[0]:
             skipped.append({"type": kind, "reason": "该作品已互动或结果待核验"})
@@ -424,7 +436,7 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
             elif room_for(reserve + len(picks) * 2) < 0:
                 skipped.append({"type": "profile-warmup", "reason": "互动总上限余额不足，未做养护"})
             else:
-                done = sum(add_profile_action(kind, work, "主页养护")
+                done = sum(add_profile_action(kind, work, "主页养护", uid)
                            for work in picks for kind in ("like-video", "favorite-video"))
                 if done:
                     progress(f"已为目标主页安排养护互动 {done} 项，尚未发送")
@@ -451,9 +463,9 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                 skipped.append({"type": "profile-first", "reason": "互动总上限余额不足，未做首作互动"})
                 return
             if random.randint(1, 100) <= config["profileFirstWorkLikePercent"]:
-                add_profile_action("like-video", first, "主页首作")
+                add_profile_action("like-video", first, "主页首作", uid)
             if random.randint(1, 100) <= config["profileFirstWorkCollectPercent"]:
-                add_profile_action("favorite-video", first, "主页首作")
+                add_profile_action("favorite-video", first, "主页首作", uid)
             if config.get("enableProfileFirstComment"):
                 try:
                     comment = draft("post-comment", {"videoUrl": first["url"], "keyword": "主页首作",
@@ -465,6 +477,7 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                         key = action_key(account["id"], comment)
                         if key not in planned and gate.can_attempt(key)[0] and len(actions) < limit:
                             comment["profileTarget"] = "1"
+                            comment["prereqFor"] = uid
                             siblings = [w["url"] for w in works if w.get("url") and w["url"] != first["url"]]
                             if siblings:
                                 comment["browseUrl"] = random.choice(siblings)
@@ -472,6 +485,41 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                             actions.append(comment)
                         else:
                             skipped.append({"type": "post-comment", "reason": "该作品已主评或结果待核验"})
+
+    # ---- 私信前置互动（2026-12-28 用户要求） ------------------------------
+    # 发私信前必须先对同一目标完成「关注」或「对其主页作品的点赞/收藏/评论」
+    # 中至少一项；否则不发私信。主页首作互动若按概率未抽中，就补一项最小的
+    # 作品互动（点赞→收藏），保证私信前一定有真实互动记录。
+    def dm_prereq_ready(uid):
+        return any(
+            (a["type"] == "follow-user" and a.get("recipientId") == uid)
+            or (a.get("profileTarget") == "1" and a.get("prereqFor") == uid
+                and a["type"] in {"like-video", "favorite-video", "post-comment"})
+            for a in actions)
+
+    def ensure_dm_prereq(target):
+        uid = str(target.get("userId") or "")
+        if uid not in profiles:
+            page = read({"type": "inspect-profile", "recipientId": uid, "commentAuthor": target["nickname"]})
+            profiles[uid] = page.get("item", {})
+        works = author_works(uid)
+        first = next((w for w in works if not w.get("pinned")), None) or (works[0] if works else None)
+        if not first:
+            skipped.append({"type": "profile-first", "reason": "主页未读到可互动作品，无法完成私信前互动"})
+            return False
+        for kind in ("like-video", "favorite-video"):
+            action = {"type": kind, "videoUrl": first["url"], "keyword": "私信前互动",
+                      "title": str(first.get("title") or "")[:80], "text": "",
+                      "profileTarget": "1", "prereqFor": uid}
+            key = action_key(account["id"], action)
+            if key in planned or not gate.can_attempt(key)[0]:
+                skipped.append({"type": kind, "reason": "私信前互动：该作品已互动或结果待核验"})
+                continue
+            planned.add(key)
+            actions.append(action)
+            progress(f"已为私信目标安排前置互动（{kind}），尚未发送")
+            return True
+        return False
 
     # 历史视频去重库：非「指定视频」来源的候选，若是历史视频直接划过（不读评论、不生成文案、不互动）
     history_skip = None
@@ -571,9 +619,6 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                     # AI 判定该视频不适合评论时，只砍掉「依赖主评场景」的动作
                     # （回复/私信/关注/分享）；主视频点赞、评论点赞是独立开关的
                     # 纯互动动作，不产出文案也不依赖评论场景成立 —— 用户开了就照做。
-                    # 2026-11-20 真机：AI 连续判「话题不相关」把每条视频的动作连
-                    # 点赞一起清空，用户设定的主视频点赞 20% 一条没点，
-                    # 看起来就是「动作没按设定执行」。
                     actions[:] = [a for a in actions if a["videoUrl"] != candidate["videoUrl"]
                                   or a["type"] == "like-video"]
                     planned = {action_key(account["id"], a) for a in actions}
@@ -622,8 +667,15 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                     if decision.get("fallbackUsed"):
                         progress(f"主模型连续失败 3 次，评论意向判断已切换到「{decision.get('modelLabel') or '备用模型'}」")
                 else:
-                    matched = mode == "all" or not config["intentionKeywords"] or any(w in source["text"] for w in config["intentionKeywords"])
-                    decision = {"matched": matched, "reason": "全部命中" if mode == "all" else "关键词匹配" if matched else "未命中意向词"}
+                    # 评论意向词按账号绑定人设在知识库评论意向词里选中的词命中（normalize 已解析进
+                    # intentionKeywords）；ASCII/数字词按词边界匹配，避免「1」命中「111」。
+                    hit_word = intent_words.match_text(source["text"], config["intentionKeywords"]) \
+                        if config["intentionKeywords"] else ""
+                    matched = mode == "all" or not config["intentionKeywords"] or bool(hit_word)
+                    reason_text = ("全部命中" if mode == "all" else
+                                   (f"意向词「{hit_word}」" if hit_word else "关键词匹配") if matched else "未命中意向词")
+                    decision = {"matched": matched, "reason": reason_text,
+                                **({"matchedWord": hit_word} if hit_word else {})}
             source["intentMatched"], source["intentReason"] = decision["matched"], decision["reason"]
             progress(f"评论 @{_cnick}：{_ctext[:100]} → "
                      f"{'命中' if decision['matched'] else '未命中'}（{decision['reason']}）")
@@ -673,6 +725,13 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
                     break
                 if share("share-comment", target, base):
                     quota -= 1
+        if (config.get("enableWarmup") or config.get("commentOnProfileFirstWork")) and not main_rejected:
+            # 命中评论意向词就按「进入主页进行首作互动 / 养护」设定进入目标主页互动，
+            # 不再依赖是否同时开启关注或私信。
+            for target in targets:
+                if len(actions) >= limit:
+                    break
+                warmup_for(target, base)
         if (config.get("enableFollow") or config.get("enableProfileShare")) and not main_rejected:
             for target in targets:
                 if len(actions) >= limit:
@@ -690,12 +749,21 @@ def build(db_path, payload, account, *, check, progress, comment_cache=None, vid
             for target in targets:
                 if dm_left <= 0 or len(actions) >= limit:
                     break
+                uid = str(target.get("userId") or "")
                 if (config.get("targetGender", "all") != "all" or config.get("ageFilterEnabled")) and not profile_ok(target, candidate, "send-dm"):
                     continue
-                if not re.fullmatch(r"[A-Za-z0-9_-]{6,160}", str(target.get("userId") or "")):
+                if not re.fullmatch(r"[A-Za-z0-9_-]{6,160}", uid):
                     skipped.append({"type": "send-dm", "reason": "评论没有可靠的用户主页标识"})
                     continue
                 warmup_for(target, base)
+                # 发私信前必须已完成：关注该用户，或对其主页作品点赞/收藏/评论。
+                if not dm_prereq_ready(uid):
+                    if len(actions) + 2 > limit:
+                        skipped.append({"type": "send-dm", "reason": "互动总上限余额不足，无法在私信前完成关注或作品互动"})
+                        continue
+                    if not ensure_dm_prereq(target):
+                        skipped.append({"type": "send-dm", "reason": "发私信前需先关注或对其作品点赞/收藏/评论，未能安排前置互动"})
+                        continue
                 dm = draft("send-dm", candidate, target)
                 dm.pop("commentId", None)
                 if add(dm):

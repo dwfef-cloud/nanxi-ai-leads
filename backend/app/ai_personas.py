@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime
@@ -558,9 +559,12 @@ def _build_prompt(payload: dict) -> str:
     goal = cfg.get("aiGoal") or cfg.get("goal") or ""
     style = cfg.get("aiStyle") or cfg.get("style") or ""
 
+    # 2026-12-27 用户约定：账号在 IP 人设库绑定哪个人设，就代表「我」是那个身份的
+    # 资深从业者（这行干了很多年、自己上手做过），评论从行内人的经验出发，不是围观群众。
     head = (
-        "你在抖音上以一个真实用户的身份互动。请严格按下面人设判断并输出。\n"
-        f"身份：{role}\n"
+        "你在抖音上以绑定人设的身份互动。请严格按下面人设判断并输出。\n"
+        f"身份：{role}——你就是这个身份的资深从业者：在这一行摸爬滚打多年、自己上手做过，"
+        "说话带行内人才有的经验和判断；不是旁观者、不是营销号、也不是刚入行的新手。\n"
         f"想接触的人：{goal}\n"
     )
     if persona:
@@ -588,13 +592,20 @@ def _build_prompt(payload: dict) -> str:
     examples = str(cfg.get("playbookExamples") or "").strip()
     if examples:
         head += "\n" + examples + "\n"
+    # 2026-12-27：生成场景一律禁表情（comment_voice.reply_violation 硬校验同样禁），
+    # 原先这句「确实符合语气时才偶尔加一个」会让模型每句都塞一个，必须跟着关掉。
+    if cfg.get("noEmoji"):
+        emoji_rule = "正文里不要出现任何表情符号（😊😄👍🙂 这一类一个都不要）。"
+    else:
+        emoji_rule = ("表情符号不是必需；确实符合语气时才偶尔加一个，从常见聊天表情中自然变化，"
+                      "不要每条都加，也不要连续多条重复同一个。")
     head += (
         "\n写作要求：先抓住视频或原评论里一个具体观点、问题或细节，再决定是否回应；"
         "不要只写泛泛夸奖，不要固定套用‘先夸赞再提建议’的结构，也不要为了互动强行提问。"
-        "像普通用户顺着话题聊天，优先说具体感受或有用的小观察；少用抽象总结和报告腔，"
+        "像这一行的老手顺着话题聊天，用自己的实操经验说具体判断或有用的小观察；少用抽象总结和报告腔，"
         "避免‘从X到Y’‘落到业务里’‘往往才是关键’‘归根结底’等像结论汇报的句式。"
-        "表情符号不是必需；确实符合语气时才偶尔加一个，从常见聊天表情中自然变化，"
-        "不要每条都加，也不要连续多条重复同一个。评论正文末尾不要加句号、感叹号等收尾标点；"
+        + emoji_rule +
+        "评论正文末尾不要加句号、感叹号等收尾标点；"
         "表达清楚、自然、简洁，避免口号、套话和重复视频标题；不得编造个人经历、使用体验或未确认的事实。\n"
         "只返回 JSON，不要 markdown 代码块，不要额外解释：\n"
         '{"should_like": true/false, "should_reply": true/false, '
@@ -753,3 +764,74 @@ def run_persona_test(db_path: str | Path, payload: Any,
             "should_reply": parsed.get("should_reply"),
         }]},
     }
+
+
+# --------------------------------------------------------------------------
+# 「你要找什么人？」AI 扩写（2026-12-27 用户要求）
+#
+# 用户在 IP 人设页只随手写几个字（例如「想做抖音的老板」），点一下「AI 扩写」，
+# 由模型补成一段完整的目标人群描述（谁 · 需求 · 痛点 · 他们会留的评论词），
+# 回填到输入框里还能继续手改。扩写不占「提示词测试」月度额度：那是试跑配额，
+# 这是填表辅助。没有模型凭据/调用失败一律如实返回原因，不拿模板冒充 AI。
+# --------------------------------------------------------------------------
+GOAL_EXPAND_MAX_CHARS = 480
+
+
+def _goal_expand_prompt(role: str, goal: str, name: str = "") -> str:
+    who = f"【人设别名】{name}\n" if name else ""
+    return (
+        "你是抖音获客文案助手。用户在「IP 人设」页填写「你要找什么人？」，"
+        "只随手写了几个字，请你按他绑定的人设身份，扩写成一段完整、能直接给系统和 AI 用的目标人群描述。\n"
+        + who
+        + f"【人设身份】{role or '（未填写）'}\n"
+        + f"【用户草稿】{goal}\n"
+        "要求：\n"
+        "1. 先写清目标人群是谁：身份/角色、所处阶段或处境、典型场景；是老板就写清哪一行、多大规模。\n"
+        "2. 再写他们的核心需求，以及 1-2 个他们自己会挂在嘴边的痛点或顾虑。\n"
+        "3. 最后写一句「留言「词1/词2/…」也算」，列 6-10 个这类人会在评论区或搜索框打出来的短词"
+        "（口语、2-8 个字，含需求词、疑问词、价格/时间等顾虑词，用 / 分隔）。\n"
+        "4. 写成一段话，不分点、不加标题；总长 80-180 字；保留草稿原意；不编造数据、不写联系方式、"
+        "不写「我们能提供…」这类卖点；口吻像在跟同事交代要找谁。\n"
+        "5. 只输出扩写后的这一段文字，不要解释、不要加引号、不要 markdown。"
+    )
+
+
+def _clean_expanded_goal(raw: str) -> str:
+    """去掉模型爱加的外壳：代码块、引号、编号/标签前缀、换行。"""
+    text = _strip_fence(raw or "").strip()
+    text = re.sub(r"^\s*(?:扩写(?:结果|后)?|目标人群(?:描述)?)\s*[:：]\s*", "", text)
+    text = re.sub(r"\s*\n+\s*", "", text)
+    text = text.strip().strip('"“”「」').strip()
+    if len(text) > GOAL_EXPAND_MAX_CHARS:
+        text = text[:GOAL_EXPAND_MAX_CHARS].rstrip("，、,；; ")
+    return text
+
+
+def expand_persona_goal(db_path: str | Path, payload: Any) -> dict:
+    """把「你要找什么人？」的草稿扩写成完整描述。真实调用模型，失败如实返回。"""
+    payload = payload if isinstance(payload, dict) else {}
+    role = str(payload.get("role") or "").strip()[:120]
+    goal = str(payload.get("goal") or "").strip()[:800]
+    name = str(payload.get("name") or "").strip()[:60]
+    if len(goal) < 2:
+        return {"success": False, "error": "先随便写几个字（比如「想做抖音的老板」），再点 AI 扩写"}
+    prompt = _goal_expand_prompt(role, goal, name)
+    failures: list[str] = []
+    for model_index, model_cfg in enumerate(model_config_chain(db_path)):
+        label = str(model_cfg.get("label") or f"模型{model_index + 1}")
+        try:
+            raw = _call_chat(model_cfg, prompt, attempts=1)
+        except Exception as exc:  # noqa: BLE001 模型链逐个兜底
+            message = str(exc).replace("；未发表评论", "").strip()
+            failures.append(message or "模型调用失败")
+            if getattr(exc, "permanent", False):
+                break
+            continue
+        text = _clean_expanded_goal(raw)
+        if not text:
+            failures.append("模型没有返回可用内容")
+            continue
+        return {"success": True, "text": text, "modelLabel": label,
+                "fallbackUsed": model_index > 0}
+    reason = failures[-1] if failures else "未配置模型凭据"
+    return {"success": False, "error": f"AI 扩写失败：{reason}"}
