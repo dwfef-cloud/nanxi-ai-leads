@@ -3537,7 +3537,9 @@ const SEARCH_FILTERS = {
   searchPublishTime: {heading: ["发布时间"], values: {"0": "不限", "1": "一天内", "2": "一周内", "3": "半年内"}},
   searchDuration: {heading: ["视频时长"], values: {"0": "不限", "1": "1分钟以下", "2": "1-5分钟", "3": "5分钟以上"}},
   searchScope: {heading: ["搜索范围", "范围"], values: {"0": "不限", "1": "关注的人", "2": "最近看过", "3": "还未看过"}},
-  searchFormat: {heading: ["内容形式"], values: {"0": "不限", "1": "视频", "2": "图文"}},
+  // 2026-12-29：searchFormat 现在是「搜索入口」(0=综合 / 1=视频)，已由搜索 URL 的
+  // type=general|video 表达；抖音筛选面板里没有「内容形式 / 视频」选项，
+  // 不能再当筛选按钮点，否则选「视频」会报「筛选项"视频"未找到」并停止整轮。
 };
 
 const SEARCH_FILTER_OPTION_JS = `(headingLabels, optionLabel, action) => {
