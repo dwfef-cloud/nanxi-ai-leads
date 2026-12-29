@@ -18,6 +18,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import os
+import time
 from pathlib import Path
 
 from fastapi import Body, FastAPI
@@ -305,6 +306,48 @@ async def _reap_stale_runtime_runs() -> None:
             print(f"[bridge] 已收尾 {n} 条上次中断的运行记录（aborted）", flush=True)
     except Exception as exc:  # noqa: BLE001 收尾失败不能挡住服务启动
         print(f"[bridge] 运行记录收尾跳过：{exc}", flush=True)
+
+
+@app.on_event("startup")
+async def _reap_stale_leadgen_runs() -> None:
+    """后端重启后收尾遗留的「运行中」获客账号，避免幽灵 running 与看门狗空等。
+
+    进程退出不会给 task_runner 的执行线程写收尾记录，leadgen_tasks.records 里
+    就会留下 status=running 的假运行；看门狗要等 ghostGraceSeconds 才把它当幽灵。
+    启动即统一化为 interrupted(backend_restart)，看门狗下一轮就能直接拉起，
+    且证据表里已确认成功的进度会由重启载荷继承，不会从头重算。
+    """
+    try:
+        from app import leadgen_pools
+        from app.api import ipc_bridge
+
+        now_ms = int(time.time() * 1000)
+        records = leadgen_pools.load_records(ipc_bridge.DB_PATH)
+        changed = 0
+        for tid, rec in records.items():
+            if not isinstance(rec, dict):
+                continue
+            runs = rec.get("runs") or []
+            stale_runs = [r for r in runs if isinstance(r, dict)
+                          and r.get("status") == "running" and r.get("endedAt") is None]
+            if rec.get("status") != "running" and not stale_runs:
+                continue
+            for r in stale_runs:
+                r.update({"status": "interrupted", "endedAt": now_ms,
+                          "endReason": "backend_restart",
+                          "message": "后台服务已重启，本次运行中断，等待自动恢复"})
+            leadgen_pools.update_task_record(ipc_bridge.DB_PATH, tid, {
+                "status": "interrupted",
+                "runs": runs[-30:],
+                "endedAt": now_ms,
+                "endReason": "backend_restart",
+                "lastMessage": "后台服务已重启，本次运行中断，等待自动恢复",
+            })
+            changed += 1
+        if changed:
+            print(f"[bridge] 已收尾 {changed} 条上次中断的获客任务（backend_restart）", flush=True)
+    except Exception as exc:  # noqa: BLE001 收尾失败不能挡住服务启动
+        print(f"[bridge] 获客任务收尾跳过：{exc}", flush=True)
 
 
 @app.on_event("shutdown")

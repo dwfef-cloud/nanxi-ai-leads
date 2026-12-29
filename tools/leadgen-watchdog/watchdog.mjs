@@ -255,6 +255,21 @@ async function restartAccount(cfg, state, st, rec, accountId, reasonText) {
 
 /* ------------------------------ 核心巡检 ------------------------------ */
 
+function diskFreeMb() {
+  // 脚本在 D 盘、日志与 %APPDATA% 在 C 盘，取两盘最小可用空间，任一盘写满都要停重启
+  let min = 1024;
+  if (typeof fs.statfsSync === 'function') {
+    for (const root of [HERE, process.env.APPDATA || '']) {
+      if (!root) continue;
+      try {
+        const st = fs.statfsSync(root);
+        min = Math.min(min, st.bavail * st.bsize / (1024 * 1024));
+      } catch { /* 目录不存在时跳过 */ }
+    }
+  }
+  return min;
+}
+
 async function runOnce() {
   const cfg = loadConfig();
   const state = loadState();
@@ -264,8 +279,26 @@ async function runOnce() {
   try {
     tasks = await fetchTasks(cfg); // 顺带触发后端对账（幽灵记录会被归位为 stopped）
   } catch (e) {
-    log(`㊀ 后端不可用（${e.message}），本轮跳过`);
+    const key = String(e.message || '').slice(0, 80);
+    // 磁盘满时后端会反复崩溃，旧版每分钟刷一条「后端不可用」，一晚上 279 条，
+    // 既淹掉关键日志也掩盖真实原因。同类告警 5 分钟记一次，并提示磁盘余量。
+    if (now - (state.lastBackendDownLogAt || 0) > 5 * 60 * 1000 || state.lastBackendDownKey !== key) {
+      log(`㊀ 后端不可用（${e.message}），本轮跳过；磁盘剩余约 ${diskFreeMb().toFixed(0)}MB（同类告警 5 分钟内静默）`);
+      state.lastBackendDownLogAt = now;
+      state.lastBackendDownKey = key;
+      saveState(state);
+    }
     return { ok: false, reason: 'backend-down' };
+  }
+  // 磁盘不足时暂停自动重启，避免写满期间反复拉起账号把后端打崩
+  const freeMb = diskFreeMb();
+  if (freeMb < 300) {
+    if (now - (state.lastDiskLowLogAt || 0) > 5 * 60 * 1000) {
+      log(`㊁ 磁盘剩余不足 300MB（当前 ${freeMb.toFixed(0)}MB），本轮暂停自动重启`);
+      state.lastDiskLowLogAt = now;
+      saveState(state);
+    }
+    return { ok: false, reason: 'disk-low' };
   }
   const byId = new Map(tasks.map((t) => [String(t.id), t]));
 
@@ -371,11 +404,15 @@ async function runOnce() {
           continue;
         }
       }
+      // 后端重启造成的 interrupted(backend_restart) 属于外部中断，不是账号自身失败；
+      // 收紧策略下仍应自动拉起，否则一次后端重启就会让账号永久停在中断态。
+      const backendRestart = (latestStatus === 'interrupted' && latestReason === 'backend_restart')
+        || (status === 'interrupted' && endReason === 'backend_restart');
       // 2026-12-29 收紧策略：已落终态的账号（含私信结果待核验、执行失败、停止）
       // 不再由看门狗自动重启，避免「失败 → 重启 → 再失败」循环；
-      // 仅「记录显示 running 但没有活线程」的幽灵线程自动重启。
+      // 仅「幽灵线程」与「后端重启造成的中断」自动重启。
       // 如需旧行为，把 config.json 的 restartPolicy 设为 "all"。
-      if (latestEnded && cfg.restartPolicy !== 'all') {
+      if (latestEnded && cfg.restartPolicy !== 'all' && !backendRestart) {
         const item = `${latestStatus || '已结束'}(${latestReason || '无'})`;
         if (as.lastResult !== 'no-restart:' + item) {
           log(`⊘ ${id}/${accountId} 已结束（${item}），按收紧策略不自动重启`);
@@ -391,9 +428,11 @@ async function runOnce() {
         as.lastResult = 'wait:' + allow.why;
         continue;
       }
-      const reason = latestEnded
-        ? `状态=${latestStatus || '已结束'}${latestReason ? '，endReason=' + latestReason : ''}`
-        : `running 但无活线程（幽灵）持续 ${Math.round((now - as.ghostSince) / 1000)}s`;
+      const reason = backendRestart
+        ? '后端重启导致的中断，自动恢复（继承已完成进度）'
+        : latestEnded
+          ? `状态=${latestStatus || '已结束'}${latestReason ? '，endReason=' + latestReason : ''}`
+          : `running 但无活线程（幽灵）持续 ${Math.round((now - as.ghostSince) / 1000)}s`;
       const ok = await restartAccount(cfg, state, st, rec, accountId, reason);
       if (ok) as.ghostSince = null;
       summary.push(`${id}/${accountId}：${latestEnded ? (latestStatus || '已结束') : '幽灵'} → 重启${ok ? '成功' : '失败'}`);

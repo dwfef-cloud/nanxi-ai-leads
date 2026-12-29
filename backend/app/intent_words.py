@@ -1390,18 +1390,29 @@ def _run_judge(job_id: str, rejudge: bool) -> None:
             for i in range(0, len(words), _BATCH_SIZE):
                 batch = words[i:i + _BATCH_SIZE]
                 job["current"] = f"{ip['name']} · 「{batch[0]['text']}」等 {len(batch)} 词"
-                try:
-                    verdicts = _judge_batch(ind_doc, ip, batch, prior_text, cfg)
-                except Exception as exc:  # noqa: BLE001 - 单批失败不中断整轮
-                    if getattr(exc, "permanent", False):
-                        raise
+                verdicts = None
+                used_model = model
+                batch_errors: list[str] = []
+                tried = 0
+                for chain_cfg in chain:
+                    tried += 1
+                    try:
+                        verdicts = _judge_batch(ind_doc, ip, batch, prior_text, chain_cfg)
+                        used_model = str(chain_cfg.get("model") or model)
+                        break
+                    except Exception as exc:  # noqa: BLE001 - 单批失败自动切下一个模型
+                        batch_errors.append(str(exc))
+                        if getattr(exc, "permanent", False):
+                            break
+                if verdicts is None:
                     failed += len(batch)
                     processed += len(batch)
                     job["failed"] = failed
                     job["done"] = processed
-                    _log(job, f"⚠ {ip['name']} 一批研判失败：{str(exc)[:120]}")
+                    _log(job, f"⚠ {ip['name']} 一批研判失败（已尝试 {tried} 个模型）："
+                              f"{(batch_errors[-1] if batch_errors else '模型不可用')[:120]}")
                     continue
-                applied = _apply_verdicts(ip, batch, verdicts, model)
+                applied = _apply_verdicts(ip, batch, verdicts, used_model)
                 ok += applied
                 failed += len(batch) - applied
                 batches += 1

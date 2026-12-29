@@ -267,6 +267,38 @@ def _write_failure_gate(ctx, deadline):
     return "allow", None
 
 
+def _dm_dedup_key(action, fallback_url=""):
+    """私信去重键：优先平台用户 ID，缺失时用「视频/主页 URL + 文案」兜底。"""
+    uid = str(action.get("recipientId") or "").strip()
+    if uid:
+        return "uid:" + uid
+    return "ut:" + str(action.get("videoUrl") or fallback_url or "") + "|" + str(action.get("text") or "")
+
+
+def _historical_dm_uncertain(db_path, account_id):
+    """跨后端重启/看门狗重启继承「私信结果待核验」名单，绝不重复发送。
+
+    perform() 已把 uncertain 写进 live_action_results；这里从证据表恢复去重键，
+    避免重启后内存集合丢失导致对同一用户再发一条。
+    """
+    keys = set()
+    try:
+        with sqlite3.connect(str(db_path), timeout=10) as con:
+            rows = con.execute(
+                "SELECT recipient_id, url, text FROM live_action_results "
+                "WHERE action='send-dm' AND status='uncertain' AND account_id=? "
+                "ORDER BY id DESC LIMIT 500", (str(account_id or ""),)
+            ).fetchall()
+        for rid, url, text in rows:
+            if rid:
+                keys.add("uid:" + str(rid))
+            else:
+                keys.add("ut:" + str(url or "") + "|" + str(text or ""))
+    except sqlite3.Error:
+        pass
+    return keys
+
+
 def _wait_active(ctx, seconds, next_action="继续当前浏览流程"):
     """Pause freezes the displayed remaining delay; stop clears it immediately."""
     from app.api import task_runner as runner
@@ -379,6 +411,7 @@ def run_reviewed(ctx, scope):
         # 发私信前必须先关注该用户，或对其主页作品点赞/收藏/评论；只有真实成功
         # 过其中一项的目标才允许发私信（2026-12-28 用户要求）。
         dm_ready = set()
+        dm_uncertain = _historical_dm_uncertain(ctx.db_path, ctx.account_id)
 
         def mark_dm_ready(action):
             if action.get("profileTarget") == "1" and action["type"] in {"like-video", "favorite-video", "post-comment"}:
@@ -421,6 +454,15 @@ def run_reviewed(ctx, scope):
                 continue
             if action["type"] == "send-dm":
                 uid = str(action.get("recipientId") or "")
+                if _dm_dedup_key(action, action.get("videoUrl", "")) in dm_uncertain:
+                    ctx.stats["skipped"] += 1
+                    completed = index + 1
+                    ctx.stats["remaining"] = len(actions) - completed
+                    runner._log(ctx, "该用户私信结果待核验；为避免重复发送，已跳过", "warning")
+                    checkpoint(ctx.db_path, scope["scopeId"], ctx.account_id, ctx.leadgen_id,
+                               actions, completed, "running")
+                    runner._emit_task(ctx, "stats", stats=dict(ctx.stats))
+                    continue
                 if uid not in dm_ready:
                     ctx.stats["skipped"] += 1
                     completed = index + 1
@@ -556,6 +598,16 @@ def run_reviewed(ctx, scope):
                 ctx.stats["failed"] += 1
                 comment_write_cooldown_until = _comment_rejection_cooldown_deadline()
                 runner._log(ctx, "平台明确拒绝评论；本条不重试，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
+            elif action["type"] == "send-dm" and result.get("status") in {"sent_fail", "uncertain"}:
+                # 2026-12-29：私信结果待核验（dm_receipt_missing_no_retry）不能再终止整条清单。
+                # 不重发、进入 5 分钟写入冷却，继续后续动作；重复目标由 dm_uncertain 拦下。
+                status = result.get("status")
+                stat_field = "uncertain" if status == "uncertain" else "failed"
+                ctx.stats[stat_field] = ctx.stats.get(stat_field, 0) + 1
+                ctx.stats["skipped"] += 1
+                dm_uncertain.add(_dm_dedup_key(action, action.get("videoUrl", "")))
+                comment_write_cooldown_until = _comment_rejection_cooldown_deadline()
+                runner._log(ctx, "私信结果待核验；为避免重复，本条不重试并计为跳过，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
             else:
                 field = "uncertain" if result.get("status") == "uncertain" else "failed"
                 ctx.stats[field] = ctx.stats.get(field, 0) + 1

@@ -98,6 +98,84 @@ def test_model_fallbacks_require_https_and_credentials(db):
     assert ai_personas.model_config_chain(db) == [{**ai_personas._llm_settings(db), "label": "主模型"}]
 
 
+def test_model_fallbacks_public_metadata_hides_keys_and_supports_partial_update(db):
+    ai_personas.save_model_settings(db, {
+        "base_url": "https://primary.example/v1", "model": "primary-model",
+        "api_key": "primary-fixture-key"})
+    assert ai_personas.save_model_fallbacks(db, [
+        {"label": "模型2", "base_url": "https://ant.example/v1", "model": "ant-model",
+         "api_key": "ant-fixture-key"},
+        {},
+    ])["success"]
+    public = ai_personas.public_model_settings(db)
+    assert len(public["fallbacks"]) == 2
+    assert public["fallbacks"][0]["model"] == "ant-model"
+    assert public["fallbacks"][0]["hasKey"] is True
+    assert public["fallbacks"][1]["model"] == ""
+    assert not any(secret in str(public) for secret in
+                   ("primary-fixture-key", "ant-fixture-key"))
+
+    # 只更新模型3，模型2 与密钥保持不变
+    assert ai_personas.save_model_fallbacks(db, [
+        {},
+        {"label": "模型3", "base_url": "https://qwen.example/v1", "model": "qwen-model",
+         "api_key": "qwen-fixture-key"},
+    ])["success"]
+    chain = ai_personas.model_config_chain(db)
+    assert [cfg["label"] for cfg in chain] == ["主模型", "模型2", "模型3"]
+    assert [cfg["model"] for cfg in chain] == ["primary-model", "ant-model", "qwen-model"]
+    assert chain[1]["api_key"] == "ant-fixture-key"
+
+    # 清空模型2，模型3 仍在链中
+    assert ai_personas.save_model_fallbacks(db, [{"clear": True}, {}])["success"]
+    assert [cfg["label"] for cfg in ai_personas.model_config_chain(db)] == ["主模型", "模型3"]
+
+
+def test_save_task_model_fallbacks_channel_is_wired(client):
+    c, db_path = client
+    result = _post(c, "save-task-model-fallbacks", [{
+        "fallbacks": [
+            {"label": "模型2", "base_url": "https://ant.example/v1", "model": "ant-model",
+             "api_key": "ant-fixture-key"},
+            {"label": "模型3", "base_url": "https://qwen.example/v1", "model": "qwen-model",
+             "api_key": "qwen-fixture-key"},
+        ]}])
+    assert result["data"]["success"] is True
+    public = _post(c, "get-task-model-settings")["data"]
+    assert [s["model"] for s in public["fallbacks"]] == ["ant-model", "qwen-model"]
+    assert "ant-fixture-key" not in str(public) and "qwen-fixture-key" not in str(public)
+
+
+def test_persona_test_fails_over_across_model_chain(db, monkeypatch):
+    from urllib.error import URLError
+    ai_personas.save_model_settings(db, {
+        "base_url": "https://primary.example/v1", "model": "primary-model",
+        "api_key": "primary-key"})
+    ai_personas.save_model_fallbacks(db, [
+        {"label": "模型2", "base_url": "https://ant.example/v1", "model": "ant-model",
+         "api_key": "ant-key"},
+        {},
+    ])
+    calls = []
+
+    def fake_urlopen(req, timeout):
+        calls.append(req.full_url)
+        if "primary.example" in req.full_url:
+            raise URLError("connection refused")
+        return io.BytesIO(json.dumps({
+            "choices": [{"message": {"content": json.dumps(
+                {"reply_content": "这条可以用备用模型生成", "should_reply": True},
+                ensure_ascii=False)}}]}, ensure_ascii=False).encode("utf-8"))
+
+    monkeypatch.setattr(ai_personas.request, "urlopen", fake_urlopen)
+    result = ai_personas.run_persona_test(db, {"mode": "reply"}, {"isTrial": True})
+    assert result["success"] is True
+    assert result["fallbackUsed"] is True
+    assert result["modelLabel"] == "模型2"
+    assert result["data"][0]["replyContent"] == "这条可以用备用模型生成"
+    assert len(calls) == 2
+
+
 PERSONAS = [
     {"id": "p1", "name": "业务咨询助理", "role": "智能体开发",
      "goal": "我要找有真实需求的潜在客户", "prompt": "先听后说，别硬推"},

@@ -108,7 +108,8 @@ def run(ctx, scope):
     from app.execution.live_leadgen import perform, classify_intent, GenerationError, evidence
     from app.execution.leadgen_media import EXTRA_FIELDS
     from app.execution.live_workflow import (
-        _account, _account_stopped_message, _boundary, _write_failure_cooldown_deadline,
+        _account, _account_stopped_message, _boundary, _dm_dedup_key,
+        _historical_dm_uncertain, _write_failure_cooldown_deadline,
         _write_failure_gate, _watch, _wait_active, valid_video,
     )
 
@@ -127,8 +128,8 @@ def run(ctx, scope):
     # 其中一项的目标才允许发私信（2026-12-28 用户要求）。
     dm_ready = set()
     # 2026-12-29：私信结果待核验（uncertain）时不能整轮停止，也不能对同一用户重发；
-    # 本轮内把该 recipientId 记入此处，后续计划再遇到直接跳过。
-    dm_uncertain = set()
+    # 从证据表继承历史待核验对象，本轮新增的也记入此处，后续计划再遇到直接跳过。
+    dm_uncertain = _historical_dm_uncertain(ctx.db_path, ctx.account_id)
 
     def mark_dm_ready(action):
         if action.get("profileTarget") == "1" and action["type"] in {"like-video", "favorite-video", "post-comment"}:
@@ -630,7 +631,8 @@ def run(ctx, scope):
                     break
                 if action["type"] == "send-dm":
                     uid = str(action.get("recipientId") or "")
-                    if uid in dm_uncertain:
+                    dm_key = _dm_dedup_key(action, url)
+                    if dm_key in dm_uncertain:
                         interaction_skipped += 1
                         ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
                         runner._log(ctx, "该用户私信结果待核验；为避免重复发送，已跳过", "warning")
@@ -710,7 +712,7 @@ def run(ctx, scope):
                     write_failure_cooldown_until = _write_failure_cooldown_deadline()
                     if status == "uncertain":
                         if action["type"] == "send-dm":
-                            dm_uncertain.add(str(action.get("recipientId") or ""))
+                            dm_uncertain.add(_dm_dedup_key(action, url))
                             runner._log(ctx, "私信结果待核验；为避免重复，本条不重试并计为跳过，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
                         else:
                             runner._log(ctx, "评论提交结果待核验；为避免重复，本条不重试并计为跳过，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")

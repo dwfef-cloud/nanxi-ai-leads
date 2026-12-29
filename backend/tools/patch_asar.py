@@ -21,12 +21,40 @@ import json
 import hashlib
 import shutil
 import sys
+import argparse
+import csv
 import datetime
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DEV = ROOT / "desktop"
-TAG = sys.argv[1] if len(sys.argv) > 1 else datetime.datetime.now().strftime("%Y%m%d-%H%M")
+_parser = argparse.ArgumentParser(description="同步 desktop JS 到 app.asar")
+_parser.add_argument("tag", nargs="?", default=datetime.datetime.now().strftime("%Y%m%d-%H%M"))
+_parser.add_argument("--allow-running", action="store_true",
+                      help="确认桌面壳正在运行仍要替换 app.asar（默认拒绝，避免 Electron 缓存旧包头）")
+ARGS = _parser.parse_args()
+TAG = ARGS.tag
+
+
+def desktop_running(target: Path) -> bool:
+    """Windows 下按目标目录旁的桌面可执行名检测运行实例。
+
+    Electron 运行期间会缓存 asar 包头；此时替换文件后再刷新页面，可能出现
+    package.json/preload.js 偏移错乱。默认拒绝热替换，必须先正常退出客户端。
+    """
+    if sys.platform != "win32":
+        return False
+    exe = target.parent.parent / "红豆铺AI获客.exe"
+    if not exe.is_file():
+        return False
+    try:
+        out = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"])
+        encoding = "mbcs" if sys.platform == "win32" else "utf-8"
+        text = out.decode(encoding, errors="ignore")
+        return any(row and row[0].strip('"') == exe.name for row in csv.reader(text.splitlines()))
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def parse(raw):
@@ -158,6 +186,11 @@ targets = [
 ]
 for t in targets:
     if t.exists():
+        if desktop_running(t) and not ARGS.allow_running:
+            raise SystemExit(
+                f"拒绝替换 {t}：桌面客户端正在运行。Electron 会缓存旧 asar 包头，"
+                "热替换后刷新页面可能导致 preload/package.json 解析错位。"
+                "请先从托盘退出客户端，再运行本脚本；仅在你明确需要热修补时才加 --allow-running。")
         print("==>", t, flush=True)
         patch(t, repl)
     else:

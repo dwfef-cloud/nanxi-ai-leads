@@ -17,12 +17,26 @@ const path = require("path");
 
 const BASE = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
 const LOG_FILE = path.join(BASE, "nanxi-desktop-shell", "_verify", "agent.log");
+// 2026-12-29：agent.log 记每次写动作的完整 trace，通宵跑会无限涨（实测 56MB），
+// 与 C 盘写满叠加后把后端反复打崩。超过 20MB 自动轮转一份 .1，最多留两份。
+const MAX_LOG_BYTES = 20 * 1024 * 1024;
+let bytesSinceCheck = 0;
+
+function rotateIfNeeded() {
+  try {
+    if (fs.statSync(LOG_FILE).size < MAX_LOG_BYTES) return;
+    try { fs.copyFileSync(LOG_FILE, LOG_FILE + ".1"); } catch (e) { /* 空间不足时放弃备份 */ }
+    fs.writeFileSync(LOG_FILE, "");
+  } catch (e) { /* 文件不存在或只读，忽略 */ }
+}
 
 function trace(...parts) {
   const line = new Date().toISOString().slice(11, 23) + " " +
     parts.map((p) => (typeof p === "string" ? p : JSON.stringify(p))).join(" ") + "\n";
   try {
     fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
+    bytesSinceCheck += Buffer.byteLength(line);
+    if (bytesSinceCheck >= 1024 * 1024) { bytesSinceCheck = 0; rotateIfNeeded(); }
     fs.appendFileSync(LOG_FILE, line);
   } catch (e) { /* 只读目录就放弃日志，不影响采集 */ }
   // 主进程日志已经落盘；不再向可能被启动器关闭的 stdout 写入。

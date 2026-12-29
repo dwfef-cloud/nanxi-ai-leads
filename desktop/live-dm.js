@@ -281,14 +281,24 @@ function domSentProbe(command) {
       +'[class*="chatItem"],[class*="chat-msg"],[class*="msg-item"],[class*="im-msg"],'
       +'[data-e2e*="message"],[data-e2e*="im-msg"]';
     const els=Array.from(document.querySelectorAll(sel)).filter(visible);
+    const ownCls=e=>/isFromMe|isSelf|mine|self|right|sendByMe/i.test(String(e.className||'')+' '
+      +String(e.parentElement&&e.parentElement.className||'')+' '
+      +String(e.parentElement&&e.parentElement.parentElement&&e.parentElement.parentElement.className||''));
     const hits=els.filter(e=>{
       const t=norm(e.innerText||e.textContent||'');
       return t===expect&&String(e.innerText||'').length<=expect.length+16;
     });
-    const mine=hits.filter(e=>/isFromMe|isSelf|mine|self|right|sendByMe/i.test(String(e.className||'')+' '
-      +String(e.parentElement&&e.parentElement.className||'')+' '
-      +String(e.parentElement&&e.parentElement.parentElement&&e.parentElement.parentElement.className||'')));
-    return {bubble:hits.length>0,mine:mine.length>0,count:hits.length};
+    const mine=hits.filter(ownCls);
+    // 真机偶发「草稿已清空、消息已发出」，但气泡里夹了时间戳 / 已读角标等少量附加文本，
+    // 导致整段严格相等失败。仅在「自己的气泡 + 文案完整包含 + 附加字符不超过 14 个」
+    // 时放宽，绝不做子串模糊匹配，避免把系统提示文案误判成已发出。
+    const mineLoose=els.filter(e=>{
+      if(!ownCls(e))return false;
+      const t=norm(e.innerText||e.textContent||'');
+      return t!==expect&&t.includes(expect)&&(t.length-expect.length)<=14
+        &&String(e.innerText||'').length<=expect.length+40;
+    });
+    return {bubble:hits.length>0,mine:mine.length>0||mineLoose.length>0,count:hits.length+mineLoose.length};
   })()`;
 }
 
@@ -352,7 +362,7 @@ function classifyDmReceipts(entries,command) {
     // recipient_sec_uid，空值时以文案完全一致 + 服务端消息 ID 作为成功证据。
     if(e.text!==command.text)continue;
     if(e.recipientId&&e.recipientId!==command.recipientId)continue;
-    if(e.http===200 && e.code===0 && /^[0-9]{6,}$/.test(e.messageId))return 'sent_ok';
+    if(e.http===200 && e.code===0 && /^[0-9A-Za-z_-]{6,}$/.test(e.messageId))return 'sent_ok';
     if(Number.isInteger(e.code)&&e.code!==0&&e.http>=200&&e.http<500)return 'sent_fail';
   }
   return 'uncertain';
@@ -538,7 +548,7 @@ async function executeDm(command,io,guard) {
     else await io.key('Enter');
     stage='await_receipt';
     let lastWaitEvidence=null;
-    for(let i=0;i<20;i++) {
+    for(let i=0;i<30;i++) {
       await io.sleep(500);
       const receipts=await io.evaluate('(window.__leadDmReceipts||[]).filter(e=>e.seq>'+Number(seq)+')');
       const status=classifyDmReceipts(receipts,command);
@@ -555,7 +565,7 @@ async function executeDm(command,io,guard) {
           code:Number.isInteger(e.code)?e.code:null,
           recipientMatches:e.recipientId===command.recipientId,
           textMatches:e.text===command.text,
-          hasServerId:/^[0-9]{6,}$/.test(String(e.messageId||''))
+          hasServerId:/^[0-9A-Za-z_-]{6,}$/.test(String(e.messageId||''))
         })),
         editorFound:!!after,
         draftCleared,

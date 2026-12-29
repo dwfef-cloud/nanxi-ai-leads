@@ -1194,3 +1194,29 @@ def test_stream_scope_reserves_profile_like_caps_for_dm_prerequisite(env, tmp_pa
     assert scope["actions"]["like-video"] == 2
     assert scope["actions"]["favorite-video"] == 2
     assert scope["actions"]["send-dm"] == 2
+
+
+def test_reviewed_send_dm_uncertain_does_not_abort_task(env, tmp_path, monkeypatch):
+    """私信结果待核验（dm_receipt_missing_no_retry）不再把 reviewed 清单判成 failed。"""
+    db, payload, _ = env
+    payload = {**payload, "interactionLimit": 5}
+    result = flow.preview(db, payload)
+    prepared = prepare(db, result["proposalId"], result["binding"], tmp_path / "scope.json")
+    scope = json.loads((tmp_path / "scope.json").read_text(encoding="utf8"))
+    ctx = task_runner.RunCtx(task_id="run-one", leadgen_id="task-one", account_id="account", payload=payload, db_path=db)
+    ctx.run_id = store.run_begin(db, "leadgen", ctx.task_id, "离线联调", "account")
+    calls = []
+
+    def perform(db, action, **kwargs):
+        calls.append(action)
+        if action == "send-dm":
+            return {"ok": False, "status": "uncertain", "code": "dm_receipt_missing_no_retry"}
+        return {"ok": True, "status": "sent_ok"}
+
+    monkeypatch.setattr(live_leadgen, "perform", perform)
+    monkeypatch.setattr(live_leadgen, "generate", lambda *a: pytest.fail("approved plan must not regenerate"))
+    flow.run_reviewed(ctx, scope)
+    rec = leadgen_pools.load_records(db)["task-one"]
+    assert len(calls) == 4
+    assert rec["status"] == "completed"
+    assert rec["stats"]["uncertain"] == 1

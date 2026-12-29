@@ -1165,3 +1165,34 @@ def test_stream_sends_dm_after_follow_succeeds(monkeypatch, tmp_path):
     )
     assert [event for event in events if event[0] == "interaction"] == [
         ("interaction", "follow-user"), ("interaction", "send-dm")]
+
+
+def test_stream_inherits_historical_uncertain_dm_after_restart(monkeypatch, tmp_path):
+    """后端/看门狗重启后仍从 live_action_results 继承待核验私信名单，绝不重发。"""
+    urls = [f"https://www.douyin.com/video/740000000000000000{i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    logs, finish_state, events = [], {}, []
+    config = {**BASE_CONFIG, "videoMax": 2, "interactionLimit": 4, "dmLimit": 1}
+    with sqlite3.connect(tmp_path / "lead.db") as con:
+        con.execute(
+            "CREATE TABLE live_action_results (id INTEGER PRIMARY KEY, task_id TEXT, action TEXT, "
+            "keyword TEXT, title TEXT, url TEXT, text TEXT, status TEXT, code TEXT, created_ms INTEGER, "
+            "account_id TEXT, run_id TEXT, author_name TEXT, recipient_id TEXT, published_at TEXT, "
+            "published_text TEXT)"
+        )
+        con.execute(
+            "INSERT INTO live_action_results(task_id,action,status,code,account_id,recipient_id,url,text,created_ms) "
+            "VALUES ('task','send-dm','uncertain','dm_receipt_missing_no_retry','account','uid_1','','您好',1)"
+        )
+    _run_stream(
+        monkeypatch, tmp_path, config=config,
+        items=[{"url": url, "title": f"视频 {index}"} for index, url in enumerate(urls)], logs=logs,
+        finish_state=finish_state, events=events,
+        build_actions=[{"type": "like-video", "profileTarget": "1", "prereqFor": "uid_1"},
+                       {"type": "send-dm", "recipientId": "uid_1", "text": "您好，想了解合作"}],
+        interaction_results=iter([{"ok": True, "status": "sent_ok"}] * 6),
+    )
+    assert finish_state["status"] == "completed"
+    assert [e for e in events if e[0] == "interaction"] == [
+        ("interaction", "like-video"), ("interaction", "like-video")]
+    assert any("为避免重复发送" in message for message in logs)

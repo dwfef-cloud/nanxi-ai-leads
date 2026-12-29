@@ -2381,6 +2381,8 @@ def _test_task_model(payload: dict) -> dict:
     try:
         result = generate(DB_PATH, {}, {"title": "智能体工具调用、记忆和工作流设计"})
         return {"success": bool(result.get("ok")), "text": result.get("text", ""),
+                "modelLabel": result.get("modelLabel", ""),
+                "fallbackUsed": bool(result.get("fallbackUsed")),
                 "error": result.get("reason", "") if not result.get("ok") else ""}
     except GenerationError as exc:
         return {"success": False, "error": str(exc)}
@@ -2572,6 +2574,58 @@ def _activate_leadgen_scope(payload: dict) -> dict:
     return {"success": True, "scopeFile": str(path)}
 
 
+def _disk_free_mb(path: Path | None = None) -> float:
+    """返回数据盘与系统盘（APPDATA）可用空间的最小值（MB）。
+
+    数据目录可能在 D 盘，但 %APPDATA% 的日志/浏览器配置在 C 盘；昨晚就是 C 盘
+    写满导致后端反复 Errno 28。只查数据盘会漏报，因此两盘都查、取最小值。
+    """
+    targets = [str(path or DATA_DIR)]
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata and appdata not in targets:
+        targets.append(appdata)
+    values: list[float] = []
+    for target in targets:
+        try:
+            if os.name == "nt":
+                import ctypes
+                free = ctypes.c_ulonglong(0)
+                ok = ctypes.windll.kernel32.GetDiskFreeSpaceExW(
+                    ctypes.c_wchar_p(target), None, None, ctypes.byref(free))
+                if ok:
+                    values.append(free.value / (1024 * 1024))
+            else:
+                st = os.statvfs(target)
+                values.append(st.f_bavail * st.f_frsize / (1024 * 1024))
+        except Exception:  # noqa: BLE001
+            continue
+    return min(values) if values else 1024.0
+
+
+def _restart_progress(account_id: str, leadgen_task_id: str) -> dict[str, int]:
+    """按证据表统计该账号在本任务中已确认成功的互动/私信/关注，用于重启时继承进度。"""
+    base = {"interacted": 0, "dms": 0, "follows": 0, "videos": 0}
+    try:
+        with sqlite3.connect(str(DB_PATH), timeout=10) as con:
+            rows = con.execute(
+                "SELECT action, COUNT(*), COUNT(DISTINCT url) FROM live_action_results "
+                "WHERE account_id=? AND task_id=? AND status='sent_ok' GROUP BY action",
+                (str(account_id), str(leadgen_task_id)),
+            ).fetchall()
+        for action, cnt, urls in rows:
+            if action == "send-dm":
+                base["dms"] += int(cnt or 0)
+            elif action == "follow-user":
+                base["follows"] += int(cnt or 0)
+            elif action in {"post-comment", "reply-comment", "like-video",
+                            "favorite-video", "like-comment", "share-profile", "share-comment"}:
+                base["interacted"] += int(cnt or 0)
+                base["videos"] = max(base["videos"], int(urls or 0))
+    except sqlite3.Error:
+        pass
+    return base
+
+
 def _start_task(payload: dict) -> dict:
     """任务启动总入口 —— 按 taskMode 分流，别把不同模块塞进同一个执行器。
 
@@ -2581,6 +2635,11 @@ def _start_task(payload: dict) -> dict:
     之前统一转给评论获客门禁，结果养号一启动就被「执行器未接入」拒掉（P0）。
     """
     mode = str((payload or {}).get("taskMode") or "").strip().lower()
+    free_mb = _disk_free_mb()
+    if free_mb < 300:
+        return {"success": False,
+                "msg": f"本机磁盘剩余不足 300MB（当前 {free_mb:.0f}MB），已暂停启动任务以免数据写入失败；请先清理磁盘",
+                "error": "disk_space_low"}
     if mode == "nurture":
         return _start_nurture_task(payload)
     res = task_runner.start(DB_PATH, payload)
@@ -2699,6 +2758,17 @@ def _restart_leadgen_account(payload: dict) -> dict:
         "interactionLimit": pick("interactionLimitMin", "interactionLimitMax", "interactionLimit") or 20,
         "followLimit": pick("followLimitMin", "followLimitMax", "followLimit") or 10,
         "dmLimit": pick("dmLimitMin", "dmLimitMax", "dmLimit") or 10,
+    })
+    # 重启不是从零开始：按证据表扣掉本任务已确认成功的额度，避免反复重启时
+    # 每次都重新随机 90~100 次互动、永远凑不到一次性完成。
+    carry = _restart_progress(account_id, leadgen_task_id)
+    if carry["interacted"]:
+        launch["interactionLimit"] = max(10, int(launch["interactionLimit"]) - carry["interacted"])
+    if config.get("enableDM") and carry["dms"]:
+        launch["dmLimit"] = max(1, int(launch["dmLimit"]) - carry["dms"])
+    if config.get("enableFollow") and carry["follows"]:
+        launch["followLimit"] = max(1, int(launch["followLimit"]) - carry["follows"])
+    launch.update({
         "isRestart": True,
         "isResume": False,
         "useBuiltIn": True,
@@ -2744,13 +2814,12 @@ def _restart_leadgen_account(payload: dict) -> dict:
         spec.loader.exec_module(module)
         temp_dir = DATA_DIR / "acceptance" / "leadgen_scopes"
         temp_dir.mkdir(parents=True, exist_ok=True)
-        temp_file = temp_dir / f".restart-{leadgen_task_id}-{account_id}-{uuid.uuid4().hex[:8]}.json"
-        prepared = module.prepare(DB_PATH, launch, temp_file)
+        # 固定路径 + 覆盖写：每个账号最多留一个临时作用域文件，不再 unlink。
+        # 之前 unlink() 会被本机沙箱批量删除保护拦成 SystemExit: 1，导致单账号重启
+        # 一直返回 fetch failed；不删文件、下次直接覆盖，链路彻底稳定。
+        temp_file = temp_dir / f".restart-{leadgen_task_id}-{account_id}.json"
+        prepared = module.prepare(DB_PATH, launch, temp_file, overwrite=True)
         scope = json.loads(Path(prepared["scopeFile"]).read_text(encoding="utf-8"))
-        try:
-            temp_file.unlink()
-        except OSError:
-            pass
         activated = _activate_leadgen_scope({"scope": scope, "taskPayload": launch})
         if not activated.get("success"):
             return {"success": False, "error": activated.get("error") or "激活授权范围失败"}
@@ -7174,6 +7243,8 @@ EXPLICIT: dict[str, Callable[[dict], Any]] = {
     "expand-persona-goal": _expand_persona_goal,
     "get-task-model-settings": lambda a: ai_personas.public_model_settings(DB_PATH),
     "save-task-model-settings": lambda a: ai_personas.save_model_settings(DB_PATH, a),
+    "save-task-model-fallbacks": lambda a: ai_personas.save_model_fallbacks(
+        DB_PATH, a if isinstance(a, list) else (a or {}).get("fallbacks", [])),
     "test-task-model": _test_task_model,
     "get-live-acceptance-info": _live_acceptance_info,
     "get-work-publish-quota": _quota,

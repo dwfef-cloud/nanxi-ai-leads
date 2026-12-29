@@ -451,11 +451,37 @@ def _endpoint(cfg: dict) -> str:
     return base + "/chat/completions"
 
 
+def public_model_fallbacks(db_path: str | Path) -> list[dict]:
+    """Return non-secret metadata for the two fallback slots, in failover order."""
+    out: list[dict] = []
+    try:
+        con = _connect(db_path)
+        try:
+            for slot in (1, 2):
+                prefix = f"fallback_{slot}_"
+                cfg = {field: (_kv_get(con, "ai", prefix + field) or "")
+                       for field in ("label", "base_url", "model", "api_key")}
+                out.append({
+                    "label": cfg.get("label") or f"模型{slot + 1}",
+                    "base_url": cfg.get("base_url", ""),
+                    "model": cfg.get("model", ""),
+                    "hasKey": bool(cfg.get("api_key")),
+                })
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+    while len(out) < 2:
+        out.append({"label": f"模型{len(out) + 2}", "base_url": "", "model": "", "hasKey": False})
+    return out
+
+
 def public_model_settings(db_path: str | Path) -> dict:
     cfg = _llm_settings(db_path)
     return {"provider": cfg.get("provider", "openai"), "model": cfg.get("model", ""),
             "base_url": cfg.get("base_url", ""), "hasKey": bool(cfg.get("api_key")),
-            "timeout": cfg.get("timeout", "180")}
+            "timeout": cfg.get("timeout", "180"),
+            "fallbacks": public_model_fallbacks(db_path)}
 
 
 def model_config_chain(db_path: str | Path) -> list[dict]:
@@ -471,7 +497,8 @@ def model_config_chain(db_path: str | Path) -> list[dict]:
                 cfg = {field: _kv_get(con, "ai", prefix + field)
                        for field in ("label", "base_url", "model", "api_key")}
                 if all(cfg.get(field) for field in ("base_url", "model", "api_key")):
-                    chain.append({**cfg, "provider": "openai",
+                    chain.append({**cfg, "label": cfg.get("label") or f"模型{slot + 1}",
+                                  "provider": "openai",
                                   "timeout": primary.get("timeout", "180")})
         finally:
             con.close()
@@ -483,27 +510,58 @@ def model_config_chain(db_path: str | Path) -> list[dict]:
 
 
 def save_model_fallbacks(db_path: str | Path, providers: list[dict]) -> dict:
-    """Store up to two private fallback credentials without returning them."""
+    """Store up to two private fallback credentials without returning them.
+
+    Slots are saved in order and can be updated independently: an empty slot
+    dict keeps its existing values, an empty ``api_key`` keeps the stored key,
+    and ``{"clear": true}`` removes that fallback slot. All validation happens
+    before any write so a bad slot cannot leave a half-saved chain.
+    """
     if not isinstance(providers, list) or len(providers) != 2:
         return {"success": False, "error": "需要按顺序配置两个备用模型"}
+    existing: dict[int, dict[str, str]] = {}
+    if Path(db_path).exists():
+        try:
+            con = _connect(db_path)
+            try:
+                for slot in (1, 2):
+                    prefix = f"fallback_{slot}_"
+                    existing[slot] = {field: (_kv_get(con, "ai", prefix + field) or "")
+                                      for field in ("label", "base_url", "model", "api_key")}
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass
     values: dict[str, str] = {}
+    clears: list[str] = []
     for slot, provider in enumerate(providers, 1):
+        if provider is None:
+            continue
         if not isinstance(provider, dict):
             return {"success": False, "error": "备用模型配置格式无效"}
-        label = str(provider.get("label") or f"备用模型{slot}").strip()
-        base = str(provider.get("base_url") or "").strip().rstrip("/")
-        model = str(provider.get("model") or "").strip()
-        api_key = str(provider.get("api_key") or "").strip()
+        prev = existing.get(slot, {})
+        prefix = f"fallback_{slot}_"
+        fields = [prefix + f for f in ("label", "base_url", "model", "api_key")]
+        if provider.get("clear"):
+            clears.extend(fields)
+            continue
+        label = str(provider.get("label") or prev.get("label") or f"模型{slot + 1}").strip()
+        base = str(provider.get("base_url") or prev.get("base_url") or "").strip().rstrip("/")
+        model = str(provider.get("model") or prev.get("model") or "").strip()
+        api_key = str(provider.get("api_key") or "").strip() or prev.get("api_key", "")
+        if not base and not model and not api_key:
+            continue  # 空白槽位：保留原配置，方便单独保存其他槽位
         parts = urlsplit(base)
         if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
                 or parts.query or parts.fragment or not model or not api_key):
             return {"success": False, "error": f"{label}需要 HTTPS 地址、模型名称和密钥"}
-        prefix = f"fallback_{slot}_"
         values.update({prefix + "label": label, prefix + "base_url": base,
                        prefix + "model": model, prefix + "api_key": api_key})
     con = _connect(db_path)
     try:
         with con:
+            for key in clears:
+                con.execute("DELETE FROM system_settings WHERE category='ai' AND key=?", (key,))
             for key, value in values.items():
                 con.execute("INSERT INTO system_settings(category,key,value) VALUES('ai',?,?) "
                             "ON CONFLICT(category,key) DO UPDATE SET value=excluded.value, "
@@ -723,13 +781,26 @@ def run_persona_test(db_path: str | Path, payload: Any,
                 "elapsedMs": 0, "personaTestQuota": quota,
                 "msg": f"本月提示词测试次数已用完（{quota['used']}/{quota['limit']}）"}
 
-    cfg = _llm_settings(db_path)
-    try:
-        text = _call_chat(cfg, _build_prompt(payload))
-    except RuntimeError as exc:
+    prompt = _build_prompt(payload)
+    failures: list[str] = []
+    text = ""
+    used_label = "主模型"
+    used_fallback = False
+    for index, cfg in enumerate(model_config_chain(db_path)):
+        try:
+            text = _call_chat(cfg, prompt, attempts=1)
+            used_label = str(cfg.get("label") or f"模型{index + 1}")
+            used_fallback = index > 0
+            break
+        except RuntimeError as exc:
+            failures.append(str(exc))
+            if getattr(exc, "permanent", False):
+                break
+    else:
         return {"success": False, "generationMode": "llm",
                 "elapsedMs": int((time.monotonic() - started) * 1000),
-                "personaTestQuota": quota, "msg": str(exc)}
+                "personaTestQuota": quota,
+                "msg": failures[-1] if failures else "未配置模型凭据"}
 
     elapsed = int((time.monotonic() - started) * 1000)
     try:
@@ -753,6 +824,8 @@ def run_persona_test(db_path: str | Path, payload: Any,
         "generationMode": "llm",
         "elapsedMs": elapsed,
         "personaTestQuota": quota,
+        "modelLabel": used_label,
+        "fallbackUsed": used_fallback,
         "data": [{
             "replyContent": reply,
             "aiThought": thought,

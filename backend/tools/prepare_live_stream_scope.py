@@ -55,7 +55,7 @@ def _stream_duration(config):
                      f"本账号配置为 {target}，估算含停留、互动间隔和操作预留。{advice}。")
 
 
-def prepare(db, payload, output):
+def prepare(db, payload, output, overwrite: bool = False):
     payload = dict(payload or {})
     account_id = str(payload.get("accountId") or "")
     task_id = str(payload.get("leadgenTaskId") or "")
@@ -123,7 +123,7 @@ def prepare(db, payload, output):
     }
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("x", encoding="utf-8") as stream:
+    with output.open("w" if overwrite else "x", encoding="utf-8") as stream:
         json.dump(scope, stream, ensure_ascii=False)
     return {"success": True, "scopeFile": str(output), "payload": payload,
             "nickname": account["nickname"], "configSummary": report["summary"]}
