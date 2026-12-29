@@ -3,9 +3,13 @@ const {PLAYER_PROBE,focusGeometry}=require('./video-focus');
 
 // One account owns one live page. Move its native container between dashboard
 // and a hidden parking window; never reload/copy the page to change its host.
+// 后台核验用的停靠窗绝不能带着标题栏弹到用户面前：去掉窗口边框（frame:false），
+// 需要「可见渲染」时只用极低不透明度（_QUIET_CHECK_OPACITY）+ showInactive，
+// 既不抢焦点也不在任务栏出现；只有人工过验证（showForVerification）才真正显示。
 function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferences}) {
+  const _QUIET_CHECK_OPACITY = 0.02;
   const parking = new BrowserWindow({show:false, width:1280, height:900,
-    skipTaskbar:true, paintWhenInitiallyHidden:true,
+    skipTaskbar:true, paintWhenInitiallyHidden:true, frame:false,
     title:'抖音执行页', autoHideMenuBar:true,
     webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}});
   parking.setMenuBarVisibility(false);
@@ -151,11 +155,9 @@ function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferenc
       try{
         moveTo(parking,{x:0,y:0,width:1280,height:900});
         parking.setContentSize(1280,900);
-        parking.setSkipTaskbar(false);
         parking.setOpacity(1);
         if(parking.isMinimized())parking.restore();
-        parking.show();
-        parking.focus();
+        parking.showInactive();
         wc.focus();
         poppedForVerify=parking.isVisible();
         return poppedForVerify;
@@ -164,14 +166,13 @@ function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferenc
     show:()=>{
       if(!owner||owner.isDestroyed())return;
       try{
-        // 安静显示会把停靠窗压到 opacity 0 / 挪到 (0,0)。真要让用户看见时
-        // 必须先把这两项还原，否则 show() 出来的是一个"看得见窗口、看不见页面"的壳。
+        // 停靠窗只做「系统可见、肉眼不可见」的极低透明度显示，不弹标题栏、不抢焦点。
         if(owner===parking){
-          parking.setOpacity(1);
+          parking.setOpacity(_QUIET_CHECK_OPACITY);
           if(parking.__homeBounds){parking.setBounds(parking.__homeBounds);parking.__homeBounds=null;}
         }
         if(owner.isMinimized())owner.restore();
-        owner.show();
+        owner.showInactive();
       }catch(_){/* 忽略 */}
     },
     // 安静显示：窗口摆回屏幕内、透明度归零、不抢焦点。
@@ -212,16 +213,12 @@ function createWorkerSurface({BrowserWindow, WebContentsView, View, webPreferenc
           parking.setContentSize(width,height);
           moveTo(parking,{x:0,y:0,width,height});
           parking.setPosition(0,0);
-          parking.setOpacity(1);
+          // 极低不透明度：让 Chromium 认为页面 visible、可信点击能进页，
+          // 但肉眼看不到、也不置顶挡住用户窗口（2026-12-29 用户明确要求后台不弹窗）。
+          parking.setOpacity(_QUIET_CHECK_OPACITY);
         }
         if(owner.isMinimized())owner.restore();
         owner.showInactive();
-        // 只「显示」还不够：屏幕上被别的窗口盖住时，DWM 仍会把这个页面判成
-        // occluded → document.visibilityState=hidden（2026-11-18 真机：opacity 1 +
-        // 屏幕内 + showInactive 之后依旧 hidden/complete，而同一页点一下置顶就 visible）。
-        // 短暂置顶让系统承认这一帧真的被呈现；核验一过立刻 releaseTopmost 让开。
-        try{owner.setAlwaysOnTop(true,'screen-saver');topmostForCheck=true;}catch(_){topmostForCheck=false;}
-        try{owner.moveTop();}catch(_){/* 不影响判定 */}
         return true;
       }catch(_){return false;}
     },

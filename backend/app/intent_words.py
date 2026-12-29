@@ -1402,7 +1402,8 @@ def _run_judge(job_id: str, rejudge: bool) -> None:
                         break
                     except Exception as exc:  # noqa: BLE001 - 单批失败自动切下一个模型
                         batch_errors.append(str(exc))
-                        if getattr(exc, "permanent", False):
+                        if (getattr(exc, "permanent", False)
+                                and not getattr(exc, "provider_scoped", False)):
                             break
                 if verdicts is None:
                     failed += len(batch)

@@ -101,3 +101,7 @@ desktop.ini
 /_dbg/
 /*.exe
 /backend/tools/_patch_build/
+/.intent/
+/backend/None
+/tools/leadgen-watchdog/config.json
+/tools/leadgen-watchdog/state.json

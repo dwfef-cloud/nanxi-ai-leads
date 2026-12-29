@@ -605,7 +605,7 @@ def run(ctx, scope):
                 detail = str(exc) or "AI 生成失败"
                 title = str(candidate.get("title") or "")[:40]
                 if getattr(exc, "terminal", False):
-                    runner._log(ctx, f"所有配置的评论模型均已尝试 3 次，停止本轮并等待检查：{detail}", "error")
+                    runner._log(ctx, f"所有配置的评论模型均已失败，停止本轮并等待检查：{detail}", "error")
                     raise
                 if not exc.recoverable:
                     runner._log(ctx, f"AI 配置或权限错误，停止本轮，不继续消耗视频目标：{detail}", "error")

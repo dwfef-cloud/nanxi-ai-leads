@@ -482,3 +482,61 @@ def test_generation_error_explains_safe_model_configuration_and_format_failures(
     provider_body.safe_reason = "AI 模型接口 HTTP 403：权限校验失败；未发表评论"
     assert generation_error(provider_body) == provider_body.safe_reason
     assert "secret" not in generation_error(provider_body)
+
+
+def test_daily_limit_falls_over_to_next_provider(monkeypatch):
+    """主模型免费令牌当日额度耗尽必须继续试备用模型，不能整条链中止。"""
+    monkeypatch.setattr(live_leadgen.ai_personas, "model_config_chain", lambda _: [
+        {"label": "模型1"}, {"label": "模型2"}])
+    monkeypatch.setattr(live_leadgen.time, "sleep", lambda _: None)
+    calls = []
+
+    def respond(cfg, prompt, **kwargs):
+        calls.append(cfg["label"])
+        if cfg["label"] == "模型1":
+            err = RuntimeError("模型免费令牌今日额度已用完（HTTP 429）")
+            err.permanent = True
+            err.provider_scoped = True
+            raise err
+        if '"matched"' in prompt:
+            return json.dumps({"matched": True, "reason": "明确询问怎么学"})
+        return json.dumps({"should_reply": True, "reply_content": "可以从具体场景先练起", "thought": "有机会"})
+
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", respond)
+    verdict = live_leadgen.classify_intent("unused", {}, {"text": "怎么学？"})
+    assert verdict["matched"] is True and verdict["modelLabel"] == "模型2"
+    assert calls == ["模型1", "模型2"]
+
+    calls.clear()
+    generated = live_leadgen.generate("unused", {}, {"title": "AI 获客教程"})
+    assert generated["ok"] is True and generated["modelLabel"] == "模型2"
+    assert calls == ["模型1", "模型2"]
+
+
+def test_daily_limit_falls_over_to_next_provider(monkeypatch):
+    """主模型免费令牌当日额度耗尽必须继续试备用模型，不能整条链中止。"""
+    monkeypatch.setattr(live_leadgen.ai_personas, "model_config_chain", lambda _: [
+        {"label": "模型1"}, {"label": "模型2"}])
+    monkeypatch.setattr(live_leadgen.time, "sleep", lambda _: None)
+    calls = []
+
+    def respond(cfg, prompt, **kwargs):
+        calls.append(cfg["label"])
+        if cfg["label"] == "模型1":
+            err = RuntimeError("模型免费令牌今日额度已用完（HTTP 429）")
+            err.permanent = True
+            err.provider_scoped = True
+            raise err
+        if '"matched"' in prompt:
+            return json.dumps({"matched": True, "reason": "明确询问怎么学"})
+        return json.dumps({"should_reply": True, "reply_content": "可以从具体场景先练起", "thought": "有机会"})
+
+    monkeypatch.setattr(live_leadgen.ai_personas, "_call_chat", respond)
+    verdict = live_leadgen.classify_intent("unused", {}, {"text": "怎么学？"})
+    assert verdict["matched"] is True and verdict["modelLabel"] == "模型2"
+    assert calls == ["模型1", "模型2"]
+
+    calls.clear()
+    generated = live_leadgen.generate("unused", {}, {"title": "AI 获客教程"})
+    assert generated["ok"] is True and generated["modelLabel"] == "模型2"
+    assert calls == ["模型1", "模型2"]

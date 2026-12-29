@@ -47,10 +47,18 @@ _RETRY_BACKOFF = 1.5
 # 永久错误：余额不足、密钥无效、模型名不对等，重试再多次也不会变好。
 # 只有这些错误才真正需要用户去改配置；把它们识别出来快速失败，既省时间，
 # 也让上层（研判/评论）不再把「欠费」误记成「超时」（2026-12-19 真机教训）。
-_PERMANENT_BODY_CODES = ("INSUFFICIENT_BALANCE", "INSUFFICIENT_QUOTA", "INVALID_API_KEY",
+_PERMANENT_BODY_CODES = ("INSUFFICIENT_BALANCE", "INSUFFICIENT_QUOTA", "INSUFFICIENT_USER_QUOTA",
+                         "当前可用额度不足", "账户余额或订阅额度", "INVALID_API_KEY",
                          "INVALID_API_KEY_PROVIDED", "AUTHENTICATION_ERROR", "INVALID_MODEL",
                          "MODEL_NOT_FOUND", "INVALID_MODEL_NAME", "NO_BALANCE")
+# 按令牌/服务商生效的额度类错误：换下一档模型（不同令牌或不同服务商）仍可能成功。
+_QUOTA_BODY_CODES = ("INSUFFICIENT_BALANCE", "INSUFFICIENT_QUOTA", "INSUFFICIENT_USER_QUOTA",
+                     "NO_BALANCE", "当前可用额度不足", "账户余额或订阅额度")
 _PERMANENT_HTTP_CODES = {401, 404}
+# 免费令牌当日额度耗尽（如 a6api 的 free_token_daily_limit_reached）：
+# 北京时间 0 点才重置，同模型重试再多次也没用，应立即切到备用模型。
+_DAILY_LIMIT_BODY_CODES = ("FREE_TOKEN_DAILY_LIMIT_REACHED", "DAILY_LIMIT_REACHED",
+                           "DAILY_TOKEN_LIMIT", "USAGE_LIMIT_EXCEEDED", "今日额度", "每天的次数")
 
 
 def _read_error_body(exc: error.HTTPError) -> str:
@@ -61,9 +69,21 @@ def _read_error_body(exc: error.HTTPError) -> str:
         return ""
 
 
+def _is_daily_limit_error(body: str) -> bool:
+    return any(marker in (body or "").upper() for marker in _DAILY_LIMIT_BODY_CODES)
+
+
+def _is_quota_error(body: str) -> bool:
+    return any(marker in (body or "").upper() for marker in _QUOTA_BODY_CODES)
+
+
 def _is_permanent_llm_error(code: int, body: str) -> bool:
     """判断一次 HTTP 错误是否属于「重试也没用」的永久配置错误。"""
     if code in _PERMANENT_HTTP_CODES:
+        return True
+    if code in (403, 429) and _is_quota_error(body):
+        return True
+    if code == 429 and _is_daily_limit_error(body):
         return True
     if code == 403:
         # 403 常见两种：Cloudflare/WAF 拦机器人（可换服务/可重试），
@@ -599,6 +619,11 @@ def save_model_settings(db_path: str | Path, payload: dict) -> dict:
 
 def _strip_fence(text: str) -> str:
     body = (text or "").strip()
+    # reasoning 模型可能把思考过程放在 <think>/<reasoning> 标签里，先剥掉
+    body = re.sub(r"<(think|reasoning)[\s\S]*?</\1>", "", body, flags=re.I).strip()
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)```", body, re.I)
+    if m:
+        return m.group(1).strip()
     if body.startswith("```"):
         body = body.split("\n", 1)[-1] if "\n" in body else body
         if body.rstrip().endswith("```"):
@@ -607,6 +632,65 @@ def _strip_fence(text: str) -> str:
         if body.lower().startswith("json"):
             body = body[4:].strip()
     return body
+
+
+def extract_json_object(text: str) -> dict:
+    """从模型输出里提取 JSON 对象，容忍推理块、markdown 围栏、前后说明文字。
+
+    严格 json.loads(_strip_fence(text)) 在模型夹带「好的，结果如下：」或
+    <think> 块时会整批失败，进而被误报成「AI 返回内容不是有效的 JSON 格式」。
+    """
+    body = _strip_fence(text or "")
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    # 括号配对扫描（跳过字符串字面量中的花括号），收集所有顶层 JSON 对象
+    candidates: list[str] = []
+    depth = 0
+    in_str = False
+    esc = False
+    begin = -1
+    for i, ch in enumerate(body):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                begin = i
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and begin >= 0:
+                candidates.append(body[begin:i + 1])
+                begin = -1
+    for raw in reversed(candidates):
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    # 少量模型会输出尾逗号
+    for raw in reversed(candidates):
+        fixed = re.sub(r",\s*([}\]])", r"\1", raw)
+        if fixed != raw:
+            try:
+                obj = json.loads(fixed)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                continue
+    raise ValueError("no_json_object")
 
 
 def _build_prompt(payload: dict) -> str:
@@ -690,13 +774,18 @@ def _http_error_message_with_body(exc: error.HTTPError, body: str) -> str:
         return ("AI 模型接口被 Cloudflare 拦截（error code 1010：请求被判定为非浏览器访问）："
                 "服务方在拦程序直连，不是密钥或模型名的问题。请换一个未开此类 WAF 的服务地址，"
                 "或让服务商把本机出口 IP 加入放行；未发表评论")
-    if "INSUFFICIENT_BALANCE" in body.upper() or "INSUFFICIENT_QUOTA" in body.upper() or "NO_BALANCE" in body.upper():
-        return "AI 模型账户余额不足（INSUFFICIENT_BALANCE）：请到模型服务商充值后再试，重试不会成功；未发表评论"
+    if _is_quota_error(body):
+        return (f"本档模型令牌额度不足（HTTP {exc.code}，insufficient_user_quota）："
+                "账户余额或订阅额度不足以完成本次调用，请充值或换一个令牌，"
+                "系统会自动切换下一档模型；未发表评论")
     # 502/503/504 是上游网关/中转站临时故障或容量不足，跟密钥、模型名无关；
     # 以前走下面的通用文案写成“请核对服务地址、模型名称和凭据权限”，用户会白折腾。
     if exc.code in (502, 503, 504):
         return (f"模型上游服务暂时不可用（HTTP {exc.code}）：中转站或模型服务商临时故障/限流，"
                 "不是密钥或模型名的问题；请稍后重试，或在模型设置里配置备用模型自动切换；未发表评论")
+    if exc.code == 429 and _is_daily_limit_error(body):
+        return ("模型免费令牌今日额度已用完（HTTP 429）：北京时间 0 点重置，或改用普通令牌；"
+                "请配置备用模型自动切换，未发表评论")
     if exc.code == 429:
         return "模型接口限流（HTTP 429）：请求过于频繁，请稍后重试或切换备用模型；未发表评论"
     if _is_permanent_llm_error(exc.code, body):
@@ -747,7 +836,11 @@ def _call_chat(cfg: dict, prompt: str, *, attempts: int = _RETRY_ATTEMPTS) -> st
             if permanent or exc.code not in _RETRY_CODES or attempt == attempts:
                 err = RuntimeError(_http_error_message_with_body(exc, body))
                 err.safe_reason = str(err)  # 供 generation_error() 直接透出
-                err.permanent = permanent  # 供 classify_intent 立即停止遍历模型链
+                err.permanent = permanent  # 同一档内不再空转重试
+                # 额度耗尽、令牌额度不足、密钥无效都是「按服务商/令牌」生效的：
+                # 模型链每一档可能用不同的地址和密钥，因此始终继续试下一档，
+                # 只有链上所有档都失败才停轮；链长固定，不会死循环。
+                err.provider_scoped = permanent
                 raise err from exc
             exc.close()  # 会重试的错误：先释放这条连接，别把 socket 挂到循环结束
             time.sleep(_RETRY_BACKOFF * attempt)
@@ -794,7 +887,7 @@ def run_persona_test(db_path: str | Path, payload: Any,
             break
         except RuntimeError as exc:
             failures.append(str(exc))
-            if getattr(exc, "permanent", False):
+            if getattr(exc, "permanent", False) and not getattr(exc, "provider_scoped", False):
                 break
     else:
         return {"success": False, "generationMode": "llm",
@@ -804,7 +897,7 @@ def run_persona_test(db_path: str | Path, payload: Any,
 
     elapsed = int((time.monotonic() - started) * 1000)
     try:
-        parsed = json.loads(_strip_fence(text))
+        parsed = extract_json_object(text)
     except ValueError:
         parsed = {}
     if not isinstance(parsed, dict):
@@ -897,7 +990,7 @@ def expand_persona_goal(db_path: str | Path, payload: Any) -> dict:
         except Exception as exc:  # noqa: BLE001 模型链逐个兜底
             message = str(exc).replace("；未发表评论", "").strip()
             failures.append(message or "模型调用失败")
-            if getattr(exc, "permanent", False):
+            if getattr(exc, "permanent", False) and not getattr(exc, "provider_scoped", False):
                 break
             continue
         text = _clean_expanded_goal(raw)

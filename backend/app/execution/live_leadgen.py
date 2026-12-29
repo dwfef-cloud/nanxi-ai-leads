@@ -318,7 +318,7 @@ def generate(db_path, payload: dict, candidate: dict) -> dict:
                     prompt + "\n【上一次输出不合格，必须重写：" + feedback
                     + "。不要重复上一次的写法，照正例的语感重写这一句。】")
                 raw = ai_personas._call_chat(model_cfg, attempt_prompt, attempts=1)
-                candidate_response = json.loads(ai_personas._strip_fence(raw))
+                candidate_response = ai_personas.extract_json_object(raw)
                 if not isinstance(candidate_response, dict):
                     raise ValueError("model_json_not_object")
                 decision = candidate_response.get("should_reply")
@@ -340,6 +340,9 @@ def generate(db_path, payload: dict, candidate: dict) -> dict:
                 break
             except Exception as exc:
                 last_error = exc
+                # 额度耗尽/凭据无效等永久错误：立即切下一个模型，别在同一档空转 3 次
+                if getattr(exc, "permanent", False):
+                    break
                 if attempt < 3:
                     time.sleep(float(attempt))
         if parsed is not None:
@@ -349,7 +352,9 @@ def generate(db_path, payload: dict, candidate: dict) -> dict:
 
     if parsed is None:
         last_error = failures[-1][1] if failures else RuntimeError("未配置模型凭据")
-        attempts_summary = "、".join(f"{label}连续失败3次" for label, _ in failures)
+        attempts_summary = "、".join(
+            f"{label}连续失败{1 if getattr(err, 'permanent', False) else 3}次"
+            for label, err in failures)
         message = (f"{attempts_summary}；所有配置的评论模型均不可用；最后错误："
                    f"{generation_error(last_error)}")
         raise GenerationError(message,
@@ -597,7 +602,7 @@ def classify_intent(db_path, payload, candidate, *, video_only=False, quick=Fals
         for attempt in range(1, 4):
             try:
                 response = ai_personas._call_chat(cfg, prompt, attempts=1)
-                parsed = json.loads(ai_personas._strip_fence(response))
+                parsed = ai_personas.extract_json_object(response)
                 if (not isinstance(parsed, dict) or type(parsed.get("matched")) is not bool
                         or not isinstance(parsed.get("reason"), str) or not parsed["reason"].strip()):
                     raise ValueError("invalid_intent_response")
@@ -619,21 +624,25 @@ def classify_intent(db_path, payload, candidate, *, video_only=False, quick=Fals
                     time.sleep(float(attempt))
         if last_error is not None:
             failures.append((model_label, last_error))
-            # 永久错误（欠费/密钥无效）：换下一个模型也没用，立即停止遍历。
-            if getattr(last_error, "permanent", False):
+            # 全局永久错误（欠费/密钥无效）：换下一个模型也没用，立即停止遍历。
+            # 但免费令牌日限额是「按服务商/令牌」的，换备用模型仍可能成功，必须继续试下一档。
+            if (getattr(last_error, "permanent", False)
+                    and not getattr(last_error, "provider_scoped", False)):
                 break
 
     last_error = failures[-1][1] if failures else RuntimeError("未配置模型凭据")
     permanent = bool(failures) and getattr(failures[-1][1], "permanent", False)
+    attempts_summary = "、".join(
+        f"{label}连续失败{1 if getattr(err, 'permanent', False) else 3}次"
+        for label, err in failures)
     if permanent:
-        # 欠费等永久错误：一句话说清根因，别用「连续失败3次」误导成超时。
-        # _call_chat 抛的 permanent 异常消息本身已是脱敏安全文案（safe_reason 同款），
-        # 优先用它，避免 generation_error() 回退成「评论生成失败」这种无信息量的话。
+        # 额度不足/日限额等永久错误：把每档实际失败次数和最后一档的真实原因都透出，
+        # 优先用 safe_reason 脱敏文案，避免 generation_error() 回退成无信息量的「评论生成失败」。
         safe = getattr(last_error, "safe_reason", None)
         root = str(safe) if isinstance(safe, str) and safe else str(last_error)
-        message = root + "（研判服务不可用，养号将按无研判兜底继续）"
+        message = (f"{attempts_summary}；所有配置的意向判断模型均失败；最后错误：{root}"
+                   "（研判服务不可用，养号将按无研判兜底继续）")
     else:
-        attempts_summary = "、".join(f"{label}连续失败3次" for label, _ in failures)
         message = f"{attempts_summary}；所有配置的意向判断模型均失败；最后错误：{generation_error(last_error)}"
     raise GenerationError(message, recoverable=False, terminal=True) from last_error
 

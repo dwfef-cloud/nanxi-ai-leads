@@ -490,3 +490,95 @@ def test_expand_persona_goal_channel_is_wired(client):
     data = out["data"]
     assert data["success"] is False
     assert "先随便写几个字" in data["error"]
+
+
+# ── 免费令牌日限额 / 非标准 JSON 容错 ─────────────────────────
+def test_daily_limit_429_is_permanent_and_actionable():
+    from urllib.error import HTTPError
+
+    body = ('{"error":{"message":"The free key has used up today\'s requests. '
+            'It resets at 00:00 Beijing time","code":"free_token_daily_limit_reached"}}')
+    exc = HTTPError("https://api-a6api.asia/v1/chat/completions", 429, "Too Many Requests",
+                    {"Server": "nginx"}, io.BytesIO(body.encode("utf-8")))
+    assert ai_personas._is_permanent_llm_error(429, body) is True
+    msg = ai_personas._http_error_message_with_body(exc, body)
+    assert "今日额度已用完" in msg and "0 点重置" in msg
+    # 普通 429 仍然是可重试的瞬时限流
+    assert ai_personas._is_permanent_llm_error(429, '{"error":"rate_limit"}') is False
+
+
+def test_call_chat_daily_limit_does_not_retry(db, monkeypatch):
+    from urllib.error import HTTPError
+
+    calls = []
+    body = b'{"error":{"code":"free_token_daily_limit_reached"}}'
+
+    def fake_urlopen(req, timeout):
+        calls.append(req.full_url)
+        raise HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(ai_personas.request, "urlopen", fake_urlopen)
+    try:
+        ai_personas._call_chat({"base_url": "https://m.example/v1", "model": "m", "api_key": "k"},
+                               "hello", attempts=3)
+    except RuntimeError as exc:
+        assert getattr(exc, "permanent", False) is True
+        assert "今日额度已用完" in str(exc)
+    else:
+        raise AssertionError("should raise")
+    assert len(calls) == 1
+
+
+def test_extract_json_object_tolerates_think_fence_and_prose():
+    raw = ('<think>先分析一下用户意图，不要输出这一段。</think>\n'
+           '好的，结果如下：\n```json\n{"matched":true,"reason":"怎么学？","intentLevel":"A"}\n```\n'
+           '以上。')
+    assert ai_personas.extract_json_object(raw) == {
+        "matched": True, "reason": "怎么学？", "intentLevel": "A"}
+    assert ai_personas.extract_json_object('解释：{"should_reply": false, "thought": "路过"} 完毕') == {
+        "should_reply": False, "thought": "路过"}
+    assert ai_personas.extract_json_object('{"matched": false, "reason": "感谢",}') == {
+        "matched": False, "reason": "感谢"}
+
+
+def test_403_insufficient_user_quota_is_provider_scoped():
+    from urllib.error import HTTPError
+
+    body = ('{"error":{"message":"当前可用额度不足。原因：您的可用额度（账户余额或订阅额度）不足，'
+            '平台无法完成本次预扣或调用。","code":"insufficient_user_quota"}}')
+    exc = HTTPError("https://api-a6api.asia/v1/chat/completions", 403, "Forbidden",
+                    {"Server": "nginx"}, io.BytesIO(body.encode("utf-8")))
+    assert ai_personas._is_permanent_llm_error(403, body) is True
+    assert ai_personas._is_quota_error(body) is True
+    msg = ai_personas._http_error_message_with_body(exc, body)
+    assert "额度不足" in msg and "自动切换下一档" in msg
+    # 普通 403（WAF/权限）仍按可重试处理
+    assert ai_personas._is_permanent_llm_error(403, '{"error":"forbidden"}') is False
+
+
+def test_call_chat_403_quota_continues_model_chain(db, monkeypatch):
+    from urllib.error import HTTPError
+
+    calls = []
+    body = b'{"error":{"code":"insufficient_user_quota","message":"\xe5\xbd\x93\xe5\x89\x8d\xe5\x8f\xaf\xe7\x94\xa8\xe9\xa2\x9d\xe5\xba\xa6\xe4\xb8\x8d\xe8\xb6\xb3"}}'
+
+    def fake_urlopen(req, timeout):
+        calls.append(req.full_url)
+        if "first.example" in req.full_url:
+            raise HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(body))
+        return _fake_response('{"ok":true}')
+
+    monkeypatch.setattr(ai_personas.request, "urlopen", fake_urlopen)
+    chain = [
+        {"base_url": "https://first.example/v1", "model": "m", "api_key": "k", "label": "模型1"},
+        {"base_url": "https://second.example/v1", "model": "m", "api_key": "k", "label": "模型2"},
+    ]
+    # 同一档只调用一次即快速失败，且标记为 provider_scoped 让上层继续试下一档
+    try:
+        ai_personas._call_chat(chain[0], "hello", attempts=3)
+    except RuntimeError as exc:
+        assert getattr(exc, "permanent", False) is True
+        assert getattr(exc, "provider_scoped", False) is True
+    else:
+        raise AssertionError("should raise")
+    assert len(calls) == 1
