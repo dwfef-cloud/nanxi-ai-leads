@@ -1347,7 +1347,15 @@ const ks = { class: "dashboard-view" },
           }
           projectLiveCards(liveDashboard.items, new Set(), liveDashboard.dismissed)
             .forEach(card => y.set(card.id, card));
-          let A = Array.from(y.values());
+          // 线索采集（纯采集任务）不在实况大屏展示卡片/画面；评论点赞、吞评检测卡片仍保留。
+          let A = Array.from(y.values()).filter(
+            (w) =>
+              !(
+                w.taskKind === "entity_leadgen" &&
+                !w.dashboardKind &&
+                de(w) === "线索采集"
+              ),
+          );
           const P = new Set();
           A.filter(r => !r.isSessionFinished).forEach(r => {
             if (r.viewKey) P.add(r.viewKey);
