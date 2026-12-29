@@ -371,6 +371,19 @@ async function runOnce() {
           continue;
         }
       }
+      // 2026-12-29 收紧策略：已落终态的账号（含私信结果待核验、执行失败、停止）
+      // 不再由看门狗自动重启，避免「失败 → 重启 → 再失败」循环；
+      // 仅「记录显示 running 但没有活线程」的幽灵线程自动重启。
+      // 如需旧行为，把 config.json 的 restartPolicy 设为 "all"。
+      if (latestEnded && cfg.restartPolicy !== 'all') {
+        const item = `${latestStatus || '已结束'}(${latestReason || '无'})`;
+        if (as.lastResult !== 'no-restart:' + item) {
+          log(`⊘ ${id}/${accountId} 已结束（${item}），按收紧策略不自动重启`);
+          as.lastResult = 'no-restart:' + item;
+        }
+        summary.push(`${id}/${accountId}：${item} → 不自动重启（收紧策略）`);
+        continue;
+      }
       const allow = accountRestartAllowed(cfg, as);
       if (!allow.ok) {
         summary.push(`${id}/${accountId}：${latestEnded ? `${latestStatus || '已结束'}(${latestReason})` : '幽灵'} 但${allow.why}`);

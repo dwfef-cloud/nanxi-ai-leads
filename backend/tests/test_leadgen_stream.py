@@ -280,6 +280,36 @@ def test_stream_uncertain_follow_is_skipped_and_cools_down_writes_without_failin
     assert any("5 分钟写入冷却" in message for message in logs)
 
 
+def test_stream_uncertain_dm_is_not_retried_and_does_not_fail_task(monkeypatch, tmp_path):
+    """私信结果待核验不终止整轮、也不对同一用户重发（2026-12-29 根治看门狗循环重启）。"""
+    urls = [f"https://www.douyin.com/video/740000000000000000{i}" for i in (1, 2)]
+    monkeypatch.setattr(leadgen_stream.random, "sample", lambda seq, count: list(seq)[:count])
+    logs, finish_state, events = [], {}, []
+    config = {**BASE_CONFIG, "videoMax": 2, "interactionLimit": 6, "dmLimit": 2}
+
+    commands, builds = _run_stream(
+        monkeypatch, tmp_path, config=config,
+        items=[{"url": url, "title": f"视频 {index}"} for index, url in enumerate(urls)], logs=logs,
+        finish_state=finish_state, events=events,
+        build_actions=[
+            {"type": "like-video", "profileTarget": "1", "prereqFor": "uid_1"},
+            {"type": "send-dm", "recipientId": "uid_1", "commentAuthor": "目标用户", "text": "您好，想了解合作"},
+            {"type": "send-dm", "recipientId": "uid_1", "commentAuthor": "目标用户", "text": "您好，想了解合作"},
+        ],
+        interaction_results=iter([{"ok": True, "status": "sent_ok"},
+                                  {"ok": False, "status": "uncertain",
+                                   "code": "dm_receipt_missing_no_retry"}]),
+    )
+
+    assert builds == urls
+    assert finish_state["status"] == "completed"
+    assert finish_state["stats"]["uncertain"] == 1
+    assert [event for event in events if event[0] == "interaction"] == [
+        ("interaction", "like-video"), ("interaction", "send-dm")]
+    assert any("私信结果待核验" in message and "不重试" in message for message in logs)
+    assert any("为避免重复发送" in message for message in logs)
+
+
 def test_stream_watches_video_then_reads_comments_before_planning(monkeypatch, tmp_path):
     events = []
     url = "https://www.douyin.com/video/7400000000000000001"

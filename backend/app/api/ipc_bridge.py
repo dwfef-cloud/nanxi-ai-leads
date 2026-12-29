@@ -1459,10 +1459,20 @@ def _reconcile_leadgen_records(records: dict[str, dict]) -> dict[str, dict]:
         if comment_likes.is_like_record(rec) and latest.get("status") == "interrupted":
             rec.update(latest)
             continue
+        runs = rec.get("runs") if isinstance(rec.get("runs"), list) else []
         if str(rec.get("status") or "") != "running":
+            # 历史遗留：旧版对账只补了 endReason 没改 run.status，任务顶层已是 stopped
+            # 但 runs 里仍留 running+endReason=stopped，看门狗会据此误判并重启。
+            fixed = False
+            for r in runs:
+                if isinstance(r, dict) and str(r.get("status") or "") == "running" and r.get("endReason"):
+                    r["status"] = "stopped"
+                    r["endedAt"] = r.get("endedAt") or now_ms
+                    fixed = True
+            if fixed:
+                changed.append(str(rid))
             continue
         run_ids = {str(rid)}
-        runs = rec.get("runs") if isinstance(rec.get("runs"), list) else []
         for r in runs:
             if isinstance(r, dict):
                 for key in ("automationTaskId", "taskId", "runTaskId"):
@@ -1478,7 +1488,24 @@ def _reconcile_leadgen_records(records: dict[str, dict]) -> dict[str, dict]:
         for r in runs:
             if isinstance(r, dict) and not r.get("endedAt"):
                 r["endedAt"] = rec["endedAt"]
+                r["status"] = "stopped"  # 2026-12-29：此前漏改 status，留下 running+endReason=stopped 的畸形记录，看门狗据此反复重启
                 r["endReason"] = r.get("endReason") or "stopped"
+        # runtime_runs 同步归位：写入失败（如磁盘满）被 _finish 吞掉时，线程已退出但
+        # 运行证据仍挂 running；看门狗会把它判成「幽灵」，巡检 120s 后重启。
+        try:
+            from app.runtime import store as rt_store
+            con = rt_store.connect(DB_PATH)
+            try:
+                placeholders = ",".join("?" for _ in run_ids)
+                con.execute(
+                    f"UPDATE runtime_runs SET status='interrupted', ended_ms=?, "
+                    f"message=? WHERE status='running' AND run_id IN ({placeholders})",
+                    (now_ms, "服务对账：无活跃线程，已归位为 interrupted", *sorted(run_ids)))
+                con.commit()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass
         changed.append(str(rid))
     if changed:
         # 自愈结果落库，下次加载不再重复对账

@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 import time
@@ -242,12 +243,16 @@ def _finish(run: RunCtx, status: str, stats: dict, summary: str,
     if run.db_path is not None and run.run_id:
         try:
             rt_store.run_end(run.db_path, run.run_id, status, stats, summary)
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            # 2026-12-29：磁盘满时静默吞掉会让线程已退出但 runtime_runs 仍挂 running，
+            # 看门狗据此判幽灵反复重启；至少留痕，由 _reconcile_leadgen_records 归位。
+            logging.getLogger(__name__).warning(
+                "runtime_runs 收尾写入失败 run_id=%s status=%s: %s", run.run_id, status, exc)
         try:
             _persist_task_result(run, status, stats, summary, end_reason)
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            logging.getLogger(__name__).warning(
+                "任务记录收尾写入失败 task_id=%s status=%s: %s", run.task_id, status, exc)
     with _LOCK:
         _RUNS.pop(run.task_id, None)
     from app.runtime import registry

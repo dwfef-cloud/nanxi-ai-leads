@@ -126,6 +126,9 @@ def run(ctx, scope):
     # 发私信前必须先关注该用户，或对其主页作品点赞/收藏/评论；只有真实成功过
     # 其中一项的目标才允许发私信（2026-12-28 用户要求）。
     dm_ready = set()
+    # 2026-12-29：私信结果待核验（uncertain）时不能整轮停止，也不能对同一用户重发；
+    # 本轮内把该 recipientId 记入此处，后续计划再遇到直接跳过。
+    dm_uncertain = set()
 
     def mark_dm_ready(action):
         if action.get("profileTarget") == "1" and action["type"] in {"like-video", "favorite-video", "post-comment"}:
@@ -627,6 +630,12 @@ def run(ctx, scope):
                     break
                 if action["type"] == "send-dm":
                     uid = str(action.get("recipientId") or "")
+                    if uid in dm_uncertain:
+                        interaction_skipped += 1
+                        ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
+                        runner._log(ctx, "该用户私信结果待核验；为避免重复发送，已跳过", "warning")
+                        runner._emit_task(ctx, "stats", stats=dict(ctx.stats))
+                        continue
                     if uid not in dm_ready:
                         interaction_skipped += 1
                         ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
@@ -687,7 +696,7 @@ def run(ctx, scope):
                     interaction_skipped += 1
                     ctx.stats["skipped"] = ctx.stats.get("skipped", 0) + 1
                 elif (result.get("status") in {"sent_fail", "uncertain"}
-                      and action["type"] in {"post-comment", "reply-comment"}):
+                      and action["type"] in {"post-comment", "reply-comment", "send-dm"}):
                     status = result.get("status")
                     stat_field = "uncertain" if status == "uncertain" else "failed"
                     ctx.stats[stat_field] = ctx.stats.get(stat_field, 0) + 1
@@ -700,9 +709,14 @@ def run(ctx, scope):
                         raise RuntimeError("动作失败，已停止且不会自动重试：" + account_stopped)
                     write_failure_cooldown_until = _write_failure_cooldown_deadline()
                     if status == "uncertain":
-                        runner._log(ctx, "评论提交结果待核验；为避免重复，本条不重试并计为跳过，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
+                        if action["type"] == "send-dm":
+                            dm_uncertain.add(str(action.get("recipientId") or ""))
+                            runner._log(ctx, "私信结果待核验；为避免重复，本条不重试并计为跳过，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
+                        else:
+                            runner._log(ctx, "评论提交结果待核验；为避免重复，本条不重试并计为跳过，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
                     else:
-                        runner._log(ctx, "平台明确拒绝评论；本条不重试，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
+                        label = "私信" if action["type"] == "send-dm" else "评论"
+                        runner._log(ctx, f"平台明确拒绝{label}；本条不重试，进入 5 分钟写入冷却，期间仅继续只读浏览", "warning")
                 elif result.get("status") == "uncertain" and action["type"] == "follow-user":
                     ctx.stats["uncertain"] = ctx.stats.get("uncertain", 0) + 1
                     interaction_skipped += 1

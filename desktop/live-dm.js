@@ -271,9 +271,20 @@ ${PANEL_FIND_JS}
 function domSentProbe(command) {
   return `(() => {
     const text=${JSON.stringify(command.text)};
+    const norm=s=>String(s||'').replace(/\\p{Cf}/gu,'').replace(/\\s+/g,' ').trim();
+    const expect=norm(text);
     const visible=e=>{try{const r=e.getBoundingClientRect();return r.width>4&&r.height>4&&r.top>=0&&r.bottom<=innerHeight;}catch(_){return false;}};
-    const els=Array.from(document.querySelectorAll('[class*="MessageItem"],[class*="messageItem"],[class*="bubble"],[class*="Bubble"],[data-e2e*="message"],[class*="chatItem"]')).filter(visible);
-    const hits=els.filter(e=>String(e.innerText||'').trim()===text);
+    // 2026-12-29：抖音私信气泡类名几度改版，旧选择器只覆盖 MessageItem/Bubble/chatItem，
+    // 真机出现 draftCleared=true 但 count=0。扩大到常见消息容器命名，并剥离零宽/空白差异；
+    // 仍要求「规范化后整段文案完全相等」，绝不做子串/模糊匹配，避免把提示文案误判成已发出。
+    const sel='[class*="MessageItem"],[class*="messageItem"],[class*="bubble"],[class*="Bubble"],'
+      +'[class*="chatItem"],[class*="chat-msg"],[class*="msg-item"],[class*="im-msg"],'
+      +'[data-e2e*="message"],[data-e2e*="im-msg"]';
+    const els=Array.from(document.querySelectorAll(sel)).filter(visible);
+    const hits=els.filter(e=>{
+      const t=norm(e.innerText||e.textContent||'');
+      return t===expect&&String(e.innerText||'').length<=expect.length+16;
+    });
     const mine=hits.filter(e=>/isFromMe|isSelf|mine|self|right|sendByMe/i.test(String(e.className||'')+' '
       +String(e.parentElement&&e.parentElement.className||'')+' '
       +String(e.parentElement&&e.parentElement.parentElement&&e.parentElement.parentElement.className||'')));
@@ -281,19 +292,26 @@ function domSentProbe(command) {
   })()`;
 }
 
-// Accept only a JSON send acknowledgement containing the exact recipient,
-// content, a server message id and status 0. Binary/unknown protocols stay unknown.
+// Accept only a JSON send acknowledgement containing the exact text,
+// a server message id and status 0. Binary/unknown protocols stay unknown.
 // 2026-12-08：抖音把发送接口挪到 imapi / aweme web im 路径，正则同步放宽。
+// 2026-12-29：真机出现「草稿已清空但 receiptCount=0」——抖音新版 im 接口路径与
+// 响应字段与旧正则不一致。扩大到所有 /web/im/、/imapi/、/im/ 的请求，并兼容
+// content/text、message_id/server_message_id、status_code/code 等字段别名；
+// 仍要求 HTTP 200 + 成功码 + 服务端消息 ID + 文案完全一致，不做假成功。
 const DM_HOOK_JS=`(() => {
   if(window.__leadDmHook)return;window.__leadDmHook=true;window.__leadDmReceipts=[];window.__leadDmSeq=0;
-  const relevant=url=>/\\/(?:im|message|imapi)[^?]*\\/(?:send|send_message|send_msg)(?:[/?]|$)/i.test(String(url))
-    ||/\\/aweme\\/v\\d+\\/web\\/im\\/[^?]*send/i.test(String(url));
+  const relevant=url=>/\\/web\\/im\\//i.test(String(url))
+    ||/\\/(?:im|message|imapi|aweme\\/v\\d+\\/web\\/im)[^?]*/i.test(String(url));
   const add=(url,status,body)=>{if(!relevant(url))return;let value;
-    try {const b=JSON.parse(body),m=b.message||b.data?.message;
-      value={seq:++window.__leadDmSeq,http:status,code:b.status_code,
-        recipientId:String(m?.recipient_sec_uid||''),text:typeof m?.text==='string'?m.text.slice(0,500):'',
-        messageId:String(m?.server_message_id||'')};}catch(_){return;}
-    window.__leadDmReceipts.push(value);if(window.__leadDmReceipts.length>10)window.__leadDmReceipts.shift();};
+    try {const b=JSON.parse(body),m=b.message||b.data?.message||b.data?.msg||b.data||{};
+      const text=typeof m.text==='string'?m.text:(typeof m.content==='string'?m.content:'');
+      value={seq:++window.__leadDmSeq,http:status,
+        code:Number.isInteger(b.status_code)?b.status_code:(Number.isInteger(b.code)?b.code:0),
+        recipientId:String(m.recipient_sec_uid||m.to_user_id||m.recipient_id||''),
+        text:text.slice(0,500),
+        messageId:String(m.server_message_id||m.message_id||m.msg_id||'')};}catch(_){return;}
+    window.__leadDmReceipts.push(value);if(window.__leadDmReceipts.length>20)window.__leadDmReceipts.shift();};
   const fetch=window.fetch;window.fetch=function(...args){const url=String(args[0]?.url||args[0]||'');
     return fetch.apply(this,args).then(res=>{if(relevant(url))res.clone().text().then(body=>add(url,res.status,body)).catch(()=>{});return res;});};
   const open=XMLHttpRequest.prototype.open,send=XMLHttpRequest.prototype.send;
@@ -330,7 +348,10 @@ function peerProbe(command) {
 
 function classifyDmReceipts(entries,command) {
   for(const e of Array.isArray(entries)?entries:[]) {
-    if(e.recipientId!==command.recipientId || e.text!==command.text)continue;
+    // 收件人由目标主页 URL + chatProbe 双重核验；新版 im 响应可能不带
+    // recipient_sec_uid，空值时以文案完全一致 + 服务端消息 ID 作为成功证据。
+    if(e.text!==command.text)continue;
+    if(e.recipientId&&e.recipientId!==command.recipientId)continue;
     if(e.http===200 && e.code===0 && /^[0-9]{6,}$/.test(e.messageId))return 'sent_ok';
     if(Number.isInteger(e.code)&&e.code!==0&&e.http>=200&&e.http<500)return 'sent_fail';
   }

@@ -292,11 +292,13 @@ def test_multi_account_task_totals_and_account_names(env):
 
 
 def test_stale_running_record_is_reconciled_to_stopped(env):
-    """幽灵 running 记录：没有活跃线程时必须归位 stopped，否则「重启」被拦死。"""
+    """幽灵 running 记录：没有活跃线程时必须归位 stopped，且不留 running+endReason=stopped 畸形 run。"""
+    from app.runtime import store as rt_store
+    rid = rt_store.run_begin(env, "leadgen", "task_a1", "幽灵任务", "a1")
     _seed_record(env, {
         "id": "leadgen_x", "name": "幽灵任务", "status": "running",
         "createdAt": 1, "startedAt": 1, "endedAt": None, "endReason": "",
-        "runs": [{"accountId": "a1", "automationTaskId": "task_a1_1",
+        "runs": [{"accountId": "a1", "automationTaskId": rid,
                   "startedAt": 1, "endedAt": None, "endReason": ""}],
     })
     tasks = bridge._tasks("leadgen")({})
@@ -304,6 +306,11 @@ def test_stale_running_record_is_reconciled_to_stopped(env):
     assert rec["status"] == "stopped"
     assert rec["endedAt"] and rec["endReason"] == "stopped"
     assert rec["runs"][0]["endedAt"]
+    assert rec["runs"][0]["status"] == "stopped"
+    assert rec["runs"][0]["endReason"] == "stopped"
+    with sqlite3.connect(env) as con:
+        assert con.execute("select status from runtime_runs where run_id=?",
+                           (rid,)).fetchone()[0] == "interrupted"
 
 
 def test_genuinely_running_record_is_kept(env):
